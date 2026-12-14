@@ -69,7 +69,6 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
-          ping: ${{ secrets.DEPLOY_HOST }}
       - name: Deploy on the app host
         # The host's forced command pulls this commit's image, restarts the
         # app, waits for its health check and rolls back on failure.
