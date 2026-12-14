@@ -6,7 +6,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::Harness;
+use common::{DESCRIPTION, Harness};
 use http_body_util::BodyExt;
 use mission_control::http::router;
 use mission_control::tokens::{self, Scope};
@@ -231,7 +231,7 @@ async fn upload_document_runs_the_ingest_pipeline(db: PgPool) {
     let writer = mcp.token("home-bot", &[Scope::Write]).await;
     let upload = json!({
         "filename": "bill-2026-02.pdf",
-        "content_base64": base64(b"%PDF-1.4 february bill"),
+        "description": DESCRIPTION, "content_base64": base64(b"%PDF-1.4 february bill"),
         "metadata": {
             "correspondent": "Example Power", "doc_type": "bill", "doc_date": "2026-02-28",
             "owner": "Owner A", "tags": ["utilities"],
@@ -280,16 +280,19 @@ async fn upload_document_rejects_bad_input(db: PgPool) {
     let writer = mcp.token("home-bot", &[Scope::Write]).await;
     let cases = [
         (
-            json!({"filename": "a.pdf", "content_base64": "not base64!"}),
+            json!({"filename": "a.pdf", "description": DESCRIPTION, "content_base64": "not base64!"}),
             "base64",
         ),
         (
-            json!({"filename": "a.pdf", "content_base64": base64(&[b'x'; 5000])}),
+            json!({"filename": "a.pdf", "description": DESCRIPTION, "content_base64": base64(&[b'x'; 5000])}),
             "larger than 4096 bytes",
         ),
-        (json!({"filename": "a.pdf", "content_base64": ""}), "empty"),
         (
-            json!({"filename": "a.pdf", "content_base64": base64(b"%PDF"),
+            json!({"filename": "a.pdf", "description": DESCRIPTION, "content_base64": ""}),
+            "empty",
+        ),
+        (
+            json!({"filename": "a.pdf", "description": DESCRIPTION, "content_base64": base64(b"%PDF"),
                    "metadata": {"amounts": [{"amount": "1,0", "currency": "CAD"}]}}),
             "amount",
         ),
@@ -312,7 +315,7 @@ async fn request_bodies_over_the_mcp_limit_are_refused(db: PgPool) {
             json!({
                 "jsonrpc": "2.0", "id": 9, "method": "tools/call",
                 "params": {"name": "upload_document",
-                           "arguments": {"filename": "a.pdf", "content_base64": huge}}
+                           "arguments": {"filename": "a.pdf", "description": DESCRIPTION, "content_base64": huge}}
             }),
         )
         .await;
@@ -327,7 +330,7 @@ async fn get_document_returns_text_metadata_records_and_a_link(db: PgPool) {
         .call(
             &writer,
             "upload_document",
-            json!({"filename": "bill.pdf", "content_base64": base64(b"%PDF-1.4 a bill"),
+            json!({"filename": "bill.pdf", "description": DESCRIPTION, "content_base64": base64(b"%PDF-1.4 a bill"),
                    "metadata": {"title": "February bill", "tags": ["utilities", "2026"]}}),
         )
         .await;
@@ -379,7 +382,7 @@ async fn search_finds_documents_and_records_with_filters(db: PgPool) {
         mcp.call(
             &bot,
             "upload_document",
-            json!({"filename": name, "content_base64": base64(name.as_bytes()),
+            json!({"filename": name, "description": DESCRIPTION, "content_base64": base64(name.as_bytes()),
                    "metadata": {"doc_type": doc_type, "doc_date": date, "correspondent": "Example"}}),
         )
         .await;
@@ -500,4 +503,89 @@ async fn query_runs_read_only_sql_and_presets(db: PgPool) {
         let result = mcp.call(&bot, "query", bad).await;
         assert_eq!(text(&result), "give exactly one of sql or preset");
     }
+}
+
+#[sqlx::test]
+async fn upload_document_requires_a_valid_description(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let writer = mcp.token("home-bot", &[Scope::Write]).await;
+    let file = |extra: Value| {
+        let mut arguments = json!({"filename": "a.pdf", "content_base64": base64(b"%PDF-1.4 a")});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        arguments
+    };
+    let cases = [
+        (
+            file(json!({})),
+            "description is required: a short plain-text summary of the file",
+        ),
+        (
+            file(json!({"description": " \n "})),
+            "description must not be blank",
+        ),
+        (
+            file(json!({"description": "x".repeat(2001)})),
+            "description is 2001 characters long; the maximum is 2000",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let result = mcp.call(&writer, "upload_document", arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(text(&result), expected);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test]
+async fn the_upload_document_schema_marks_description_required(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let token = mcp.token("reader", &[Scope::Read]).await;
+    let list = mcp
+        .post(
+            Some(&token),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+    let tools = list.body["result"]["tools"].as_array().unwrap();
+    let upload = tools
+        .iter()
+        .find(|tool| tool["name"] == "upload_document")
+        .unwrap();
+    let required = upload["inputSchema"]["required"].as_array().unwrap();
+    assert!(required.contains(&json!("description")), "{upload}");
+    assert_eq!(
+        upload["inputSchema"]["properties"]["description"]["type"],
+        "string"
+    );
+}
+
+#[sqlx::test]
+async fn get_document_returns_the_trimmed_description(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let bot = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
+    let created = mcp
+        .call(
+            &bot,
+            "upload_document",
+            json!({"filename": "bill.pdf", "content_base64": base64(b"%PDF-1.4 a bill"),
+                   "description": "  Water bill for May, paid by card. "}),
+        )
+        .await;
+    assert_eq!(created["isError"], false, "{created}");
+    let id = created["structuredContent"]["document_id"]
+        .as_i64()
+        .unwrap();
+
+    let document = mcp.call(&bot, "get_document", json!({"id": id})).await;
+    assert_eq!(
+        document["structuredContent"]["description"],
+        "Water bill for May, paid by card."
+    );
 }

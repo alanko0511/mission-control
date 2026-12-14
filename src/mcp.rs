@@ -20,6 +20,7 @@ use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::description::{Description, MAX_DESCRIPTION_CHARS};
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata, Upload};
@@ -171,6 +172,13 @@ pub struct UploadParams {
     pub filename: String,
     /// The file's bytes, base64-encoded (standard alphabet, with padding).
     pub content_base64: String,
+    /// Required: a short plain-text summary of what the file is about
+    /// (1 to 2000 characters after trimming), e.g. "March power bill for
+    /// the house, due April 15". Searchable and shown in the web UI.
+    // `Option` so a missing value reaches `Description::required` and gets
+    // the same error message as a blank one; the schema still says required.
+    #[schemars(required, with = "String", length(min = 1, max = MAX_DESCRIPTION_CHARS))]
+    pub description: Option<String>,
     /// Optional metadata: title, correspondent, doc_type, doc_date
     /// (YYYY-MM-DD), owner (person; created if new), amounts, tags.
     #[serde(default)]
@@ -335,8 +343,9 @@ impl Tools {
     }
 
     #[tool(
-        description = "Upload a document (PDF, office file, CSV or image) as base64 with \
-                       optional metadata. Text is extracted locally (OCR for scans) before \
+        description = "Upload a document (PDF, office file, CSV or image) as base64 with a \
+                       required description (a short plain-text summary of what the file is \
+                       about, at most 2000 characters) and optional metadata. Text is extracted locally (OCR for scans) before \
                        this returns. Identical bytes are stored once: a re-upload returns the \
                        existing document with duplicate=true. Requires the write scope."
     )]
@@ -348,6 +357,8 @@ impl Tools {
         use base64::Engine;
 
         let bot = authorize(&parts, Scope::Write)?;
+        let description =
+            Description::required(params.description.as_deref()).map_err(|e| e.to_string())?;
         let state = &self.state;
         let max = state.max_upload_bytes;
         let encoded = params.content_base64.trim();
@@ -373,7 +384,7 @@ impl Tools {
             .ingest(Upload {
                 filename: params.filename,
                 bytes,
-                description: None,
+                description: Some(description),
                 metadata: params.metadata,
                 source,
                 extra,
