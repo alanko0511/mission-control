@@ -14,6 +14,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE = "${MC_IMAGE:-ghcr.io/alanko0511/mission-control}:${MC_IMAGE_TAG:-main}"
 BIND = "${BIND_IP:-127.0.0.1}:"
+PIPELINE = "pipeline.yml"
 DEPLOY_SECRETS = {
     "TS_OAUTH_CLIENT_ID",
     "TS_OAUTH_SECRET",
@@ -206,11 +207,11 @@ def tool_is_pinned(job, tool):
     digest = str(env.get(f"{prefix}_SHA256", ""))
     check(
         re.fullmatch(r"\d+\.\d+\.\d+", version) is not None,
-        f"ci.yml config job pins {prefix}_VERSION (x.y.z)",
+        f"{PIPELINE}: config job pins {prefix}_VERSION (x.y.z)",
     )
     check(
         re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
-        f"ci.yml config job pins {prefix}_SHA256 (64 hex characters)",
+        f"{PIPELINE}: config job pins {prefix}_SHA256 (64 hex characters)",
     )
     runs = [str(s.get("run", "")) for s in job.get("steps") or []]
     check(
@@ -220,100 +221,165 @@ def tool_is_pinned(job, tool):
             and "sha256sum -c" in r
             for r in runs
         ),
-        f"ci.yml config job downloads {tool} ${{{prefix}_VERSION}} and verifies ${{{prefix}_SHA256}}",
+        f"{PIPELINE}: config job downloads {tool} ${{{prefix}_VERSION}} and verifies ${{{prefix}_SHA256}}",
     )
     check(
         not any(re.search(rf"apt(-get)? install[^\n]*\b{tool}\b", r) for r in runs),
-        f"ci.yml config job does not install {tool} from apt",
+        f"{PIPELINE}: config job does not install {tool} from apt",
     )
 
 
-def check_ci():
-    ci = load(".github/workflows/ci.yml")
-    if ci is None:
+def as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def check_pipeline():
+    workflows = ROOT / ".github" / "workflows"
+    files = sorted(p.name for p in workflows.iterdir()) if workflows.is_dir() else []
+    check(
+        files == ["pipeline.yml"],
+        f".github/workflows holds one workflow, pipeline.yml (got {files})",
+    )
+    pipeline = load(f".github/workflows/{PIPELINE}")
+    if pipeline is None:
         return
-    triggers = ci.get("on") or {}
+    raw = text(f".github/workflows/{PIPELINE}")
+    check(pipeline.get("name") == "Pipeline", f"{PIPELINE} is named Pipeline")
+
+    # Triggers: pull requests run once (pull_request); main runs on push.
+    # No workflow_call, workflow_dispatch or pull_request_target.
+    triggers = pipeline.get("on") or {}
     check(
-        "pull_request" in triggers and "push" in triggers,
-        "ci.yml runs on pull_request and push",
+        isinstance(triggers, dict) and set(triggers) == {"pull_request", "push"},
+        f"{PIPELINE} triggers only on pull_request and push (got {sorted(triggers)})",
     )
     check(
-        (triggers.get("push") or {}).get("branches") == ["main"],
-        "ci.yml pushes: branches [main] only (pull requests run once, via pull_request)",
+        set((triggers.get("push") or {})) == {"branches"}
+        and (triggers.get("push") or {}).get("branches") == ["main"],
+        f"{PIPELINE} pushes: branches [main] only (pull requests run once, via pull_request)",
     )
-    check("pull_request_target" not in triggers, "ci.yml never uses pull_request_target")
-    check(ci.get("permissions") == {"contents": "read"}, "ci.yml: permissions contents: read")
-    raw = text(".github/workflows/ci.yml")
+    check(
+        pipeline.get("permissions") == {"contents": "read"},
+        f"{PIPELINE}: default permissions contents: read",
+    )
+    concurrency = pipeline.get("concurrency") or {}
+    check(
+        concurrency.get("group") == "pipeline-${{ github.workflow }}-${{ github.ref }}",
+        f"{PIPELINE}: concurrency group per workflow and ref",
+    )
+    check(
+        concurrency.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}",
+        f"{PIPELINE}: only pull request runs are cancelled; runs on main (deploys) never are",
+    )
+
+    jobs = pipeline.get("jobs") or {}
+    check(
+        set(jobs) == {"rust", "config", "build", "deploy"},
+        f"{PIPELINE} jobs are rust, config, build, deploy (got {sorted(jobs)})",
+    )
+    for name in ("rust", "config", "build"):
+        check(
+            "name" not in (jobs.get(name) or {}),
+            f"job {name} has no display name (its status check is reported as {name!r})",
+        )
+    rust = jobs.get("rust") or {}
+    config = jobs.get("config") or {}
+    build = jobs.get("build") or {}
+    job = jobs.get("deploy") or {}
+
+    # Stages: CI (rust, config) -> build -> deploy, each only after the
+    # previous ones passed.
+    for name in ("rust", "config"):
+        check(not (jobs.get(name) or {}).get("needs"), f"job {name} starts first (no needs)")
+    check(
+        sorted(as_list(build.get("needs"))) == ["config", "rust"],
+        "build needs [rust, config]",
+    )
+    check(as_list(job.get("needs")) == ["build"], "deploy needs build")
+    for name in ("rust", "config", "build"):
+        check(
+            "if" not in (jobs.get(name) or {}),
+            f"job {name} runs for pull requests and pushes alike (no if:)",
+        )
+    check(
+        job.get("if") == "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+        "deploy runs only on push to main (never for pull requests)",
+    )
+
+    # CI stage.
+    rust_raw = yaml.safe_dump(rust, width=1000)
     for needle, rule in (
-        ("cargo fmt --check", "ci.yml checks formatting"),
-        ("cargo clippy --all-targets -- -D warnings", "ci.yml runs clippy -D warnings"),
-        ("cargo build", "ci.yml builds"),
-        ("cargo test", "ci.yml runs the tests"),
-        ("postgres:17", "ci.yml tests against Postgres 17"),
-        ("Swatinem/rust-cache", "ci.yml caches cargo"),
-        ("check-config.sh", "ci.yml runs the config checks"),
+        ("cargo fmt --check", "rust job checks formatting"),
+        ("cargo clippy --all-targets -- -D warnings", "rust job runs clippy -D warnings"),
+        ("cargo build", "rust job builds"),
+        ("cargo test", "rust job runs the tests"),
+        ("postgres:17", "rust job tests against Postgres 17"),
+        ("Swatinem/rust-cache", "rust job caches cargo"),
     ):
-        check(needle in raw, rule)
-    check("on" in ci and "workflow_call" in triggers, "ci.yml can be called by deploy.yml")
-    config = (ci.get("jobs") or {}).get("config") or {}
+        check(needle in rust_raw, rule)
+    check(
+        "check-config.sh" in yaml.safe_dump(config, width=1000),
+        "config job runs the config checks",
+    )
     for tool in ("actionlint", "shellcheck"):
         tool_is_pinned(config, tool)
-    uses_are_pinned("ci.yml", ci)
-    no_secrets_in_scripts("ci.yml", ci)
 
-
-def check_deploy():
-    deploy = load(".github/workflows/deploy.yml")
-    if deploy is None:
-        return
-    triggers = deploy.get("on") or {}
-    check(set(triggers) == {"push"}, "deploy.yml triggers only on push")
-    check(
-        (triggers.get("push") or {}).get("branches") == ["main"],
-        "deploy.yml pushes: branches [main] only",
-    )
-    check(
-        deploy.get("permissions") == {"contents": "read"},
-        "deploy.yml: default permissions contents: read",
-    )
-    concurrency = deploy.get("concurrency") or {}
-    check(bool(concurrency.get("group")), "deploy.yml has a concurrency group")
-    check(
-        concurrency.get("cancel-in-progress") is False,
-        "deploy.yml never cancels a running deploy",
-    )
-
-    jobs = deploy.get("jobs") or {}
-    check(
-        jobs.get("test", {}).get("uses") == "./.github/workflows/ci.yml",
-        "deploy.yml reuses ci.yml as its test job",
-    )
-    build = jobs.get("build-and-push", {})
-    check(build.get("needs") == "test", "build-and-push needs test")
+    # Build stage.
     check(build.get("runs-on") == "ubuntu-24.04-arm", "the image builds on native arm64")
+    # Expressions are not allowed in permissions:, so packages: write cannot
+    # depend on the event; build is the one job that has it.
     check(
         build.get("permissions") == {"contents": "read", "packages": "write"},
-        "build-and-push alone gets packages: write",
+        "build alone gets packages: write",
     )
-    for name, job in jobs.items():
-        if name != "build-and-push":
+    for name, other in jobs.items():
+        if name != "build":
             check(
-                "packages" not in (job.get("permissions") or {}),
+                "packages" not in (other.get("permissions") or {}),
                 f"job {name} has no packages permission",
             )
-    build_raw = yaml.safe_dump(build)
+    build_raw = yaml.safe_dump(build, width=1000)
     for needle, rule in (
-        ("docker/login-action", "build-and-push logs in to GHCR"),
-        ("docker/build-push-action", "build-and-push uses build-push-action"),
-        ("type=gha", "build-and-push caches layers in GitHub Actions"),
+        ("docker/login-action", "build logs in to GHCR"),
+        ("docker/build-push-action", "build uses build-push-action"),
+        ("type=gha,scope=linux-arm64", "build caches layers in GitHub Actions (scope linux-arm64)"),
         ("ghcr.io/${{ github.repository }}:${{ github.sha }}", "image tagged with the sha"),
         ("ghcr.io/${{ github.repository }}:main", "image tagged main"),
+        ("org.opencontainers.image.revision=${{ github.sha }}", "image labelled with its revision"),
         ("secrets.GITHUB_TOKEN", "GHCR login uses GITHUB_TOKEN"),
     ):
         check(needle in build_raw, rule)
+    # Pull requests get a dry run: the image builds, nothing logs in to GHCR
+    # or pushes, and the layer cache is only read.
+    on_push = "github.event_name == 'push'"
+    build_steps = build.get("steps") or []
+    login = [s for s in build_steps if str(s.get("uses", "")).startswith("docker/login-action@")]
+    check(
+        len(login) == 1 and login[0].get("if") == on_push,
+        f"build logs in to GHCR only on push (if: {on_push})",
+    )
+    for step in build_steps:
+        if "secrets." in yaml.safe_dump(step, width=1000):
+            check(step.get("if") == on_push, "build uses secrets only in steps gated on push")
+    image = [s for s in build_steps if str(s.get("uses", "")).startswith("docker/build-push-action@")]
+    inputs = (image[0].get("with") or {}) if len(image) == 1 else {}
+    check(
+        inputs.get("push") == "${{ %s }}" % on_push,
+        "build pushes the image only on push (pull requests are a dry run)",
+    )
+    check(
+        inputs.get("cache-from") == "type=gha,scope=linux-arm64",
+        "build reads the GitHub Actions layer cache (scope linux-arm64)",
+    )
+    check(
+        inputs.get("cache-to")
+        == "${{ %s && 'type=gha,scope=linux-arm64,mode=max' || '' }}" % on_push,
+        "build writes the layer cache only on push (pull requests only read it)",
+    )
 
-    job = jobs.get("deploy", {})
-    check(job.get("needs") == "build-and-push", "deploy needs build-and-push")
+    # Deploy stage.
     check(job.get("environment") == "production", "deploy runs in the production environment")
     check(job.get("permissions") == {"contents": "read"}, "deploy job: contents: read")
     steps = job.get("steps", [])
@@ -336,11 +402,22 @@ def check_deploy():
     for option in ("StrictHostKeyChecking=yes", "UserKnownHostsFile=", "IdentitiesOnly=yes"):
         check(option in scripts, f"ssh uses {option}")
     check("umask 077" in scripts or "chmod 600" in scripts, "key files are 0600")
-    used = set(re.findall(r"secrets\.([A-Z_]+)", text(".github/workflows/deploy.yml")))
+    check(
+        any("rm -f" in s.get("run", "") and s.get("if") == "always()" for s in steps),
+        "deploy always removes the SSH key",
+    )
+    used = set(re.findall(r"secrets\.([A-Z_]+)", raw))
     check(
         used - {"GITHUB_TOKEN"} == DEPLOY_SECRETS,
-        f"deploy.yml uses exactly the documented secrets (got {sorted(used)})",
+        f"{PIPELINE} uses exactly the documented secrets (got {sorted(used)})",
     )
+    for name, other in jobs.items():
+        if name != "deploy":
+            check(
+                set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(other, width=1000)))
+                <= {"GITHUB_TOKEN"},
+                f"job {name} uses no deploy secrets (only the deploy job does)",
+            )
     for secret in ("DEPLOY_USER", "DEPLOY_HOST", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS"):
         check(
             any(
@@ -349,8 +426,8 @@ def check_deploy():
             ),
             f"{secret} reaches the script through env:",
         )
-    uses_are_pinned("deploy.yml", deploy)
-    no_secrets_in_scripts("deploy.yml", deploy)
+    uses_are_pinned(PIPELINE, pipeline)
+    no_secrets_in_scripts(PIPELINE, pipeline)
 
 
 def check_docker():
@@ -385,8 +462,7 @@ def check_env_example():
 
 def main():
     check_compose()
-    check_ci()
-    check_deploy()
+    check_pipeline()
     check_docker()
     check_env_example()
     for rule in failures:

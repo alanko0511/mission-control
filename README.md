@@ -1,6 +1,6 @@
 # mission-control
 
-[![CI](https://github.com/alanko0511/mission-control/actions/workflows/ci.yml/badge.svg)](https://github.com/alanko0511/mission-control/actions/workflows/ci.yml)
+[![Pipeline](https://github.com/alanko0511/mission-control/actions/workflows/pipeline.yml/badge.svg?branch=main)](https://github.com/alanko0511/mission-control/actions/workflows/pipeline.yml?query=branch%3Amain)
 
 A self-hosted "home data warehouse": one Rust program that ingests documents
 (PDF and office files), extracts their text locally to Markdown, keeps the
@@ -280,11 +280,13 @@ itself and passes the app settings above through.
 
 ## Deployment
 
-CI (`.github/workflows/ci.yml`) checks formatting, clippy, build, tests
-and the deployment files on every pull request and push to `main`. On `main`,
-`.github/workflows/deploy.yml` builds the arm64 image, pushes
-`ghcr.io/<owner>/<repo>:<sha>` and `:main`, joins the private network
-with Tailscale and runs `ssh <deploy user>@<app host> "deploy <sha>"`.
+One workflow, `.github/workflows/pipeline.yml`, runs in stages, each only
+after the previous ones passed: CI (`rust`: formatting, clippy, build,
+tests; `config`: the deployment files), then `build`, then `deploy`. For a
+pull request, `build` is a dry run of the arm64 image build (no push, no
+deploy). On `main`, `build` pushes `ghcr.io/<owner>/<repo>:<sha>` and
+`:main`, and `deploy` joins the private network with Tailscale and runs
+`ssh <deploy user>@<app host> "deploy <sha>"`.
 On the app host that key may only run a forced command
 ([`deploy/deploy.sh`](deploy/deploy.sh), an example), which accepts:
 
