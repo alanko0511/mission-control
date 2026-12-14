@@ -137,3 +137,55 @@ async fn ingestor(
         search,
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(std::iter::once("mission-control").chain(args.iter().copied()))
+            .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn create_token_defaults_to_read_scope() {
+        match parse(&["create-token", "--name", "bot"]).unwrap() {
+            Command::CreateToken { name, scopes } => {
+                assert_eq!(name, "bot");
+                assert_eq!(scopes, [Scope::Read]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_token_accepts_repeated_scopes() {
+        match parse(&[
+            "create-token",
+            "--name",
+            "bot",
+            "--scope",
+            "read",
+            "--scope",
+            "write",
+        ])
+        .unwrap()
+        {
+            Command::CreateToken { scopes, .. } => assert_eq!(scopes, [Scope::Read, Scope::Write]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_invocations_are_rejected() {
+        assert!(parse(&["create-token"]).is_err(), "name is required");
+        assert!(parse(&["create-token", "--name", "b", "--scope", "admin"]).is_err());
+        assert!(parse(&["revoke-token"]).is_err());
+        assert!(parse(&["bogus"]).is_err());
+        assert!(matches!(
+            parse(&["revoke-token", "--name", "bot"]).unwrap(),
+            Command::RevokeToken { name } if name == "bot"
+        ));
+        assert!(matches!(parse(&["serve"]).unwrap(), Command::Serve));
+    }
+}

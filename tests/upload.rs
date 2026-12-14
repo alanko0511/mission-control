@@ -289,3 +289,47 @@ async fn documents_and_originals_need_the_read_scope(db: PgPool) {
     let missing = api.get(&reader, "/api/documents/999999/original").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test]
+async fn the_bearer_scheme_is_case_insensitive_and_required(db: PgPool) {
+    let api = Api::new(db);
+    let reader = api.token("reader", &[Scope::Read]).await;
+    let with_header = |value: String| {
+        Request::get("/api/documents/1")
+            .header(header::AUTHORIZATION, value)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Authenticated (the document does not exist, so 404 rather than 401).
+    for value in [format!("bearer {reader}"), format!("  BEARER   {reader} ")] {
+        let reply = api.send(with_header(value.clone())).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{value:?}");
+    }
+    for value in [
+        format!("Basic {reader}"),
+        format!("Token {reader}"),
+        reader.clone(),
+        "Bearer".to_owned(),
+    ] {
+        let reply = api.send(with_header(value.clone())).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{value:?}");
+    }
+}
+
+#[sqlx::test]
+async fn internal_errors_do_not_leak_details(db: PgPool) {
+    let api = Api::new(db.clone());
+    let writer = api.token("writer", &[Scope::Write]).await;
+    let reader = api.token("reader", &[Scope::Read]).await;
+    let created = api.upload(Some(&writer), simple_upload()).await;
+    let id = created.json()["document"]["id"].as_i64().unwrap();
+
+    // The original vanished from the store (e.g. the share is not mounted).
+    std::fs::remove_dir_all(api.harness.originals.path()).unwrap();
+    let reply = api
+        .get(&reader, &format!("/api/documents/{id}/original"))
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.json(), serde_json::json!({"error": "internal error"}));
+}

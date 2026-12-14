@@ -356,3 +356,36 @@ async fn anydoc_end_to_end(db: PgPool) {
         Some("OCR models not configured (set OCR_MODELS_DIR)")
     );
 }
+
+/// Waits until `n` extractions are in progress, so concurrent ingests of
+/// the same bytes all get past the duplicate check before any inserts.
+struct RendezvousExtractor(std::sync::Barrier);
+
+impl mission_control::extract::Extractor for RendezvousExtractor {
+    fn extract(
+        &self,
+        bytes: &[u8],
+        kind: mission_control::extract::FileKind,
+    ) -> Result<mission_control::extract::Extracted, ExtractError> {
+        self.0.wait();
+        FakeExtractor(Ok(())).extract(bytes, kind)
+    }
+}
+
+#[sqlx::test]
+async fn concurrent_uploads_of_the_same_bytes_make_one_document(db: PgPool) {
+    let extractor = Arc::new(RendezvousExtractor(std::sync::Barrier::new(2)));
+    let harness = Harness::new(&db, extractor, MemoryIndex::default());
+    let bytes = b"%PDF-1.4 raced";
+
+    let (a, b) = tokio::join!(
+        harness.ingestor.ingest(upload("a.pdf", bytes)),
+        harness.ingestor.ingest(upload("b.pdf", bytes)),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+
+    assert_eq!(a.document_id, b.document_id);
+    assert_eq!([a.duplicate, b.duplicate].iter().filter(|d| **d).count(), 1);
+    assert_eq!(count(&db, "documents").await, 1);
+    assert_eq!(harness.index.documents().len(), 1);
+}
