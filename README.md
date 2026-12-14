@@ -1,5 +1,7 @@
 # mission-control
 
+[![CI](https://github.com/alanko0511/mission-control/actions/workflows/ci.yml/badge.svg)](https://github.com/alanko0511/mission-control/actions/workflows/ci.yml)
+
 A self-hosted "home data warehouse": one Rust program that ingests documents
 (PDF and office files), extracts their text locally to Markdown, keeps the
 originals on a configurable directory (for example a mounted NAS share),
