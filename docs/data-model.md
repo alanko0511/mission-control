@@ -70,8 +70,8 @@ Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}
 | `source`, `external_id` | **UNIQUE together**. Producers (bots/importers) choose a stable `external_id` within their `source`, which makes `add_records` an idempotent upsert (`ON CONFLICT (source, external_id) DO UPDATE`). The same `external_id` under a different `source` is a different record. |
 | `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
 | `period_start`, `period_end` | optional period the record covers (billing or usage period). A `CHECK` keeps `period_start <= period_end`; either may be NULL. |
-| `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). |
-| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). |
+| `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). **Sign convention:** amounts are signed from the account holder's point of view, negative = money out (a purchase is `-4.50`, a salary deposit `2500.00`); balances are the balance as stated. The `spending_by_counterparty` preset relies on this. |
+| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. |
 | `counterparty`, `description` | merchant/payee and free text, both searchable. |
 | `data` | jsonb object with kind-specific fields. |
 
@@ -103,12 +103,16 @@ Derived from Postgres by `src/search/` and rebuilt by `reindex`.
 
 | index | searchable | filterable | sortable |
 |---|---|---|---|
-| `documents` | title, correspondent, doc_type, tags, original_filename, markdown | doc_type, correspondent, owner, tags, source, mime, extraction_status, doc_date_ts, created_at_ts | doc_date_ts, created_at_ts |
+| `documents` | title, correspondent, doc_type, tags, original_filename, markdown | doc_type, correspondent, owner, tags, source, mime, extraction_status, doc_date_ts, created_at_ts, amount_values | doc_date_ts, created_at_ts |
 | `records` | description, counterparty, account, kind, source, external_id | kind, source, currency, account_id, document_id, occurred_on_ts, amount | occurred_on_ts, amount |
 
 Dates are indexed as `YYYY-MM-DD` strings and as Unix-second `*_ts`
 numbers (Meilisearch filters ranges and sorts only on numbers). Record
 amounts are floats in the index; Postgres keeps the exact decimal.
+Documents also carry `amount_values`, the numeric values of their
+`amounts`, so the `search` tool's amount filter matches a document when
+any of its amounts is in range. After upgrading, run `reindex` once so the
+new filterable attribute is applied.
 
 ## Deliberately not (yet) included
 

@@ -9,20 +9,47 @@ them to AI bots through an MCP server and to people through a small web UI.
 
 > **Status: early development.** What works today: configuration, database
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
-> (HTTP upload API and an optional inbox directory) with local text
-> extraction and OCR, the originals store, and search indexing with
-> `reindex`. The MCP tools and the web UI are coming next.
+> (HTTP upload API, MCP and an optional inbox directory) with local text
+> extraction and OCR, the originals store, search indexing with `reindex`,
+> and the MCP server with its five tools. The web UI and Docker packaging
+> are coming next.
 
 ## How ingestion works
 
 ```
 HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>.<ext>)
 inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, OCR fallback (local only)
-(MCP, later)─┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
+MCP upload ──┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
                                                  └─► Meilisearch index (rebuildable with `reindex`)
 ```
 
 Extraction details, crate versions and known gaps: [docs/extraction.md](docs/extraction.md).
+
+**Extraction runs inline:** an upload (HTTP or MCP) returns once the text
+is extracted, so a large scan that needs OCR makes that request slow (at
+most two extractions run at once). This keeps the system simple and the
+result immediate. A background queue (the reserved `queued` state of
+`ingestion_jobs`) is a possible later option if uploads start timing out.
+
+## MCP server
+
+Bots connect to `POST /mcp` (MCP streamable HTTP, stateless, JSON
+responses) with `Authorization: Bearer <token>`. Tools:
+
+| tool | scope | what it does |
+|---|---|---|
+| `search` | read | full-text search over documents and records, filtered by type, source, date range and amount range |
+| `get_document` | read | a document's Markdown, tags, metadata, linked records and the URL of its page |
+| `query` | read | read-only SQL (one statement, read-only transaction, timeout, row cap) or named presets such as `spending_by_counterparty` |
+| `add_records` | write | idempotent batch upsert of records keyed by `source` + `external_id` |
+| `upload_document` | write | base64 file plus metadata, through the same ingest pipeline as uploads |
+
+A missing or invalid token gets 401; a token without the tool's scope gets
+an error result. Bots usually reach the server by a name other than
+`localhost`, so set `MCP_ALLOWED_HOSTS` (rmcp rejects unknown `Host`
+headers with 403) and `PUBLIC_BASE_URL` (used in document links). Tool
+schemas, client configuration and the `query` guard rails, including the
+recommended `QUERY_ROLE`: [docs/mcp.md](docs/mcp.md).
 
 ## Security
 
@@ -30,10 +57,16 @@ The web UI has **no login**. Only expose it on a private network, or put it
 behind a reverse proxy that handles authentication. The default bind address
 is loopback (`127.0.0.1:8080`).
 
-The bot API (`/api/...`) requires a per-bot bearer token with the right
-scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
+The bot API (`/api/...`) and the MCP endpoint (`/mcp`) require a per-bot
+bearer token with the right scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
 Extraction and OCR run locally: document contents are never sent to an
-outside service.
+outside service. The MCP `query` tool runs bot SQL read-only with a
+timeout; in production also set `QUERY_ROLE` to a SELECT-only role and
+never connect the app as a Postgres superuser (see
+[docs/mcp.md](docs/mcp.md#query-read)). The web UI (next) will support
+optional HTTP basic auth through `UI_BASIC_AUTH_USER` and
+`UI_BASIC_AUTH_PASSWORD`, off by default; it is still meant for a private
+network only.
 
 ## Quick start (development)
 
@@ -121,7 +154,13 @@ the error "OCR models not configured". To enable it:
 | `INBOX_DIR` | unset | optional watched inbox |
 | `INBOX_POLL_SECS` | `30` | inbox scan interval |
 | `BIND_ADDR` | `127.0.0.1:8080` | |
-| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | uploads and inbox files |
+| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | uploads (HTTP and MCP) and inbox files |
+| `PUBLIC_BASE_URL` | `http://<BIND_ADDR>` | base of document page links handed to bots |
+| `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | `Host` values `/mcp` accepts (comma-separated `host` or `host:port`) |
+| `MCP_MAX_BODY_BYTES` | base64 of `MAX_UPLOAD_BYTES` + 1 MiB | largest `/mcp` request |
+| `QUERY_TIMEOUT_SECS` | `5` | `statement_timeout` for the `query` tool |
+| `QUERY_MAX_ROWS` | `500` | row cap for the `query` tool |
+| `QUERY_ROLE` | unset | Postgres role `query` runs as (`SET LOCAL ROLE`); recommended |
 | `OCR_MODELS_DIR` | unset | OCR model directory; unset disables OCR |
 | `OCR_LANGUAGE` | `en` | `en` or `latin` |
 | `ORT_DYLIB_PATH` | `libonnxruntime.so` on the library path | ONNX Runtime shared library |
@@ -149,6 +188,7 @@ MEILI_URL=http://127.0.0.1:7700 cargo test --test meili -- --ignored
 
 - [docs/data-model.md](docs/data-model.md): database schema (proposal)
 - [docs/extraction.md](docs/extraction.md): extraction pipeline and library research
+- [docs/mcp.md](docs/mcp.md): MCP endpoint, tools and their schemas, client setup
 
 ## License
 
