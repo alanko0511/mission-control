@@ -318,3 +318,51 @@ async fn request_bodies_over_the_mcp_limit_are_refused(db: PgPool) {
         .await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[sqlx::test]
+async fn get_document_returns_text_metadata_records_and_a_link(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let writer = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
+    let created = mcp
+        .call(
+            &writer,
+            "upload_document",
+            json!({"filename": "bill.pdf", "content_base64": base64(b"%PDF-1.4 a bill"),
+                   "metadata": {"title": "February bill", "tags": ["utilities", "2026"]}}),
+        )
+        .await;
+    let id = created["structuredContent"]["document_id"]
+        .as_i64()
+        .unwrap();
+    let mut linked = transaction("tx-9", "-81.20");
+    linked["document_id"] = json!(id);
+    mcp.call(&writer, "add_records", json!({"records": [linked]}))
+        .await;
+
+    let result = mcp.call(&writer, "get_document", json!({"id": id})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    let document = &result["structuredContent"];
+    assert_eq!(document["id"], id);
+    assert_eq!(document["title"], "February bill");
+    assert_eq!(document["tags"], json!(["utilities", "2026"]));
+    assert_eq!(document["markdown"], "extracted 15 bytes");
+    assert_eq!(document["mime"], "application/pdf");
+    assert_eq!(
+        document["url"],
+        format!("https://records.example.com/documents/{id}")
+    );
+    assert_eq!(document["records"][0]["external_id"], "tx-9");
+    assert!(document.get("file_ref").is_none());
+
+    let missing = mcp
+        .call(&writer, "get_document", json!({"id": 999_999}))
+        .await;
+    assert_eq!(missing["isError"], true);
+    assert_eq!(text(&missing), "document 999999 not found");
+
+    let write_only = mcp.token("uploader", &[Scope::Write]).await;
+    let denied = mcp
+        .call(&write_only, "get_document", json!({"id": id}))
+        .await;
+    assert_eq!(text(&denied), "this token lacks the read scope");
+}

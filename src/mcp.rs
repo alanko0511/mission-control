@@ -20,10 +20,11 @@ use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::documents;
+use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata, Upload};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
+use crate::search::RecordEntry;
 use crate::tokens::{Bot, Scope};
 
 /// Settings for the `/mcp` endpoint.
@@ -81,6 +82,23 @@ fn internal(e: impl std::fmt::Display) -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Placeholder {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetDocumentParams {
+    /// Document id (from search results or upload_document).
+    pub id: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentView {
+    #[serde(flatten)]
+    pub document: Document,
+    /// The document's page in the web UI (original file next to its text).
+    pub url: String,
+    /// Records linked to this document.
+    pub records: Vec<RecordEntry>,
+}
 
 /// Link to a document's page in the web UI.
 fn document_url(state: &AppState, id: i64) -> String {
@@ -151,14 +169,30 @@ impl Tools {
         Err("not implemented yet".into())
     }
 
-    #[tool(description = "A document's Markdown text, tags, metadata and a link to its page.")]
+    #[tool(
+        description = "Get one document: its extracted Markdown text, tags, metadata \
+                       (correspondent, type, date, owner, amounts), linked records and the URL \
+                       of its page, which shows the original file. Requires the read scope."
+    )]
     async fn get_document(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(_): Parameters<Placeholder>,
-    ) -> Result<Json<serde_json::Value>, String> {
+        Parameters(params): Parameters<GetDocumentParams>,
+    ) -> Result<Json<DocumentView>, String> {
         authorize(&parts, Scope::Read)?;
-        Err("not implemented yet".into())
+        let state = &self.state;
+        let document = documents::get(&state.db, params.id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| format!("document {} not found", params.id))?;
+        let records = records::for_document(&state.db, document.id)
+            .await
+            .map_err(internal)?;
+        Ok(Json(DocumentView {
+            url: document_url(state, document.id),
+            document,
+            records,
+        }))
     }
 
     #[tool(description = "Read-only SQL or a named preset query.")]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::ingest::is_decimal;
-use crate::search::{self, SearchIndex};
+use crate::search::{self, RecordEntry, SearchIndex};
 
 /// Most records accepted in one call.
 pub const MAX_BATCH: usize = 1000;
@@ -338,5 +338,19 @@ async fn account_id(
     .bind(&account.institution)
     .bind(&account.name)
     .fetch_one(&mut **tx)
+    .await
+}
+
+/// Records linked to a document, oldest first.
+pub async fn for_document(
+    pool: &PgPool,
+    document_id: i64,
+) -> Result<Vec<RecordEntry>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{} WHERE r.document_id = $1 ORDER BY r.occurred_on, r.id",
+        search::RECORD_SELECT
+    )))
+    .bind(document_id)
+    .fetch_all(pool)
     .await
 }
