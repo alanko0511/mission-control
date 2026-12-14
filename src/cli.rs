@@ -153,6 +153,7 @@ pub async fn app_state(
             allowed_hosts: config.mcp_allowed_hosts.clone(),
             max_body_bytes: config.mcp_max_body_bytes,
         },
+        ui_basic_auth: config.ui_basic_auth.clone(),
     })
 }
 

@@ -14,6 +14,8 @@ use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Met
 use mission_control::http::{AppState, router};
 use mission_control::ingest::{Amount, Metadata, Upload};
 use mission_control::search::MemoryIndex;
+use mission_control::tokens::{self, Scope};
+use mission_control::ui::auth::BasicCredentials;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -22,6 +24,7 @@ const MAX_UPLOAD: usize = 4096;
 struct Ui {
     db: PgPool,
     harness: Harness,
+    basic_auth: Option<BasicCredentials>,
 }
 
 struct Page {
@@ -45,17 +48,35 @@ impl Extractor for MarkdownExtractor {
 impl Ui {
     fn new(db: PgPool) -> Self {
         let harness = Harness::basic(&db);
-        Self { db, harness }
+        Self {
+            db,
+            harness,
+            basic_auth: None,
+        }
+    }
+
+    fn with_basic_auth(db: PgPool, user: &str, password: &str) -> Self {
+        Self {
+            basic_auth: Some(BasicCredentials::new(user, password)),
+            ..Self::new(db)
+        }
     }
 
     fn extracting(db: PgPool, markdown: &'static str) -> Self {
         let extractor = Arc::new(MarkdownExtractor(markdown));
         let harness = Harness::new(&db, extractor, MemoryIndex::default());
-        Self { db, harness }
+        Self {
+            db,
+            harness,
+            basic_auth: None,
+        }
     }
 
     fn state(&self) -> AppState {
-        self.harness.state(&self.db, MAX_UPLOAD)
+        AppState {
+            ui_basic_auth: self.basic_auth.clone(),
+            ..self.harness.state(&self.db, MAX_UPLOAD)
+        }
     }
 
     async fn send(&self, request: Request<Body>) -> Page {
@@ -831,4 +852,116 @@ async fn cross_site_uploads_are_refused(db: PgPool) {
     }
     let listed = linked_ids(&ui.get("/documents").await.body);
     assert_eq!(listed.len(), 1, "only the same-origin upload is stored");
+}
+
+fn basic(user: &str, password: &str) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    format!("Basic {encoded}")
+}
+
+fn get_with(path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut request = Request::get(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+#[sqlx::test]
+async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
+    let ui = Ui::with_basic_auth(db, "operator", "correct horse");
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+    let paths = [
+        "/".to_owned(),
+        "/documents".to_owned(),
+        format!("/documents/{id}"),
+        format!("/documents/{id}/file"),
+        "/upload".to_owned(),
+        "/static/app.css".to_owned(),
+    ];
+    let good = basic("operator", "correct horse");
+    let refused = [
+        None,
+        Some(basic("operator", "wrong")),
+        Some(basic("intruder", "correct horse")),
+        Some(basic("operator", "correct horse!")),
+        Some("Basic not-base64!".to_owned()),
+        Some("Bearer correct horse".to_owned()),
+    ];
+
+    for path in &paths {
+        for authorization in &refused {
+            let headers: Vec<(&str, &str)> = authorization
+                .iter()
+                .map(|value| ("Authorization", value.as_str()))
+                .collect();
+            let page = ui.send(get_with(path, &headers)).await;
+            assert_eq!(
+                page.status,
+                StatusCode::UNAUTHORIZED,
+                "{path} {authorization:?}"
+            );
+            assert_eq!(
+                page.header(header::WWW_AUTHENTICATE),
+                r#"Basic realm="mission-control", charset="UTF-8""#
+            );
+            assert!(!page.body.contains("Hydro"), "{path}: nothing leaks");
+        }
+        let page = ui.send(get_with(path, &[("Authorization", &good)])).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+    }
+
+    let upload = ui
+        .upload(multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))), &[])
+        .await;
+    assert_eq!(upload.status, StatusCode::UNAUTHORIZED);
+    let upload = ui
+        .upload(
+            multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))),
+            &[("Authorization", &good)],
+        )
+        .await;
+    assert_eq!(upload.status, StatusCode::CREATED);
+}
+
+#[sqlx::test]
+async fn basic_auth_leaves_health_api_and_mcp_to_their_own_auth(db: PgPool) {
+    let ui = Ui::with_basic_auth(db.clone(), "operator", "correct horse");
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+    let token = tokens::create(&db, "reader-bot", &[Scope::Read])
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+
+    assert_eq!(ui.get("/healthz").await.status, StatusCode::OK);
+    assert_eq!(ui.get("/readyz").await.status, StatusCode::OK);
+
+    let api = ui
+        .send(get_with(
+            &format!("/api/documents/{id}"),
+            &[("Authorization", &bearer)],
+        ))
+        .await;
+    assert_eq!(api.status, StatusCode::OK);
+    let api = ui.get(&format!("/api/documents/{id}")).await;
+    assert_eq!(api.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(api.header(header::WWW_AUTHENTICATE), "Bearer");
+
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test-client", "version": "1.0"}
+        }
+    });
+    let mcp = Request::post("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(initialize.to_string()))
+        .unwrap();
+    assert_eq!(ui.send(mcp).await.status, StatusCode::OK);
 }

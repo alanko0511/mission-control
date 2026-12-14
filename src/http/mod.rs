@@ -23,6 +23,7 @@ use crate::ingest::Ingestor;
 use crate::mcp::{self, McpSettings};
 use crate::query::Sandbox;
 use crate::search::SearchIndex;
+use crate::ui::auth::BasicCredentials;
 use error::ApiError;
 
 /// Room for multipart boundaries and metadata fields on top of the file.
@@ -43,6 +44,8 @@ pub struct AppState {
     /// Limits and role for the `query` tool.
     pub sandbox: Sandbox,
     pub mcp: McpSettings,
+    /// Basic-auth credentials for the web UI; `None` leaves it open.
+    pub ui_basic_auth: Option<BasicCredentials>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -62,7 +65,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(middleware::from_fn_with_state(state.clone(), require_bot))
                 .service(mcp::service(state.clone())),
         )
-        .merge(crate::ui::routes(upload_limit))
+        .merge(crate::ui::routes(state.clone(), upload_limit))
         .with_state(state)
 }
 

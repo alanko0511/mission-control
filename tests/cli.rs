@@ -67,3 +67,25 @@ async fn serve_wiring_uses_the_configured_store_and_upload_limit(db: PgPool) {
     let too_big = app.oneshot(upload(&token, &[b'x'; 1001])).await.unwrap();
     assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[sqlx::test]
+async fn serve_wiring_turns_on_ui_basic_auth(db: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    let originals = root.path().to_str().unwrap().to_owned();
+    let config = Config::from_lookup(|key| match key {
+        "DATABASE_URL" => Some("postgres://unused.example.com/db".into()),
+        "ORIGINALS_DIR" => Some(originals.clone()),
+        "UI_BASIC_AUTH_USER" => Some("operator".into()),
+        "UI_BASIC_AUTH_PASSWORD" => Some("example-password".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = cli::app_state(&config, db, Arc::new(MemoryIndex::default()))
+        .await
+        .unwrap();
+    let response = router(state)
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

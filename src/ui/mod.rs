@@ -1,6 +1,7 @@
 //! The browsing web UI: server-rendered askama pages, with htmx for
 //! partial updates. Meant for a private network (see the README).
 
+pub mod auth;
 mod markdown;
 
 use askama::Template;
@@ -22,8 +23,9 @@ use crate::ingest::{IngestError, Upload};
 use crate::records;
 use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
 
-/// The UI routes. `upload_limit` caps the `/upload` request body.
-pub fn routes(upload_limit: usize) -> Router<AppState> {
+/// The UI routes, behind basic auth if configured in `state`.
+/// `upload_limit` caps the `/upload` request body.
+pub fn routes(state: AppState, upload_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/", get(search_page))
         .route("/documents", get(list_page))
@@ -36,7 +38,31 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
                 .post(upload)
                 .layer(DefaultBodyLimit::max(upload_limit)),
         )
+        .layer(middleware::from_fn_with_state(state, require_basic_auth))
         .layer(middleware::map_response(security_headers))
+}
+
+/// With `UI_BASIC_AUTH_*` set, a request without the right credentials
+/// gets 401 and a challenge, before any handler runs.
+async fn require_basic_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    match &state.ui_basic_auth {
+        Some(credentials) if !credentials.accepts(request.headers().get(header::AUTHORIZATION)) => {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    r#"Basic realm="mission-control", charset="UTF-8""#,
+                )],
+                "Authentication required.",
+            )
+                .into_response()
+        }
+        _ => next.run(request).await,
+    }
 }
 
 /// Pages load scripts, styles, images and frames from this origin only:

@@ -79,6 +79,7 @@ impl Harness {
                 allowed_hosts: vec!["localhost".into()],
                 max_body_bytes: 64 * 1024,
             },
+            ui_basic_auth: None,
         }
     }
 }

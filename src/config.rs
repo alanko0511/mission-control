@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::extract::ocr::{OcrConfig, OcrLanguage};
+use crate::ui::auth::BasicCredentials;
 
 const DEFAULT_MEILI_URL: &str = "http://127.0.0.1:7700";
 const DEFAULT_ORIGINALS_DIR: &str = "./data/originals";
@@ -55,6 +56,9 @@ pub struct Config {
     pub query_max_rows: usize,
     /// Postgres role the `query` tool runs as (`QUERY_ROLE`), if set.
     pub query_role: Option<String>,
+    /// HTTP basic auth for the web UI (`UI_BASIC_AUTH_USER` and
+    /// `UI_BASIC_AUTH_PASSWORD`, both or neither); off when unset.
+    pub ui_basic_auth: Option<BasicCredentials>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -146,6 +150,28 @@ impl Config {
             ));
         }
 
+        let ui_basic_auth = match (get("UI_BASIC_AUTH_USER"), get("UI_BASIC_AUTH_PASSWORD")) {
+            (None, None) => None,
+            (Some(user), Some(password)) => {
+                if user.contains(':') {
+                    return Err(invalid("UI_BASIC_AUTH_USER", "must not contain ':'"));
+                }
+                Some(BasicCredentials::new(user, password))
+            }
+            (Some(_), None) => {
+                return Err(invalid(
+                    "UI_BASIC_AUTH_PASSWORD",
+                    "must be set together with UI_BASIC_AUTH_USER",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "UI_BASIC_AUTH_USER",
+                    "must be set together with UI_BASIC_AUTH_PASSWORD",
+                ));
+            }
+        };
+
         let ocr = OcrConfig {
             models_dir: get("OCR_MODELS_DIR").map(PathBuf::from),
             language: match get("OCR_LANGUAGE") {
@@ -175,6 +201,7 @@ impl Config {
             query_timeout,
             query_max_rows,
             query_role,
+            ui_basic_auth,
         })
     }
 }
@@ -216,6 +243,7 @@ impl fmt::Debug for Config {
             .field("query_timeout", &self.query_timeout)
             .field("query_max_rows", &self.query_max_rows)
             .field("query_role", &self.query_role)
+            .field("ui_basic_auth", &self.ui_basic_auth)
             .finish()
     }
 }
@@ -385,6 +413,43 @@ mod tests {
                 other => panic!("{key}={value}: expected Invalid, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn ui_basic_auth_needs_both_user_and_password() {
+        assert_eq!(config(&[("DATABASE_URL", DB)]).unwrap().ui_basic_auth, None);
+        let both = config(&[
+            ("DATABASE_URL", DB),
+            ("UI_BASIC_AUTH_USER", "operator"),
+            ("UI_BASIC_AUTH_PASSWORD", "correct horse"),
+        ])
+        .unwrap();
+        assert_eq!(
+            both.ui_basic_auth,
+            Some(BasicCredentials::new("operator", "correct horse"))
+        );
+        assert!(!format!("{both:?}").contains("correct horse"));
+        for (key, value) in [
+            ("UI_BASIC_AUTH_USER", "operator"),
+            ("UI_BASIC_AUTH_PASSWORD", "correct horse"),
+        ] {
+            assert!(
+                matches!(
+                    config(&[("DATABASE_URL", DB), (key, value)]),
+                    Err(ConfigError::Invalid { .. })
+                ),
+                "only {key} set"
+            );
+        }
+        assert!(
+            config(&[
+                ("DATABASE_URL", DB),
+                ("UI_BASIC_AUTH_USER", "a:b"),
+                ("UI_BASIC_AUTH_PASSWORD", "x"),
+            ])
+            .is_err(),
+            "a colon cannot be part of a basic-auth user name"
+        );
     }
 
     #[test]
