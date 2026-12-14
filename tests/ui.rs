@@ -738,3 +738,55 @@ async fn pages_load_the_embedded_htmx_and_stylesheet(db: PgPool) {
         StatusCode::NOT_FOUND
     );
 }
+
+#[sqlx::test]
+async fn ui_responses_carry_security_headers(db: PgPool) {
+    let ui = Ui::new(db);
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+
+    let paths = [
+        "/".to_owned(),
+        "/documents".to_owned(),
+        format!("/documents/{id}"),
+        "/documents/999".to_owned(),
+        "/upload".to_owned(),
+        "/static/app.css".to_owned(),
+        format!("/documents/{id}/file"),
+    ];
+    for path in &paths {
+        let page = ui.get(path).await;
+        assert_eq!(
+            page.header(header::X_CONTENT_TYPE_OPTIONS),
+            "nosniff",
+            "{path}"
+        );
+        assert_eq!(page.header(header::X_FRAME_OPTIONS), "SAMEORIGIN", "{path}");
+        assert_eq!(
+            page.header(header::REFERRER_POLICY),
+            "same-origin",
+            "{path}"
+        );
+        let csp = page.header(header::CONTENT_SECURITY_POLICY);
+        assert!(csp.contains("frame-ancestors 'self'"), "{path}: {csp}");
+    }
+
+    // HTML pages: only same-origin scripts, styles, images and frames; no
+    // inline script, no plugins.
+    let csp = ui.get("/").await.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for directive in [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self'",
+        "frame-src 'self'",
+        "connect-src 'self'",
+        "form-action 'self'",
+        "base-uri 'none'",
+    ] {
+        assert!(csp.contains(directive), "{directive} missing from {csp}");
+    }
+    assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"));
+}

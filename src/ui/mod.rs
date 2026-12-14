@@ -7,6 +7,7 @@ use askama::Template;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::NaiveDate;
@@ -35,6 +36,36 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
                 .post(upload)
                 .layer(DefaultBodyLimit::max(upload_limit)),
         )
+        .layer(middleware::map_response(security_headers))
+}
+
+/// Pages load scripts, styles, images and frames from this origin only:
+/// no inline script or style, no plugins, no eval (htmx runs with
+/// `allowEval: false`).
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    img-src 'self'; frame-src 'self'; connect-src 'self'; form-action 'self'; \
+    base-uri 'none'; frame-ancestors 'self'";
+
+/// Originals are only served inline as PDF, PNG or JPEG (never HTML or
+/// SVG), so their policy only limits who may frame them. A stricter one
+/// could stop browsers' built-in PDF viewers from working.
+const FILE_CSP: &str = "frame-ancestors 'self'";
+
+/// Headers on every UI response; a handler may set its own CSP first.
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        // Same-origin framing is allowed for the document viewer.
+        (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
+        (header::REFERRER_POLICY, "same-origin"),
+    ] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    response
 }
 
 /// An error page with a status.
@@ -230,9 +261,15 @@ async fn document_file(
         Viewer::Pdf | Viewer::Image => (document.mime.as_str(), Disposition::Inline),
         Viewer::Download => ("application/octet-stream", Disposition::Attachment),
     };
-    original::respond(state.ingestor.store(), &document, content_type, disposition)
-        .await
-        .map_err(UiError::Internal)
+    let mut response =
+        original::respond(state.ingestor.store(), &document, content_type, disposition)
+            .await
+            .map_err(UiError::Internal)?;
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(FILE_CSP),
+    );
+    Ok(response)
 }
 
 /// Search and list filters as typed in the form (blank means unset).
