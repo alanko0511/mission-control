@@ -46,6 +46,12 @@ pub async fn upload(
             }
             let filename = field.file_name().unwrap_or("upload").to_owned();
             let bytes = field.bytes().await.map_err(multipart_error)?;
+            if bytes.len() > state.max_upload_bytes {
+                return Err(ApiError::Status(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("the file is larger than {} bytes", state.max_upload_bytes),
+                ));
+            }
             file = Some((filename, bytes.to_vec()));
             continue;
         }

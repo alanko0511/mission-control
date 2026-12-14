@@ -5,7 +5,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::Harness;
+use common::{BOUNDARY, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::http::router;
 use mission_control::tokens::{self, Scope};
@@ -13,34 +13,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-const BOUNDARY: &str = "test-boundary-7MA4YWxkTrZu0gW";
 const MAX_UPLOAD: usize = 4096;
-
-/// A multipart body: text fields, then optionally a file.
-fn multipart(fields: &[(&str, &str)], file: Option<(&str, &[u8])>) -> Vec<u8> {
-    let mut body = Vec::new();
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    if let Some((filename, bytes)) = file {
-        body.extend_from_slice(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
-                 Content-Type: application/octet-stream\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(bytes);
-        body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-    body
-}
 
 struct Api {
     db: PgPool,
@@ -332,4 +305,21 @@ async fn internal_errors_do_not_leak_details(db: PgPool) {
         .await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(reply.json(), serde_json::json!({"error": "internal error"}));
+}
+
+#[sqlx::test]
+async fn a_file_one_byte_over_the_limit_is_413(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+
+    let at_limit = multipart(&[], Some(("max.bin", &vec![b'x'; MAX_UPLOAD])));
+    assert_eq!(
+        api.upload(Some(&token), at_limit).await.status,
+        StatusCode::CREATED
+    );
+
+    let over = multipart(&[], Some(("over.bin", &vec![b'y'; MAX_UPLOAD + 1])));
+    let reply = api.upload(Some(&token), over).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(reply.json()["error"].is_string());
 }
