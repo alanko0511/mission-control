@@ -9,6 +9,7 @@ use common::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::http::router;
 use mission_control::ingest::{Metadata, Upload};
+use mission_control::search::{SearchIndex, SearchRequest};
 use mission_control::tokens::{self, Scope};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -447,4 +448,79 @@ async fn a_document_without_a_description_returns_null(db: PgPool) {
         .await
         .json();
     assert_eq!(document.get("description"), Some(&Value::Null));
+}
+
+#[sqlx::test]
+async fn a_duplicate_upload_keeps_the_existing_description(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+    let file = Some(("bill.pdf", b"%PDF-1.4 same bytes".as_slice()));
+    let first = api
+        .upload(
+            Some(&token),
+            multipart(&[("description", "First summary.")], file),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED);
+
+    let again = api
+        .upload(
+            Some(&token),
+            multipart(&[("description", "Second summary.")], file),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.json()["duplicate"], true);
+    assert_eq!(again.json()["document"]["description"], "First summary.");
+
+    // Validation applies to duplicates too.
+    let blank = api
+        .upload(Some(&token), multipart(&[("description", " ")], file))
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+async fn a_duplicate_upload_fills_a_missing_description(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+    let bytes = b"%PDF-1.4 dropped in the inbox";
+    let stored = api
+        .harness
+        .ingestor
+        .ingest(Upload {
+            filename: "scan.pdf".into(),
+            bytes: bytes.to_vec(),
+            description: None,
+            metadata: Metadata::default(),
+            source: "inbox".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap();
+
+    let again = api
+        .upload(
+            Some(&token),
+            multipart(
+                &[("description", "Home insurance renewal notice.")],
+                Some(("renewal.pdf", bytes)),
+            ),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+    assert_eq!(again.json()["duplicate"], true);
+    assert_eq!(again.json()["document"]["id"], stored.document_id);
+    assert_eq!(
+        again.json()["document"]["description"],
+        "Home insurance renewal notice."
+    );
+    // Re-indexed, so the new description is searchable.
+    let found = api
+        .harness
+        .index
+        .search(&SearchRequest::new("insurance renewal"))
+        .await
+        .unwrap();
+    assert_eq!(found.documents.len(), 1);
 }

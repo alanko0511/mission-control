@@ -18,7 +18,8 @@ use crate::ingest::Upload;
 pub struct UploadResponse {
     pub document: Document,
     /// True if these bytes were already stored; the existing document is
-    /// returned and the submitted metadata is ignored.
+    /// returned and the submitted metadata is ignored (a missing stored
+    /// description is filled in from this upload).
     pub duplicate: bool,
     pub job_id: i64,
 }

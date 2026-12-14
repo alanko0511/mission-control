@@ -192,7 +192,8 @@ pub struct UploadParams {
 pub struct UploadResult {
     pub document_id: i64,
     /// True if these bytes were already stored: the existing document is
-    /// returned and the new metadata ignored.
+    /// returned and the new metadata ignored (a missing stored description
+    /// is filled in from this upload).
     pub duplicate: bool,
     pub job_id: i64,
     /// succeeded, failed, unsupported or pending.
