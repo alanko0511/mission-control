@@ -20,7 +20,9 @@ use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::documents;
 use crate::http::AppState;
+use crate::ingest::{IngestError, Metadata, Upload};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
 use crate::tokens::{Bot, Scope};
 
@@ -79,6 +81,42 @@ fn internal(e: impl std::fmt::Display) -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Placeholder {}
+
+/// Link to a document's page in the web UI.
+fn document_url(state: &AppState, id: i64) -> String {
+    format!("{}/documents/{id}", state.public_base_url)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadParams {
+    /// Original file name, e.g. "statement-2026-01.pdf" (the extension
+    /// helps detect CSV files).
+    pub filename: String,
+    /// The file's bytes, base64-encoded (standard alphabet, with padding).
+    pub content_base64: String,
+    /// Optional metadata: title, correspondent, doc_type, doc_date
+    /// (YYYY-MM-DD), owner (person; created if new), amounts, tags.
+    #[serde(default)]
+    pub metadata: Metadata,
+    /// Stored as the document's source; defaults to this bot's name.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UploadResult {
+    pub document_id: i64,
+    /// True if these bytes were already stored: the existing document is
+    /// returned and the new metadata ignored.
+    pub duplicate: bool,
+    pub job_id: i64,
+    /// succeeded, failed, unsupported or pending.
+    pub extraction_status: String,
+    pub extraction_error: Option<String>,
+    /// The document's page in the web UI.
+    pub url: String,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -155,14 +193,66 @@ impl Tools {
         }
     }
 
-    #[tool(description = "Upload a document as base64 (requires the write scope).")]
+    #[tool(
+        description = "Upload a document (PDF, office file, CSV or image) as base64 with \
+                       optional metadata. Text is extracted locally (OCR for scans) before \
+                       this returns. Identical bytes are stored once: a re-upload returns the \
+                       existing document with duplicate=true. Requires the write scope."
+    )]
     async fn upload_document(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(_): Parameters<Placeholder>,
-    ) -> Result<Json<serde_json::Value>, String> {
-        authorize(&parts, Scope::Write)?;
-        Err("not implemented yet".into())
+        Parameters(params): Parameters<UploadParams>,
+    ) -> Result<Json<UploadResult>, String> {
+        use base64::Engine;
+
+        let bot = authorize(&parts, Scope::Write)?;
+        let state = &self.state;
+        let max = state.max_upload_bytes;
+        let encoded = params.content_base64.trim();
+        if encoded.len() / 4 * 3 > max + 3 {
+            return Err(format!("the file is larger than {max} bytes"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| format!("content_base64 is not valid base64: {e}"))?;
+        if bytes.len() > max {
+            return Err(format!("the file is larger than {max} bytes"));
+        }
+        let source = params
+            .source
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| bot.name.clone());
+        let mut extra = serde_json::Map::new();
+        extra.insert("uploaded_by".into(), bot.name.into());
+
+        let ingested = state
+            .ingestor
+            .ingest(Upload {
+                filename: params.filename,
+                bytes,
+                metadata: params.metadata,
+                source,
+                extra,
+            })
+            .await
+            .map_err(|e| match e {
+                IngestError::Invalid(message) => message,
+                other => internal(other),
+            })?;
+        let document = documents::get(&state.db, ingested.document_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("ingested document vanished"))?;
+        Ok(Json(UploadResult {
+            document_id: document.id,
+            duplicate: ingested.duplicate,
+            job_id: ingested.job_id,
+            extraction_status: document.extraction_status,
+            extraction_error: document.extraction_error,
+            url: document_url(state, document.id),
+        }))
     }
 }
 

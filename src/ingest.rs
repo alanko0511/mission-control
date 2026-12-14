@@ -25,7 +25,7 @@ const CONCURRENT_EXTRACTIONS: usize = 2;
 const MAX_FILENAME_CHARS: usize = 255;
 
 /// Metadata supplied with an upload. Every field is optional.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Metadata {
     pub title: Option<String>,
@@ -40,7 +40,7 @@ pub struct Metadata {
 
 /// One amount on a document, e.g. `{"label": "total", "amount": "42.50", "currency": "CAD"}`.
 /// `amount` is a decimal string so no precision is lost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Amount {
     #[serde(default, skip_serializing_if = "Option::is_none")]

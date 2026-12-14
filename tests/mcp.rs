@@ -218,3 +218,103 @@ async fn add_records_needs_write_and_is_idempotent(db: PgPool) {
         "{invalid}"
     );
 }
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[sqlx::test]
+async fn upload_document_runs_the_ingest_pipeline(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let reader = mcp.token("reader", &[Scope::Read]).await;
+    let writer = mcp.token("home-bot", &[Scope::Write]).await;
+    let upload = json!({
+        "filename": "bill-2026-02.pdf",
+        "content_base64": base64(b"%PDF-1.4 february bill"),
+        "metadata": {
+            "correspondent": "Example Power", "doc_type": "bill", "doc_date": "2026-02-28",
+            "owner": "Owner A", "tags": ["utilities"],
+            "amounts": [{"label": "total", "amount": "81.20", "currency": "CAD"}]
+        }
+    });
+
+    let denied = mcp.call(&reader, "upload_document", upload.clone()).await;
+    assert_eq!(denied["isError"], true);
+    assert_eq!(text(&denied), "this token lacks the write scope");
+
+    let created = mcp.call(&writer, "upload_document", upload.clone()).await;
+    assert_eq!(created["isError"], false, "{created}");
+    let document = &created["structuredContent"];
+    let id = document["document_id"].as_i64().unwrap();
+    assert_eq!(document["duplicate"], false);
+    assert_eq!(document["extraction_status"], "succeeded");
+    assert_eq!(
+        document["url"],
+        format!("https://records.example.com/documents/{id}")
+    );
+    let (correspondent, source, uploaded_by): (String, String, String) = sqlx::query_as(
+        "SELECT correspondent, source, extra->>'uploaded_by' FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            correspondent.as_str(),
+            source.as_str(),
+            uploaded_by.as_str()
+        ),
+        ("Example Power", "home-bot", "home-bot")
+    );
+
+    let again = mcp.call(&writer, "upload_document", upload).await;
+    assert_eq!(again["structuredContent"]["duplicate"], true);
+    assert_eq!(again["structuredContent"]["document_id"], id);
+}
+
+#[sqlx::test]
+async fn upload_document_rejects_bad_input(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let writer = mcp.token("home-bot", &[Scope::Write]).await;
+    let cases = [
+        (
+            json!({"filename": "a.pdf", "content_base64": "not base64!"}),
+            "base64",
+        ),
+        (
+            json!({"filename": "a.pdf", "content_base64": base64(&[b'x'; 5000])}),
+            "larger than 4096 bytes",
+        ),
+        (json!({"filename": "a.pdf", "content_base64": ""}), "empty"),
+        (
+            json!({"filename": "a.pdf", "content_base64": base64(b"%PDF"),
+                   "metadata": {"amounts": [{"amount": "1,0", "currency": "CAD"}]}}),
+            "amount",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let result = mcp.call(&writer, "upload_document", arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(text(&result).contains(expected), "{expected}: {result}");
+    }
+}
+
+#[sqlx::test]
+async fn request_bodies_over_the_mcp_limit_are_refused(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let writer = mcp.token("home-bot", &[Scope::Write]).await;
+    let huge = "A".repeat(80 * 1024); // the test limit is 64 KiB
+    let reply = mcp
+        .post(
+            Some(&writer),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "upload_document",
+                           "arguments": {"filename": "a.pdf", "content_base64": huge}}
+            }),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
