@@ -164,7 +164,7 @@ never used there (`deploy/deploy.sh` does this).
 
 ## Workflows
 
-- **`.github/workflows/ci.yml`** (pull requests, pushes, and called by
+- **`.github/workflows/ci.yml`** (pull requests, pushes to `main`, and called by
   deploy): `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo build --locked`, `cargo test --locked` against a
   Postgres 17 service container, with `Swatinem/rust-cache`; and

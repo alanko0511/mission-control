@@ -237,6 +237,10 @@ def check_ci():
         "pull_request" in triggers and "push" in triggers,
         "ci.yml runs on pull_request and push",
     )
+    check(
+        (triggers.get("push") or {}).get("branches") == ["main"],
+        "ci.yml pushes: branches [main] only (pull requests run once, via pull_request)",
+    )
     check("pull_request_target" not in triggers, "ci.yml never uses pull_request_target")
     check(ci.get("permissions") == {"contents": "read"}, "ci.yml: permissions contents: read")
     raw = text(".github/workflows/ci.yml")

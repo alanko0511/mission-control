@@ -281,7 +281,7 @@ itself and passes the app settings above through.
 ## Deployment
 
 CI (`.github/workflows/ci.yml`) checks formatting, clippy, build, tests
-and the deployment files on every push and pull request. On `main`,
+and the deployment files on every pull request and push to `main`. On `main`,
 `.github/workflows/deploy.yml` builds the arm64 image, pushes
 `ghcr.io/<owner>/<repo>:<sha>` and `:main`, joins the private network
 with Tailscale and runs `ssh <deploy user>@<app host> "deploy <sha>"`.
