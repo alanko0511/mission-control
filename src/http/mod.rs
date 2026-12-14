@@ -60,6 +60,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(middleware::from_fn_with_state(state.clone(), require_bot))
                 .service(mcp::service(state.clone())),
         )
+        .merge(crate::ui::routes())
         .with_state(state)
 }
 

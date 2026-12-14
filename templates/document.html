@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.heading }} · mission-control{% endblock %}
+{% block content %}
+<h1>{{ doc.heading }}</h1>
+<dl class="meta">
+  <dt>File</dt><dd>{{ doc.original_filename }}</dd>
+  {% if let Some(v) = doc.correspondent %}<dt>Correspondent</dt><dd>{{ v }}</dd>{% endif %}
+  {% if let Some(v) = doc.doc_type %}<dt>Type</dt><dd>{{ v }}</dd>{% endif %}
+  {% if let Some(v) = doc.doc_date %}<dt>Date</dt><dd>{{ v }}</dd>{% endif %}
+  {% if let Some(v) = doc.owner %}<dt>Owner</dt><dd>{{ v }}</dd>{% endif %}
+  {% if !doc.amounts.is_empty() %}<dt>Amounts</dt><dd>{% for a in doc.amounts %}<span class="amount">{{ a }}</span> {% endfor %}</dd>{% endif %}
+  {% if !doc.tags.is_empty() %}<dt>Tags</dt><dd>{% for t in doc.tags %}<span class="tag">{{ t }}</span> {% endfor %}</dd>{% endif %}
+</dl>
+<section class="text">
+  <h2>Extracted text</h2>
+  {% if let Some(html) = doc.markdown_html %}<article class="markdown">{{ html|safe }}</article>{% else %}<p>No text extracted.</p>{% endif %}
+</section>
+{% endblock %}
