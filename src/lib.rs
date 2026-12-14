@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod description;
 pub mod digest;
 pub mod documents;
 pub mod extract;
