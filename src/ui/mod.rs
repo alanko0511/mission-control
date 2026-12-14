@@ -5,7 +5,7 @@ mod markdown;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -16,15 +16,24 @@ use sqlx::PgPool;
 use crate::documents::{self, Document, ListFilter};
 use crate::http::AppState;
 use crate::http::original::{self, Disposition};
+use crate::http::upload_form::{self, Fields, UploadForm};
+use crate::ingest::{IngestError, Upload};
 use crate::records;
 use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
 
-pub fn routes() -> Router<AppState> {
+/// The UI routes. `upload_limit` caps the `/upload` request body.
+pub fn routes(upload_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/", get(search_page))
         .route("/documents", get(list_page))
         .route("/documents/{id}", get(document_page))
         .route("/documents/{id}/file", get(document_file))
+        .route(
+            "/upload",
+            get(upload_page)
+                .post(upload)
+                .layer(DefaultBodyLimit::max(upload_limit)),
+        )
 }
 
 /// An error page with a status.
@@ -103,6 +112,7 @@ struct DocumentView {
     /// `"42.50 CAD"`, prefixed with the label if any.
     amounts: Vec<String>,
     tags: Vec<String>,
+    source: Option<String>,
     markdown_html: Option<String>,
 }
 
@@ -135,6 +145,7 @@ impl From<Document> for DocumentView {
             owner: d.owner,
             amounts,
             tags: d.tags,
+            source: d.source,
             markdown_html: d.markdown.as_deref().map(markdown::to_html),
         }
     }
@@ -447,4 +458,101 @@ async fn list_page(
         })?
     };
     Ok(varies_on_htmx(html))
+}
+
+/// What happened to an upload, shown under the form.
+enum UploadOutcome {
+    Stored { id: i64, name: String },
+    Duplicate { id: i64, name: String },
+    Failed(String),
+}
+
+#[derive(Template)]
+#[template(path = "upload.html")]
+struct UploadPage {
+    facets: Facets,
+    outcome: Option<UploadOutcome>,
+}
+
+#[derive(Template)]
+#[template(path = "_upload_result.html")]
+struct UploadResult {
+    outcome: Option<UploadOutcome>,
+}
+
+/// `GET /upload`
+async fn upload_page(State(state): State<AppState>) -> Result<Html<String>, UiError> {
+    render(&UploadPage {
+        facets: Facets::load(&state.db).await?,
+        outcome: None,
+    })
+}
+
+/// `POST /upload`: ingest a file from the form (source `ui`). The result
+/// (or the reason it failed) is shown under the form, or returned alone
+/// to htmx.
+async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Result<Response, UiError> {
+    let (status, outcome) = match ingest_form(&state, form).await {
+        Ok(outcome) => outcome,
+        Err((status, message)) => (status, UploadOutcome::Failed(message)),
+    };
+    let html = if is_partial(&headers) {
+        render(&UploadResult {
+            outcome: Some(outcome),
+        })?
+    } else {
+        render(&UploadPage {
+            facets: Facets::load(&state.db).await?,
+            outcome: Some(outcome),
+        })?
+    };
+    Ok((status, varies_on_htmx(html)).into_response())
+}
+
+async fn ingest_form(
+    state: &AppState,
+    form: Multipart,
+) -> Result<(StatusCode, UploadOutcome), (StatusCode, String)> {
+    let UploadForm {
+        filename,
+        bytes,
+        metadata,
+        ..
+    } = upload_form::read(form, state.max_upload_bytes, Fields::Metadata)
+        .await
+        .map_err(|e| (e.status, e.message))?;
+    let ingested = state
+        .ingestor
+        .ingest(Upload {
+            filename,
+            bytes,
+            metadata,
+            source: "ui".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .map_err(|e| match e {
+            IngestError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+            other => {
+                tracing::error!("UI upload failed: {other}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the file could not be stored".to_owned(),
+                )
+            }
+        })?;
+    let id = ingested.document_id;
+    let name = match documents::get(&state.db, id).await {
+        Ok(Some(d)) => d.title.unwrap_or(d.original_filename),
+        _ => format!("document {id}"),
+    };
+    Ok(if ingested.duplicate {
+        (StatusCode::OK, UploadOutcome::Duplicate { id, name })
+    } else {
+        (StatusCode::CREATED, UploadOutcome::Stored { id, name })
+    })
 }

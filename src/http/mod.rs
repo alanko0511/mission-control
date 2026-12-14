@@ -4,6 +4,7 @@ pub mod auth;
 mod documents;
 pub mod error;
 pub mod original;
+pub mod upload_form;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +62,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(middleware::from_fn_with_state(state.clone(), require_bot))
                 .service(mcp::service(state.clone())),
         )
-        .merge(crate::ui::routes())
+        .merge(crate::ui::routes(upload_limit))
         .with_state(state)
 }
 

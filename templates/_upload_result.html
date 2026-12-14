@@ -1,0 +1,6 @@
+{% match outcome %}
+{% when Some(UploadOutcome::Stored with { id, name }) %}<p class="ok">Stored: <a href="/documents/{{ id }}">{{ name }}</a></p>
+{% when Some(UploadOutcome::Duplicate with { id, name }) %}<p class="ok">This file is already stored: <a href="/documents/{{ id }}">{{ name }}</a></p>
+{% when Some(UploadOutcome::Failed with (message)) %}<p class="error">Upload failed: {{ message }}</p>
+{% when None %}
+{% endmatch %}

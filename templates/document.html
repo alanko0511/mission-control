@@ -9,6 +9,7 @@
   {% if let Some(v) = doc.doc_date %}<dt>Date</dt><dd>{{ v }}</dd>{% endif %}
   {% if let Some(v) = doc.owner %}<dt>Owner</dt><dd>{{ v }}</dd>{% endif %}
   {% if !doc.amounts.is_empty() %}<dt>Amounts</dt><dd>{% for a in doc.amounts %}<span class="amount">{{ a }}</span> {% endfor %}</dd>{% endif %}
+  {% if let Some(v) = doc.source %}<dt>Source</dt><dd>{{ v }}</dd>{% endif %}
   {% if !doc.tags.is_empty() %}<dt>Tags</dt><dd>{% for t in doc.tags %}<span class="tag">{{ t }}</span> {% endfor %}</dd>{% endif %}
 </dl>
 <div class="document">

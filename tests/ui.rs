@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::NaiveDate;
 use std::sync::Arc;
 
-use common::Harness;
+use common::{BOUNDARY, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
 use mission_control::http::{AppState, router};
@@ -68,6 +68,18 @@ impl Ui {
             headers,
             body: String::from_utf8_lossy(&body).into_owned(),
         }
+    }
+
+    /// `POST /upload` with a multipart body and extra headers.
+    async fn upload(&self, body: Vec<u8>, headers: &[(&str, &str)]) -> Page {
+        let mut request = Request::post("/upload").header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        );
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        self.send(request.body(Body::from(body)).unwrap()).await
     }
 
     async fn get(&self, path: &str) -> Page {
@@ -563,4 +575,132 @@ async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
         ui.get("/documents?page=0").await.status,
         StatusCode::BAD_REQUEST
     );
+}
+
+#[sqlx::test]
+async fn upload_page_has_a_multipart_form(db: PgPool) {
+    let ui = Ui::new(db);
+    let page = ui.get("/upload").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(r#"enctype="multipart/form-data""#));
+    for field in [
+        "file",
+        "title",
+        "correspondent",
+        "doc_type",
+        "doc_date",
+        "owner",
+        "tags",
+    ] {
+        assert!(page.body.contains(&format!(r#"name="{field}""#)), "{field}");
+    }
+}
+
+#[sqlx::test]
+async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
+    let ui = Ui::new(db);
+    let body = multipart(
+        &[
+            ("title", "Water bill"),
+            ("correspondent", "Example Water"),
+            ("doc_type", "bill"),
+            ("doc_date", "2026-05-31"),
+            ("owner", "Sam Example"),
+            ("tags", "utilities, water"),
+        ],
+        Some(("water.pdf", b"%PDF-1.4 water")),
+    );
+
+    let page = ui.upload(body, &[]).await;
+
+    assert_eq!(page.status, StatusCode::CREATED, "{}", page.body);
+    assert!(page.body.starts_with("<!doctype html>"));
+    let ids = linked_ids(&page.body);
+    assert_eq!(ids.len(), 1, "links to the new document:\n{}", page.body);
+    assert!(page.body.contains("Stored"));
+
+    let document = ui.get(&format!("/documents/{}", ids[0])).await;
+    for expected in [
+        "Water bill",
+        "Example Water",
+        "2026-05-31",
+        "Sam Example",
+        "water",
+        "ui",
+    ] {
+        assert!(document.body.contains(expected), "{expected:?}");
+    }
+}
+
+#[sqlx::test]
+async fn uploading_the_same_bytes_again_points_to_the_existing_document(db: PgPool) {
+    let ui = Ui::new(db);
+    let existing = ui
+        .add("first.pdf", b"%PDF-1.4 same", Metadata::default())
+        .await;
+
+    let page = ui
+        .upload(multipart(&[], Some(("again.pdf", b"%PDF-1.4 same"))), &[])
+        .await;
+
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("already stored"), "{}", page.body);
+    assert_eq!(linked_ids(&page.body), [existing]);
+}
+
+#[sqlx::test]
+async fn failed_uploads_explain_why(db: PgPool) {
+    let ui = Ui::new(db);
+    let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
+    let cases = [
+        (
+            multipart(&[("title", "no file")], None),
+            StatusCode::BAD_REQUEST,
+            "file",
+        ),
+        (
+            multipart(&[], Some(("empty.pdf", b""))),
+            StatusCode::BAD_REQUEST,
+            "empty",
+        ),
+        (
+            multipart(&[("doc_date", "31/05/2026")], file),
+            StatusCode::BAD_REQUEST,
+            "doc_date",
+        ),
+        (
+            multipart(&[("source_bot", "x")], file),
+            StatusCode::BAD_REQUEST,
+            "source_bot",
+        ),
+        (
+            multipart(&[], Some(("big.pdf", &vec![b'x'; MAX_UPLOAD + 1]))),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "larger than",
+        ),
+    ];
+    for (body, status, reason) in cases {
+        let page = ui.upload(body, &[]).await;
+        assert_eq!(page.status, status, "{reason}: {}", page.body);
+        assert!(
+            page.body.contains("<form"),
+            "{reason}: the form is shown again"
+        );
+        assert!(page.body.contains(reason), "{reason}: {}", page.body);
+        assert!(linked_ids(&page.body).is_empty());
+    }
+}
+
+#[sqlx::test]
+async fn htmx_uploads_get_only_the_result(db: PgPool) {
+    let ui = Ui::new(db);
+    let page = ui
+        .upload(
+            multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))),
+            &[("HX-Request", "true")],
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::CREATED);
+    assert!(!page.body.contains("<form"), "{}", page.body);
+    assert_eq!(linked_ids(&page.body).len(), 1);
 }
