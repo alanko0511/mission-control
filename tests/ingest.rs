@@ -97,10 +97,7 @@ async fn ingest_stores_extracts_inserts_and_indexes(db: PgPool) {
 
     let row = document(&db, ingested.document_id).await;
     assert_eq!(row.sha256, mission_control::digest::sha256_hex(&pdf));
-    assert_eq!(
-        row.file_ref,
-        format!("{}/{}.pdf", &row.sha256[..2], row.sha256)
-    );
+    assert_eq!(row.file_ref, format!("{}/{}", &row.sha256[..2], row.sha256));
     assert_eq!(row.mime, "application/pdf");
     assert_eq!(row.original_filename, "Hydro Bill.PDF");
     assert_eq!(row.size_bytes, pdf.len() as i64);
@@ -388,4 +385,36 @@ async fn concurrent_uploads_of_the_same_bytes_make_one_document(db: PgPool) {
     assert_eq!([a.duplicate, b.duplicate].iter().filter(|d| **d).count(), 1);
     assert_eq!(count(&db, "documents").await, 1);
     assert_eq!(harness.index.documents().len(), 1);
+}
+
+/// Every file under the originals root, except the temp directory.
+fn stored_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for shard in std::fs::read_dir(root).unwrap() {
+        let shard = shard.unwrap().path();
+        if shard.file_name().unwrap() == ".tmp" {
+            continue;
+        }
+        for file in std::fs::read_dir(&shard).unwrap() {
+            files.push(file.unwrap().path());
+        }
+    }
+    files
+}
+
+#[sqlx::test]
+async fn same_bytes_under_another_extension_leave_no_orphan_original(db: PgPool) {
+    let extractor = Arc::new(RendezvousExtractor(std::sync::Barrier::new(2)));
+    let harness = Harness::new(&db, extractor, MemoryIndex::default());
+    let bytes = b"%PDF-1.4 same bytes, two names";
+
+    let (a, b) = tokio::join!(
+        harness.ingestor.ingest(upload("scan.pdf", bytes)),
+        harness.ingestor.ingest(upload("scan.bin", bytes)),
+    );
+    assert_eq!(a.unwrap().document_id, b.unwrap().document_id);
+
+    let files = stored_files(harness.originals.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(std::fs::read(&files[0]).unwrap(), bytes);
 }

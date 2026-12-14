@@ -1,8 +1,11 @@
 //! Content-addressed store for original files under `ORIGINALS_DIR`.
 //!
-//! Layout: `<first two hex chars>/<sha256>.<ext>`, for example
-//! `3f/3fa9…e1.pdf`. The path (relative to the root) is the `file_ref`
-//! stored in `documents`. Writes are atomic (temp file in `.tmp/`, fsync,
+//! Layout: `<first two hex chars>/<sha256>`, for example `3f/3fa9…e1`.
+//! The path depends on the content only (the MIME type and original name
+//! live in `documents`), so the same bytes uploaded under different names
+//! always land on one file. The path (relative to the root) is the
+//! `file_ref` stored in `documents`; older refs with an extension
+//! (`3f/3fa9…e1.pdf`) stay valid. Writes are atomic (temp file in `.tmp/`, fsync,
 //! rename) and idempotent: storing the same bytes twice is a no-op.
 
 use std::fs::{self, File};
@@ -12,7 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use crate::digest;
 
 const TMP_DIR: &str = ".tmp";
-const MAX_EXTENSION_LEN: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct OriginalsStore {
@@ -26,8 +28,8 @@ impl OriginalsStore {
 
     /// Store `bytes` (whose SHA-256 is `sha256`) and return its `file_ref`.
     /// Blocking: call from `spawn_blocking`.
-    pub fn put(&self, sha256: &str, filename: &str, bytes: &[u8]) -> io::Result<String> {
-        let file_ref = file_ref(sha256, filename)?;
+    pub fn put(&self, sha256: &str, bytes: &[u8]) -> io::Result<String> {
+        let file_ref = file_ref(sha256)?;
         let target = self.root.join(&file_ref);
         if target.is_file() {
             return Ok(file_ref);
@@ -74,28 +76,15 @@ impl OriginalsStore {
     }
 }
 
-/// `<aa>/<sha256>.<ext>` for a valid lowercase hex SHA-256.
-fn file_ref(sha256: &str, filename: &str) -> io::Result<String> {
+/// `<aa>/<sha256>` for a valid lowercase hex SHA-256.
+fn file_ref(sha256: &str) -> io::Result<String> {
     if !digest::is_sha256_hex(sha256) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a lowercase hex SHA-256",
         ));
     }
-    let shard = &sha256[..2];
-    Ok(match extension(filename) {
-        Some(ext) => format!("{shard}/{sha256}.{ext}"),
-        None => format!("{shard}/{sha256}"),
-    })
-}
-
-/// Lowercase ASCII alphanumeric extension of `filename`, if it has a sane one.
-fn extension(filename: &str) -> Option<String> {
-    let ext = Path::new(filename).extension()?.to_str()?;
-    (!ext.is_empty()
-        && ext.len() <= MAX_EXTENSION_LEN
-        && ext.bytes().all(|c| c.is_ascii_alphanumeric()))
-    .then(|| ext.to_ascii_lowercase())
+    Ok(format!("{}/{sha256}", &sha256[..2]))
 }
 
 fn random_suffix() -> String {
@@ -109,27 +98,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_refs_are_sharded_by_hash_with_a_clean_extension() {
+    fn file_refs_are_sharded_by_hash() {
         let sha = digest::sha256_hex(b"x");
-        let shard = &sha[..2];
-        assert_eq!(
-            file_ref(&sha, "Scan 01.PDF").unwrap(),
-            format!("{shard}/{sha}.pdf")
-        );
-        for odd in [
-            "noext",
-            "archive.",
-            "weird.p df",
-            "x.verylongextension",
-            ".hidden",
-        ] {
-            assert_eq!(
-                file_ref(&sha, odd).unwrap(),
-                format!("{shard}/{sha}"),
-                "{odd}"
-            );
-        }
-        assert!(file_ref("ABC", "a.pdf").is_err());
+        assert_eq!(file_ref(&sha).unwrap(), format!("{}/{sha}", &sha[..2]));
+        assert!(file_ref("ABC").is_err());
     }
 
     #[test]
@@ -139,11 +111,11 @@ mod tests {
         let bytes = b"%PDF-1.4 example";
         let sha = digest::sha256_hex(bytes);
 
-        let first = store.put(&sha, "statement.pdf", bytes).unwrap();
+        let first = store.put(&sha, bytes).unwrap();
         let path = store.path(&first).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
 
-        let second = store.put(&sha, "statement.pdf", bytes).unwrap();
+        let second = store.put(&sha, bytes).unwrap();
         assert_eq!(first, second);
         // No temp files left behind.
         assert_eq!(fs::read_dir(dir.path().join(TMP_DIR)).unwrap().count(), 0);

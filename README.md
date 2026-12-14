@@ -17,7 +17,7 @@ them to AI bots through an MCP server and to people through a small web UI.
 ## How ingestion works
 
 ```
-HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>.<ext>)
+HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>)
 inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, OCR fallback (local only)
 MCP upload ──┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
                                                  └─► Meilisearch index (rebuildable with `reindex`)

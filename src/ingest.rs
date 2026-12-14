@@ -178,13 +178,8 @@ impl Ingestor {
 
         let kind = FileKind::detect(&upload.bytes, &upload.filename);
         let file_ref = {
-            let (store, sha256, filename, bytes) = (
-                self.store.clone(),
-                sha256.clone(),
-                upload.filename.clone(),
-                upload.bytes.clone(),
-            );
-            tokio::task::spawn_blocking(move || store.put(&sha256, &filename, &bytes))
+            let (store, sha256, bytes) = (self.store.clone(), sha256.clone(), upload.bytes.clone());
+            tokio::task::spawn_blocking(move || store.put(&sha256, &bytes))
                 .await
                 .map_err(std::io::Error::other)??
         };
@@ -217,8 +212,8 @@ impl Ingestor {
                  doc_type, doc_date, owner_id, amounts, tags, markdown, extraction_method,
                  extraction_status, extraction_error, source, extra)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-             -- No conflict target: a racing upload of the same bytes may trip the
-             -- file_ref index (derived from sha256) before the sha256 one.
+             -- No conflict target: a racing upload of the same bytes trips both the
+             -- sha256 and the file_ref (derived from sha256) unique indexes.
              ON CONFLICT DO NOTHING
              RETURNING id",
         )
