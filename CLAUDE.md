@@ -59,7 +59,9 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
 ## Deployment files
 
 `Dockerfile`, `compose.yaml` (production, run with `-f compose.yaml`),
-`compose.override.yaml` (local dev only), `.github/workflows/`,
+`compose.override.yaml` (local dev only), `.github/workflows/pipeline.yml`
+(the only workflow: jobs `rust`, `config` → `build` → `deploy`; pull
+requests stop at a dry-run build, only pushes to `main` push and deploy),
 `deploy/deploy.sh` (example host command). Their contract (who may deploy,
 what CI may run on the host, ports, secrets, permissions) is in
 `docs/deployment.md` and enforced by `scripts/check_config.py`: change the
