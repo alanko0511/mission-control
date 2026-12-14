@@ -74,6 +74,13 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Detect the type of a stored document again and re-extract its text
+    /// from the original (host-only admin command). Metadata is kept.
+    Reextract {
+        /// Document id.
+        #[arg(long)]
+        id: i64,
+    },
     /// Exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200
     /// (the container health check). Needs no other configuration.
     Healthcheck,
@@ -150,6 +157,29 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
                 println!("Its original file was already missing.");
             }
             incomplete(deleted.problems)?;
+        }
+        Command::Reextract { id } => {
+            let extractor = LocalExtractor::new(OarOcr::new(config.ocr.clone()));
+            let ingestor = Ingestor::new(
+                pool,
+                OriginalsStore::new(&config.originals_dir),
+                Arc::new(extractor),
+                meili(&config)?,
+            );
+            let done = ingestor.reextract(id).await?;
+            println!(
+                "Re-extracted document {id}: {}, {}, {}.",
+                done.mime, done.extraction_method, done.extraction_status
+            );
+            if let Some(error) = &done.extraction_error {
+                println!("Extraction error: {error}");
+            }
+            incomplete(
+                done.index_problem
+                    .map(|e| format!("{e} (run `reindex` to rebuild the index)"))
+                    .into_iter()
+                    .collect(),
+            )?;
         }
         Command::Healthcheck => unreachable!("run handles it without a database"),
         Command::RevokeToken { name } => {
@@ -289,6 +319,11 @@ mod tests {
         ));
         assert!(matches!(parse(&["serve"]).unwrap(), Command::Serve));
         assert!(parse(&["delete-document"]).is_err(), "id is required");
+        assert!(parse(&["reextract"]).is_err(), "id is required");
+        assert!(matches!(
+            parse(&["reextract", "--id", "7"]).unwrap(),
+            Command::Reextract { id: 7 }
+        ));
         assert!(parse(&["delete-document", "--id", "x"]).is_err());
         assert!(matches!(
             parse(&["delete-document", "--id", "7"]).unwrap(),

@@ -7,6 +7,10 @@
 //! Extraction failures do not fail the ingest: the document is kept with
 //! `extraction_status = 'failed'` or `'unsupported'` and the reason.
 //! A search-index failure is logged only; `reindex` repairs the index.
+//!
+//! [`Ingestor::reextract`] (host-only CLI `reextract`) runs detection and
+//! extraction again for a stored document, from its original, and replaces
+//! the stored type and text; the metadata is kept.
 
 use std::sync::Arc;
 
@@ -80,6 +84,30 @@ pub enum IngestError {
     #[error("{0}")]
     Invalid(String),
     #[error("cannot store the original: {0}")]
+    Storage(#[from] std::io::Error),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// What [`Ingestor::reextract`] stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reextracted {
+    pub id: i64,
+    pub mime: &'static str,
+    pub extraction_method: &'static str,
+    pub extraction_status: &'static str,
+    pub extraction_error: Option<String>,
+    /// Set if the document was updated but could not be re-indexed.
+    pub index_problem: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReextractError {
+    #[error("no document with id {0}")]
+    NotFound(i64),
+    #[error("the original of document {id} is missing from ORIGINALS_DIR ({file_ref})")]
+    OriginalMissing { id: i64, file_ref: String },
+    #[error("cannot read the original: {0}")]
     Storage(#[from] std::io::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -191,19 +219,12 @@ impl Ingestor {
                 .map_err(std::io::Error::other)??
         };
 
-        let extraction = self.extract(upload.bytes.clone(), kind).await;
-        let (markdown, method, status, error) = match extraction {
-            Ok(Extracted { markdown, method }) => {
-                (Some(markdown), method.as_str(), "succeeded", None)
-            }
-            Err(ExtractError::Unsupported(reason)) => (
-                None,
-                "none",
-                "unsupported",
-                Some(format!("unsupported: {reason}")),
-            ),
-            Err(ExtractError::Failed(reason)) => (None, "none", "failed", Some(reason)),
-        };
+        let Outcome {
+            markdown,
+            method,
+            status,
+            error,
+        } = Outcome::of(self.extract(upload.bytes.clone(), kind).await);
         if let Some(error) = &error {
             tracing::warn!(file = %upload.filename, %sha256, "extraction did not succeed: {error}");
         }
@@ -292,6 +313,59 @@ impl Ingestor {
         }
     }
 
+    /// Re-detect the type of a stored document and extract it again from
+    /// its original (host-only admin command `reextract`). Replaces `mime`,
+    /// `markdown` and the `extraction_*` columns with the new outcome (a
+    /// failed extraction clears the old text, like a failed ingest), keeps
+    /// all metadata, then re-indexes the document. An index failure leaves
+    /// Postgres updated and is returned in [`Reextracted::index_problem`].
+    pub async fn reextract(&self, id: i64) -> Result<Reextracted, ReextractError> {
+        let found: Option<(String, String)> =
+            sqlx::query_as("SELECT file_ref, original_filename FROM documents WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await?;
+        let Some((file_ref, filename)) = found else {
+            return Err(ReextractError::NotFound(id));
+        };
+        let bytes = match tokio::fs::read(self.store.path(&file_ref)?).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReextractError::OriginalMissing { id, file_ref });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let kind = FileKind::detect(&bytes, &filename);
+        let outcome = Outcome::of(self.extract(Arc::new(bytes), kind).await);
+        let mime = kind.mime(&filename);
+        sqlx::query(
+            "UPDATE documents
+             SET mime = $2, markdown = $3, extraction_method = $4, extraction_status = $5,
+                 extraction_error = $6
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(mime)
+        .bind(&outcome.markdown)
+        .bind(outcome.method)
+        .bind(outcome.status)
+        .bind(&outcome.error)
+        .execute(&self.db)
+        .await?;
+        let index_problem = search::index_document(&self.db, self.search.as_ref(), id)
+            .await
+            .err()
+            .map(|e| e.to_string());
+        Ok(Reextracted {
+            id,
+            mime,
+            extraction_method: outcome.method,
+            extraction_status: outcome.status,
+            extraction_error: outcome.error,
+            index_problem,
+        })
+    }
+
     async fn extract(
         &self,
         bytes: Arc<Vec<u8>>,
@@ -325,6 +399,37 @@ impl Ingestor {
         .bind(name)
         .fetch_one(&self.db)
         .await
+    }
+}
+
+/// An extraction result as stored in `documents`.
+struct Outcome {
+    markdown: Option<String>,
+    method: &'static str,
+    status: &'static str,
+    error: Option<String>,
+}
+
+impl Outcome {
+    fn of(extraction: Result<Extracted, ExtractError>) -> Self {
+        let (markdown, method, status, error) = match extraction {
+            Ok(Extracted { markdown, method }) => {
+                (Some(markdown), method.as_str(), "succeeded", None)
+            }
+            Err(ExtractError::Unsupported(reason)) => (
+                None,
+                "none",
+                "unsupported",
+                Some(format!("unsupported: {reason}")),
+            ),
+            Err(ExtractError::Failed(reason)) => (None, "none", "failed", Some(reason)),
+        };
+        Self {
+            markdown,
+            method,
+            status,
+            error,
+        }
     }
 }
 

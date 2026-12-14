@@ -187,3 +187,50 @@ async fn delete_document_with_linked_records_exits_3_unless_forced(db: PgPool) {
         "{stderr}"
     );
 }
+
+#[sqlx::test]
+async fn reextract_runs_the_real_extractor_and_reports(db: PgPool) {
+    let harness = common::Harness::basic(&db);
+    let eml = "From: billing@example.com\r\nSubject: Your bill\r\n\r\nAmount due: 61.20\r\n";
+    let id = harness
+        .ingestor
+        .ingest(mission_control::ingest::Upload {
+            filename: "bill.eml".into(),
+            bytes: eml.as_bytes().to_vec(),
+            metadata: Default::default(),
+            source: "test-bot".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap()
+        .document_id;
+    let originals = harness.originals.path();
+
+    let (code, _, stderr) = run_cli(&db, originals, &["reextract", "--id", "999"]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("no document with id 999"), "{stderr}");
+
+    // Meilisearch is unreachable: Postgres is updated, exit 4.
+    let (code, stdout, stderr) =
+        run_cli(&db, originals, &["reextract", "--id", &id.to_string()]).await;
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Re-extracted document {id}: message/rfc822, email, succeeded."
+        )),
+        "{stdout}"
+    );
+    assert!(stderr.contains("reindex"), "{stderr}");
+    let doc = mission_control::documents::get(&db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.extraction_method, "email");
+    assert!(doc.markdown.unwrap().contains("Amount due: 61.20"));
+
+    // Without the original: a clear error, exit 1.
+    std::fs::remove_file(harness.ingestor.store().path(&doc.file_ref).unwrap()).unwrap();
+    let (code, _, stderr) = run_cli(&db, originals, &["reextract", "--id", &id.to_string()]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("is missing from ORIGINALS_DIR"), "{stderr}");
+}

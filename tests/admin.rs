@@ -3,10 +3,14 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::Harness;
 use mission_control::admin::{self, DeleteError};
 use mission_control::documents;
-use mission_control::ingest::{Metadata, Upload};
+use mission_control::extract::LocalExtractor;
+use mission_control::extract::ocr::{Ocr, OcrError};
+use mission_control::ingest::{Metadata, ReextractError, Upload};
 use mission_control::search::{self, MemoryIndex};
 use sqlx::PgPool;
 
@@ -292,4 +296,129 @@ async fn no_http_route_deletes_documents(db: PgPool) {
         );
     }
     assert!(documents::get(&db, id).await.unwrap().is_some());
+}
+
+// --- reextract -------------------------------------------------------------
+
+#[sqlx::test]
+async fn reextracting_an_unknown_id_is_a_clear_error(db: PgPool) {
+    let harness = Harness::basic(&db);
+    let err = harness.ingestor.reextract(4242).await.unwrap_err();
+    assert!(matches!(err, ReextractError::NotFound(4242)), "{err:?}");
+    assert_eq!(err.to_string(), "no document with id 4242");
+}
+
+const EML: &str = "From: Example Utility <billing@example.com>\r\n\
+    To: sam@example.com\r\n\
+    Subject: Your March bill\r\n\
+    Date: Tue, 31 Mar 2026 08:00:00 -0400\r\n\
+    \r\n\
+    Amount due: 61.20\r\n";
+
+/// A harness with the real extractor (no OCR models).
+fn real_extraction(db: &PgPool, index: MemoryIndex) -> Harness {
+    struct NoOcr;
+    impl Ocr for NoOcr {
+        fn recognize(&self, _: image::RgbImage) -> Result<String, OcrError> {
+            Err(OcrError::NotConfigured)
+        }
+    }
+    Harness::new(db, Arc::new(LocalExtractor::new(NoOcr)), index)
+}
+
+/// Ingest `EML` with metadata, then make it look like it was stored before
+/// email support: unknown type, unsupported, no text.
+async fn legacy_email(harness: &Harness, db: &PgPool) -> i64 {
+    let id = harness
+        .ingestor
+        .ingest(Upload {
+            metadata: Metadata {
+                title: Some("March bill".into()),
+                correspondent: Some("Example Utility".into()),
+                tags: vec!["bills".into()],
+                ..Metadata::default()
+            },
+            ..upload("bill.eml", EML.as_bytes())
+        })
+        .await
+        .unwrap()
+        .document_id;
+    sqlx::query(
+        "UPDATE documents SET mime = 'application/octet-stream', markdown = NULL,
+             extraction_method = 'none', extraction_status = 'unsupported',
+             extraction_error = 'unsupported: not a recognized document or image format'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+#[sqlx::test]
+async fn reextract_redetects_the_type_and_keeps_the_metadata(db: PgPool) {
+    let harness = real_extraction(&db, MemoryIndex::default());
+    let id = legacy_email(&harness, &db).await;
+
+    let done = harness.ingestor.reextract(id).await.unwrap();
+    assert_eq!(done.mime, "message/rfc822");
+    assert_eq!(done.extraction_status, "succeeded");
+    assert_eq!(done.index_problem, None);
+
+    let doc = documents::get(&db, id).await.unwrap().unwrap();
+    assert_eq!(doc.mime, "message/rfc822");
+    assert_eq!(doc.extraction_method, "email");
+    assert_eq!(doc.extraction_status, "succeeded");
+    assert_eq!(doc.extraction_error, None);
+    assert!(
+        doc.markdown
+            .as_deref()
+            .unwrap()
+            .contains("Amount due: 61.20"),
+        "{:?}",
+        doc.markdown
+    );
+    assert_eq!(doc.title.as_deref(), Some("March bill"));
+    assert_eq!(doc.correspondent.as_deref(), Some("Example Utility"));
+    assert_eq!(doc.tags, ["bills"]);
+    assert_eq!(doc.original_filename, "bill.eml");
+
+    let indexed = harness.index.documents();
+    assert_eq!(indexed[0].mime, "message/rfc822");
+    assert!(indexed[0].markdown.as_deref().unwrap().contains("61.20"));
+}
+
+#[sqlx::test]
+async fn reextract_without_the_original_is_a_clear_error(db: PgPool) {
+    let harness = real_extraction(&db, MemoryIndex::default());
+    let id = legacy_email(&harness, &db).await;
+    let doc = documents::get(&db, id).await.unwrap().unwrap();
+    std::fs::remove_file(harness.ingestor.store().path(&doc.file_ref).unwrap()).unwrap();
+
+    let err = harness.ingestor.reextract(id).await.unwrap_err();
+    assert!(
+        matches!(err, ReextractError::OriginalMissing { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the original of document {id} is missing from ORIGINALS_DIR ({})",
+            doc.file_ref
+        )
+    );
+    let unchanged = documents::get(&db, id).await.unwrap().unwrap();
+    assert_eq!(unchanged.extraction_status, "unsupported");
+}
+
+#[sqlx::test]
+async fn reextract_reports_an_index_failure(db: PgPool) {
+    let harness = real_extraction(&db, MemoryIndex::failing());
+    let id = legacy_email(&harness, &db).await;
+
+    let done = harness.ingestor.reextract(id).await.unwrap();
+    assert!(done.index_problem.is_some());
+    let doc = documents::get(&db, id).await.unwrap().unwrap();
+    assert_eq!(doc.extraction_method, "email", "Postgres is updated anyway");
 }
