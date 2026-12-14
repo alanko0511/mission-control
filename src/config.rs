@@ -12,6 +12,12 @@ const DEFAULT_ORIGINALS_DIR: &str = "./data/originals";
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const DEFAULT_INBOX_POLL_SECS: u64 = 30;
+/// rmcp's default: loopback only (protects against DNS rebinding).
+const DEFAULT_MCP_ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+/// Room for the JSON-RPC envelope and metadata around a base64 file.
+const MCP_BODY_OVERHEAD: usize = 1024 * 1024;
+const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_QUERY_MAX_ROWS: usize = 500;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -34,6 +40,21 @@ pub struct Config {
     /// OCR models (`OCR_MODELS_DIR`), language (`OCR_LANGUAGE`) and the ONNX
     /// Runtime library (`ORT_DYLIB_PATH`). Only checked when OCR is needed.
     pub ocr: OcrConfig,
+    /// Base URL used in links handed to bots (`PUBLIC_BASE_URL`), without a
+    /// trailing slash. Defaults to `http://<BIND_ADDR>`.
+    pub public_base_url: String,
+    /// `Host` header values the MCP endpoint accepts (`MCP_ALLOWED_HOSTS`,
+    /// comma-separated `host` or `host:port`).
+    pub mcp_allowed_hosts: Vec<String>,
+    /// Largest MCP request body (`MCP_MAX_BODY_BYTES`). Defaults to what a
+    /// base64-encoded `MAX_UPLOAD_BYTES` file needs.
+    pub mcp_max_body_bytes: usize,
+    /// `statement_timeout` for the `query` tool (`QUERY_TIMEOUT_SECS`).
+    pub query_timeout: Duration,
+    /// Row cap for the `query` tool (`QUERY_MAX_ROWS`).
+    pub query_max_rows: usize,
+    /// Postgres role the `query` tool runs as (`QUERY_ROLE`), if set.
+    pub query_role: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -71,21 +92,59 @@ impl Config {
             .parse()
             .map_err(|_| invalid("BIND_ADDR", "expected an address like 127.0.0.1:8080"))?;
 
-        let max_upload_bytes = match get("MAX_UPLOAD_BYTES") {
-            None => DEFAULT_MAX_UPLOAD_BYTES,
-            Some(raw) => match raw.trim().parse::<usize>() {
-                Ok(bytes) if bytes > 0 => bytes,
-                _ => return Err(invalid("MAX_UPLOAD_BYTES", "expected a positive integer")),
-            },
+        let positive = |key: &'static str, default: u64| -> Result<u64, ConfigError> {
+            match get(key) {
+                None => Ok(default),
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(value) if value > 0 => Ok(value),
+                    _ => Err(invalid(key, "expected a positive integer")),
+                },
+            }
+        };
+        let size = |key: &'static str, default: usize| -> Result<usize, ConfigError> {
+            usize::try_from(positive(key, default as u64)?).map_err(|_| invalid(key, "too large"))
         };
 
-        let inbox_poll = match get("INBOX_POLL_SECS") {
-            None => Duration::from_secs(DEFAULT_INBOX_POLL_SECS),
-            Some(raw) => match raw.trim().parse::<u64>() {
-                Ok(secs) if secs > 0 => Duration::from_secs(secs),
-                _ => return Err(invalid("INBOX_POLL_SECS", "expected a positive integer")),
-            },
+        let max_upload_bytes = size("MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES)?;
+        let inbox_poll = Duration::from_secs(positive("INBOX_POLL_SECS", DEFAULT_INBOX_POLL_SECS)?);
+
+        let public_base_url =
+            get("PUBLIC_BASE_URL").unwrap_or_else(|| format!("http://{bind_addr}"));
+        if !public_base_url.starts_with("http://") && !public_base_url.starts_with("https://") {
+            return Err(invalid(
+                "PUBLIC_BASE_URL",
+                "must start with http:// or https://",
+            ));
+        }
+        let public_base_url = public_base_url.trim_end_matches('/').to_owned();
+
+        let mcp_allowed_hosts = match get("MCP_ALLOWED_HOSTS") {
+            None => DEFAULT_MCP_ALLOWED_HOSTS.map(str::to_owned).to_vec(),
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect(),
         };
+        let base64_upload = max_upload_bytes.div_ceil(3).saturating_mul(4);
+        let mcp_max_body_bytes = size(
+            "MCP_MAX_BODY_BYTES",
+            base64_upload.saturating_add(MCP_BODY_OVERHEAD),
+        )?;
+
+        let query_timeout =
+            Duration::from_secs(positive("QUERY_TIMEOUT_SECS", DEFAULT_QUERY_TIMEOUT_SECS)?);
+        let query_max_rows = size("QUERY_MAX_ROWS", DEFAULT_QUERY_MAX_ROWS)?;
+        let query_role = get("QUERY_ROLE").map(|role| role.trim().to_owned());
+        if let Some(role) = &query_role
+            && !is_plain_identifier(role)
+        {
+            return Err(invalid(
+                "QUERY_ROLE",
+                "expected a lowercase role name like mc_reader",
+            ));
+        }
 
         let ocr = OcrConfig {
             models_dir: get("OCR_MODELS_DIR").map(PathBuf::from),
@@ -110,8 +169,22 @@ impl Config {
             inbox_poll,
             max_upload_bytes,
             ocr,
+            public_base_url,
+            mcp_allowed_hosts,
+            mcp_max_body_bytes,
+            query_timeout,
+            query_max_rows,
+            query_role,
         })
     }
+}
+
+/// `[a-z_][a-z0-9_]*`: a role name that needs no quoting.
+fn is_plain_identifier(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
 fn invalid(key: &'static str, reason: &str) -> ConfigError {
@@ -137,6 +210,12 @@ impl fmt::Debug for Config {
             .field("inbox_poll", &self.inbox_poll)
             .field("max_upload_bytes", &self.max_upload_bytes)
             .field("ocr", &self.ocr)
+            .field("public_base_url", &self.public_base_url)
+            .field("mcp_allowed_hosts", &self.mcp_allowed_hosts)
+            .field("mcp_max_body_bytes", &self.mcp_max_body_bytes)
+            .field("query_timeout", &self.query_timeout)
+            .field("query_max_rows", &self.query_max_rows)
+            .field("query_role", &self.query_role)
             .finish()
     }
 }
@@ -197,6 +276,42 @@ mod tests {
         assert_eq!(config.max_upload_bytes, 50 * 1024 * 1024);
         assert_eq!(config.inbox_poll, Duration::from_secs(30));
         assert_eq!(config.ocr, OcrConfig::default());
+        assert_eq!(config.public_base_url, "http://127.0.0.1:8080");
+        assert_eq!(config.mcp_allowed_hosts, ["localhost", "127.0.0.1", "::1"]);
+        // Base64 grows a file by 4/3; leave 1 MiB for the JSON around it.
+        assert_eq!(
+            config.mcp_max_body_bytes,
+            50 * 1024 * 1024 / 3 * 4 + 4 + 1024 * 1024
+        );
+        assert_eq!(config.query_timeout, Duration::from_secs(5));
+        assert_eq!(config.query_max_rows, 500);
+        assert_eq!(config.query_role, None);
+    }
+
+    #[test]
+    fn mcp_and_query_settings_are_read() {
+        let config = config(&[
+            ("DATABASE_URL", DB),
+            ("PUBLIC_BASE_URL", "https://records.example.com/"),
+            (
+                "MCP_ALLOWED_HOSTS",
+                " records.example.com, 192.0.2.10:8080 ,,",
+            ),
+            ("MCP_MAX_BODY_BYTES", "1000"),
+            ("QUERY_TIMEOUT_SECS", "2"),
+            ("QUERY_MAX_ROWS", "50"),
+            ("QUERY_ROLE", "mc_reader"),
+        ])
+        .unwrap();
+        assert_eq!(config.public_base_url, "https://records.example.com");
+        assert_eq!(
+            config.mcp_allowed_hosts,
+            ["records.example.com", "192.0.2.10:8080"]
+        );
+        assert_eq!(config.mcp_max_body_bytes, 1000);
+        assert_eq!(config.query_timeout, Duration::from_secs(2));
+        assert_eq!(config.query_max_rows, 50);
+        assert_eq!(config.query_role.as_deref(), Some("mc_reader"));
     }
 
     #[test]
@@ -255,6 +370,12 @@ mod tests {
             ("MAX_UPLOAD_BYTES", "lots"),
             ("INBOX_POLL_SECS", "0"),
             ("OCR_LANGUAGE", "klingon"),
+            ("PUBLIC_BASE_URL", "records.example.com"),
+            ("MCP_MAX_BODY_BYTES", "0"),
+            ("QUERY_TIMEOUT_SECS", "0"),
+            ("QUERY_MAX_ROWS", "none"),
+            ("QUERY_ROLE", "reader; DROP TABLE x"),
+            ("QUERY_ROLE", "Reader"),
         ];
         for (key, value) in cases {
             let mut vars = vec![("DATABASE_URL", DB)];
