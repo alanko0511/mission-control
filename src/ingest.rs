@@ -217,7 +217,9 @@ impl Ingestor {
                  doc_type, doc_date, owner_id, amounts, tags, markdown, extraction_method,
                  extraction_status, extraction_error, source, extra)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-             ON CONFLICT (sha256) DO NOTHING
+             -- No conflict target: a racing upload of the same bytes may trip the
+             -- file_ref index (derived from sha256) before the sha256 one.
+             ON CONFLICT DO NOTHING
              RETURNING id",
         )
         .bind(&sha256)
