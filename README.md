@@ -9,15 +9,16 @@ them to AI bots through an MCP server and to people through a small web UI.
 
 > **Status: early development.** What works today: configuration, database
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
-> (HTTP upload API, MCP and an optional inbox directory) with local text
-> extraction and OCR, the originals store, search indexing with `reindex`,
-> and the MCP server with its five tools. The web UI and Docker packaging
-> are coming next.
+> (HTTP upload API, web UI, MCP and an optional inbox directory) with local
+> text extraction and OCR, the originals store, search indexing with
+> `reindex`, the MCP server with its five tools and the browsing web UI.
+> Docker packaging is coming next.
 
 ## How ingestion works
 
 ```
 HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>)
+UI upload  ──┤
 inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, OCR fallback (local only)
 MCP upload ──┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
                                                  └─► Meilisearch index (rebuildable with `reindex`)
@@ -25,11 +26,28 @@ MCP upload ──┘   ingestion_jobs row              ├─► documents row i
 
 Extraction details, crate versions and known gaps: [docs/extraction.md](docs/extraction.md).
 
-**Extraction runs inline:** an upload (HTTP or MCP) returns once the text
+**Extraction runs inline:** an upload (API, web UI or MCP) returns once the text
 is extracted, so a large scan that needs OCR makes that request slow (at
 most two extractions run at once). This keeps the system simple and the
 result immediate. A background queue (the reserved `queued` state of
 `ingestion_jobs`) is a possible later option if uploads start timing out.
+
+## Web UI
+
+Server-rendered pages (askama templates) with htmx for partial updates;
+htmx is vendored and embedded in the binary, so there is no JavaScript
+build step and no CDN. Everything works without JavaScript too.
+
+| path | what it shows |
+|---|---|
+| `GET /` | search box with filters (type, correspondent, owner, date range); htmx swaps the results as you type. If Meilisearch is down it says so (503) and points to the list. |
+| `GET /documents` | all documents, newest document date first, same filters, 25 per page (read from Postgres) |
+| `GET /documents/{id}` | metadata, the original (PDF in the browser's viewer, PNG/JPEG as an image, other types as a download link) next to the extracted text, and linked records |
+| `GET /documents/{id}/file` | the original. PDF, PNG and JPEG are served inline with their type; everything else as an `application/octet-stream` attachment |
+| `GET /upload`, `POST /upload` | upload form (file plus title, correspondent, type, date, owner, tags); shows the new document, the existing one for a duplicate, or why it failed. Source is `ui`. |
+
+The `<PUBLIC_BASE_URL>/documents/{id}` links that MCP tools hand to bots
+open the document page.
 
 ## MCP server
 
@@ -53,9 +71,36 @@ recommended `QUERY_ROLE`: [docs/mcp.md](docs/mcp.md).
 
 ## Security
 
-The web UI has **no login**. Only expose it on a private network, or put it
-behind a reverse proxy that handles authentication. The default bind address
-is loopback (`127.0.0.1:8080`).
+The web UI is meant for a **private network** only. It has no user
+accounts; the only protection it can add is optional HTTP basic auth: set
+both `UI_BASIC_AUTH_USER` and `UI_BASIC_AUTH_PASSWORD` and every UI route
+(pages, originals, static files, uploads) requires them (compared in
+constant time). Without TLS in front, basic auth sends the password in
+clear text on every request, so use it on a trusted network or behind a
+TLS reverse proxy (which may also do the authentication instead). The
+default bind address is loopback (`127.0.0.1:8080`). `/healthz`, `/readyz`,
+`/api` and `/mcp` are not affected by basic auth.
+
+Hardening of the UI:
+
+- All text is HTML-escaped by the templates. Extracted Markdown is
+  rendered with raw HTML shown as text, links limited to `http`, `https`
+  and `mailto`, and images replaced by their alt text (nothing remote is
+  fetched).
+- Pages are served with a Content-Security-Policy that only allows
+  scripts, styles, images and frames from the same origin (no inline
+  script, no eval; htmx runs with `allowEval: false` and does not keep
+  page snapshots in `localStorage`), plus `X-Content-Type-Options:
+  nosniff`, `X-Frame-Options: SAMEORIGIN` (the viewer frames originals
+  from the same origin) and `Referrer-Policy: same-origin`.
+- Originals are only served inline as PDF, PNG or JPEG; anything else is
+  a download, so a stored file can never run as HTML or script here.
+- The only state-changing UI route is `POST /upload`. Besides the private
+  network and the optional basic auth, it refuses cross-site requests: a
+  browser's `Origin` must match the `Host` header and `Sec-Fetch-Site`
+  must not be `cross-site` or `same-site`. A reverse proxy must therefore
+  pass the original `Host` header through. Requests without these headers
+  (curl, scripts) are not browser form posts and are accepted.
 
 The bot API (`/api/...`) and the MCP endpoint (`/mcp`) require a per-bot
 bearer token with the right scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
@@ -63,10 +108,7 @@ Extraction and OCR run locally: document contents are never sent to an
 outside service. The MCP `query` tool runs bot SQL read-only with a
 timeout; in production also set `QUERY_ROLE` to a SELECT-only role and
 never connect the app as a Postgres superuser (see
-[docs/mcp.md](docs/mcp.md#query-read)). The web UI (next) will support
-optional HTTP basic auth through `UI_BASIC_AUTH_USER` and
-`UI_BASIC_AUTH_PASSWORD`, off by default; it is still meant for a private
-network only.
+[docs/mcp.md](docs/mcp.md#query-read)).
 
 ## Quick start (development)
 
@@ -161,6 +203,8 @@ the error "OCR models not configured". To enable it:
 | `QUERY_TIMEOUT_SECS` | `5` | `statement_timeout` for the `query` tool |
 | `QUERY_MAX_ROWS` | `500` | row cap for the `query` tool |
 | `QUERY_ROLE` | unset | Postgres role `query` runs as (`SET LOCAL ROLE`); recommended |
+| `UI_BASIC_AUTH_USER` | unset | with `UI_BASIC_AUTH_PASSWORD`: basic auth for the web UI (set both or neither) |
+| `UI_BASIC_AUTH_PASSWORD` | unset | |
 | `OCR_MODELS_DIR` | unset | OCR model directory; unset disables OCR |
 | `OCR_LANGUAGE` | `en` | `en` or `latin` |
 | `ORT_DYLIB_PATH` | `libonnxruntime.so` on the library path | ONNX Runtime shared library |

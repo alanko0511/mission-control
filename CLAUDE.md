@@ -43,3 +43,10 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
 - Queries are runtime-checked (`sqlx::query*`, no `query!` macros) so the
   build needs no database. Migrations in `migrations/` are append-only.
 - Extraction stays local: anydoc's hosted OCR is never enabled.
+- The web UI (`src/ui/`) is askama templates (`templates/`, auto-escaped)
+  plus htmx; assets in `static/` are embedded with `include_str!`, no JS
+  build step. Never mark untrusted text `|safe`: only the output of
+  `ui::markdown::to_html` is. No inline `<script>`, `<style>` or `on*=`
+  attributes (the CSP forbids them). htmx requests get fragments
+  (`HX-Request`), plain requests full pages. Test the UI through the
+  router in `tests/ui.rs`.
