@@ -3,12 +3,16 @@
 
 use std::fmt;
 
-use axum::http::HeaderValue;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use subtle::ConstantTimeEq;
 
 use crate::digest;
+use crate::http::AppState;
 
 /// The one user name and password the UI accepts.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,6 +54,29 @@ fn decode(value: &HeaderValue) -> Option<(String, String)> {
     let decoded = String::from_utf8(STANDARD.decode(encoded.trim()).ok()?).ok()?;
     let (user, password) = decoded.split_once(':')?;
     Some((user.to_owned(), password.to_owned()))
+}
+
+/// With `UI_BASIC_AUTH_*` set, a request without the right credentials
+/// gets 401 and a challenge, before any handler runs.
+pub async fn require_basic_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match &state.ui_basic_auth {
+        Some(credentials) if !credentials.accepts(request.headers().get(header::AUTHORIZATION)) => {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    r#"Basic realm="mission-control", charset="UTF-8""#,
+                )],
+                "Authentication required.",
+            )
+                .into_response()
+        }
+        _ => next.run(request).await,
+    }
 }
 
 impl fmt::Debug for BasicCredentials {
