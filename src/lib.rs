@@ -6,6 +6,7 @@ pub mod db;
 pub mod digest;
 pub mod documents;
 pub mod extract;
+pub mod healthcheck;
 pub mod http;
 pub mod inbox;
 pub mod ingest;

@@ -91,10 +91,7 @@ impl Config {
         }
         let meili_url = meili_url.trim_end_matches('/').to_owned();
 
-        let bind_addr = get("BIND_ADDR")
-            .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_owned())
-            .parse()
-            .map_err(|_| invalid("BIND_ADDR", "expected an address like 127.0.0.1:8080"))?;
+        let bind_addr = parse_bind_addr(get("BIND_ADDR"))?;
 
         let positive = |key: &'static str, default: u64| -> Result<u64, ConfigError> {
             match get(key) {
@@ -204,6 +201,23 @@ impl Config {
             ui_basic_auth,
         })
     }
+}
+
+/// Only `BIND_ADDR` (default `127.0.0.1:8080`), for commands such as
+/// `healthcheck` that must not need the rest of the configuration.
+pub fn bind_addr_from_env() -> Result<SocketAddr, ConfigError> {
+    parse_bind_addr(
+        std::env::var("BIND_ADDR")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+    )
+}
+
+fn parse_bind_addr(raw: Option<String>) -> Result<SocketAddr, ConfigError> {
+    raw.as_deref()
+        .unwrap_or(DEFAULT_BIND_ADDR)
+        .parse()
+        .map_err(|_| invalid("BIND_ADDR", "expected an address like 127.0.0.1:8080"))
 }
 
 /// `[a-z_][a-z0-9_]*`: a role name that needs no quoting.

@@ -1,12 +1,13 @@
 //! Command-line interface.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use sqlx::PgPool;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::extract::LocalExtractor;
 use crate::extract::ocr::OarOcr;
 use crate::inbox::Inbox;
@@ -16,7 +17,10 @@ use crate::originals::OriginalsStore;
 use crate::query::Sandbox;
 use crate::search::{self, Meili, SearchIndex};
 use crate::tokens::{self, Scope};
-use crate::{db, http};
+use crate::{db, healthcheck, http};
+
+/// How long `healthcheck` waits for `/healthz`.
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cap on the JSON size of one `query` result.
 const QUERY_MAX_BYTES: usize = 1024 * 1024;
@@ -52,16 +56,29 @@ pub enum Command {
         #[arg(long)]
         name: String,
     },
+    /// Exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200
+    /// (the container health check). Needs no other configuration.
+    Healthcheck,
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Healthcheck => {
+            let bind_addr = config::bind_addr_from_env()?;
+            healthcheck::probe(healthcheck::target(bind_addr), HEALTHCHECK_TIMEOUT).await
+        }
+        command => run_with_database(command).await,
+    }
+}
+
+async fn run_with_database(command: Command) -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid configuration")?;
     tracing::debug!(?config, "configuration loaded");
     let pool = db::connect(&config.database_url)
         .await
         .context("cannot connect to Postgres")?;
 
-    match cli.command {
+    match command {
         Command::Migrate => {
             db::migrate(&pool).await.context("migration failed")?;
             tracing::info!("migrations applied");
@@ -100,6 +117,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{token}");
             eprintln!("Token for {name:?} created. Store it now: it cannot be shown again.");
         }
+        Command::Healthcheck => unreachable!("run handles it without a database"),
         Command::RevokeToken { name } => {
             if !tokens::revoke(&pool, &name).await? {
                 anyhow::bail!("{name:?} has no active token");
