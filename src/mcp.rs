@@ -373,6 +373,7 @@ impl Tools {
             .ingest(Upload {
                 filename: params.filename,
                 bytes,
+                description: None,
                 metadata: params.metadata,
                 source,
                 extra,

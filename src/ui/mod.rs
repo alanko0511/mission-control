@@ -550,6 +550,7 @@ async fn ingest_form(
     let UploadForm {
         filename,
         bytes,
+        description,
         metadata,
         ..
     } = upload_form::read(form, state.max_upload_bytes, Fields::Metadata)
@@ -560,6 +561,7 @@ async fn ingest_form(
         .ingest(Upload {
             filename,
             bytes,
+            description: Some(description),
             metadata,
             source: "ui".into(),
             extra: serde_json::Map::new(),

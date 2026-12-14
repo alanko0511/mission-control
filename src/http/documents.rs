@@ -24,7 +24,7 @@ pub struct UploadResponse {
 }
 
 /// `POST /api/documents`, multipart form:
-/// `file` (required) plus optional text fields `title`, `correspondent`,
+/// `file` and `description` (required) plus optional text fields `title`, `correspondent`,
 /// `doc_type`, `doc_date` (YYYY-MM-DD), `owner`, `amounts` (JSON array of
 /// `{"label", "amount", "currency"}`), `tags` (repeatable, or
 /// comma-separated) and `source_bot` (defaults to the token's bot name).
@@ -36,6 +36,7 @@ pub async fn upload(
     let UploadForm {
         filename,
         bytes,
+        description,
         metadata,
         source_bot,
     } = upload_form::read(form, state.max_upload_bytes, Fields::WithSourceBot)
@@ -53,6 +54,7 @@ pub async fn upload(
         .ingest(Upload {
             filename,
             bytes,
+            description: Some(description),
             metadata,
             source,
             extra,

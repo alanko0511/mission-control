@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{BOUNDARY, multipart};
+use common::{BOUNDARY, DESCRIPTION, multipart};
 use mission_control::cli;
 use mission_control::config::Config;
 use mission_control::http::router;
@@ -33,7 +33,10 @@ fn upload(token: &str, bytes: &[u8]) -> Request<Body> {
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(multipart(&[], Some(("note.txt", bytes)))))
+        .body(Body::from(multipart(
+            &[("description", DESCRIPTION)],
+            Some(("note.txt", bytes)),
+        )))
         .unwrap()
 }
 

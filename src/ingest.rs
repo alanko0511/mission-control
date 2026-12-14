@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
+use crate::description::Description;
 use crate::digest;
 use crate::extract::{ExtractError, Extracted, Extractor, FileKind};
 use crate::originals::OriginalsStore;
@@ -54,6 +55,8 @@ pub struct Amount {
 pub struct Upload {
     pub filename: String,
     pub bytes: Vec<u8>,
+    /// Required from bots and the web UI; `None` for inbox drops.
+    pub description: Option<Description>,
     pub metadata: Metadata,
     /// Who supplied it: a bot name, `ui` or `inbox`.
     pub source: String,
@@ -130,6 +133,7 @@ impl Ingestor {
         let pending = Pending {
             filename,
             bytes: Arc::new(upload.bytes),
+            description: upload.description,
             metadata,
             source,
             extra: upload.extra,
@@ -210,8 +214,9 @@ impl Ingestor {
             "INSERT INTO documents (
                  sha256, file_ref, mime, original_filename, size_bytes, title, correspondent,
                  doc_type, doc_date, owner_id, amounts, tags, markdown, extraction_method,
-                 extraction_status, extraction_error, source, extra)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                 extraction_status, extraction_error, source, extra, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                     $19)
              -- No conflict target: a racing upload of the same bytes trips both the
              -- sha256 and the file_ref (derived from sha256) unique indexes.
              ON CONFLICT DO NOTHING
@@ -235,6 +240,7 @@ impl Ingestor {
         .bind(&error)
         .bind(&upload.source)
         .bind(sqlx::types::Json(&upload.extra))
+        .bind(upload.description.as_ref().map(Description::as_str))
         .fetch_optional(&self.db)
         .await?;
 
@@ -291,6 +297,7 @@ impl Ingestor {
 struct Pending {
     filename: String,
     bytes: Arc<Vec<u8>>,
+    description: Option<Description>,
     metadata: Metadata,
     source: String,
     extra: serde_json::Map<String, serde_json::Value>,

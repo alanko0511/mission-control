@@ -81,7 +81,10 @@ mod tests {
     #[test]
     fn a_missing_description_is_rejected() {
         assert_eq!(Description::required(None), Err(DescriptionError::Missing));
-        assert_eq!(Description::required(Some(" ")), Err(DescriptionError::Blank));
+        assert_eq!(
+            Description::required(Some(" ")),
+            Err(DescriptionError::Blank)
+        );
         assert_eq!(
             Description::required(Some(" a bill ")).unwrap().as_str(),
             "a bill"

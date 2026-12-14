@@ -115,6 +115,9 @@ impl Inbox {
             .ingest(Upload {
                 filename,
                 bytes,
+                // A dropped file comes with no summary; set one later with
+                // `set_description` or `PATCH /api/documents/{id}`.
+                description: None,
                 metadata: Metadata::default(),
                 source: SOURCE.to_owned(),
                 extra: serde_json::Map::new(),

@@ -17,6 +17,9 @@ pub struct Document {
     pub original_filename: String,
     pub size_bytes: i64,
     pub title: Option<String>,
+    /// Short plain-text summary from the uploader; `null` for documents
+    /// stored before descriptions existed (or dropped into the inbox).
+    pub description: Option<String>,
     pub correspondent: Option<String>,
     pub doc_type: Option<String>,
     pub doc_date: Option<NaiveDate>,
@@ -36,8 +39,8 @@ pub struct Document {
 pub async fn get(pool: &PgPool, id: i64) -> Result<Option<Document>, sqlx::Error> {
     sqlx::query_as(
         "SELECT d.id, d.sha256, d.file_ref, d.mime, d.original_filename, d.size_bytes, d.title,
-                d.correspondent, d.doc_type, d.doc_date, p.name AS owner, d.amounts, d.tags,
-                d.markdown, d.extraction_method, d.extraction_status, d.extraction_error,
+                d.description, d.correspondent, d.doc_type, d.doc_date, p.name AS owner,
+                d.amounts, d.tags, d.markdown, d.extraction_method, d.extraction_status, d.extraction_error,
                 d.source, d.extra, d.created_at, d.updated_at
          FROM documents d LEFT JOIN people p ON p.id = d.owner_id
          WHERE d.id = $1",

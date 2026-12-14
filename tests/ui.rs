@@ -8,8 +8,9 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::NaiveDate;
 use std::sync::Arc;
 
-use common::{BOUNDARY, Harness, multipart};
+use common::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use http_body_util::BodyExt;
+use mission_control::description::Description;
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
 use mission_control::http::{AppState, router};
 use mission_control::ingest::{Amount, Metadata, Upload};
@@ -115,6 +116,7 @@ impl Ui {
             .ingest(Upload {
                 filename: filename.into(),
                 bytes: bytes.to_vec(),
+                description: Some(Description::parse("A test document.").unwrap()),
                 metadata,
                 source: "test-bot".into(),
                 extra: serde_json::Map::new(),
@@ -622,6 +624,7 @@ async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
     let ui = Ui::new(db);
     let body = multipart(
         &[
+            ("description", DESCRIPTION),
             ("title", "Water bill"),
             ("correspondent", "Example Water"),
             ("doc_type", "bill"),
@@ -661,7 +664,13 @@ async fn uploading_the_same_bytes_again_points_to_the_existing_document(db: PgPo
         .await;
 
     let page = ui
-        .upload(multipart(&[], Some(("again.pdf", b"%PDF-1.4 same"))), &[])
+        .upload(
+            multipart(
+                &[("description", DESCRIPTION)],
+                Some(("again.pdf", b"%PDF-1.4 same")),
+            ),
+            &[],
+        )
         .await;
 
     assert_eq!(page.status, StatusCode::OK);
@@ -675,27 +684,33 @@ async fn failed_uploads_explain_why(db: PgPool) {
     let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
     let cases = [
         (
-            multipart(&[("title", "no file")], None),
+            multipart(&[("description", DESCRIPTION), ("title", "no file")], None),
             StatusCode::BAD_REQUEST,
             "file",
         ),
         (
-            multipart(&[], Some(("empty.pdf", b""))),
+            multipart(&[("description", DESCRIPTION)], Some(("empty.pdf", b""))),
             StatusCode::BAD_REQUEST,
             "empty",
         ),
         (
-            multipart(&[("doc_date", "31/05/2026")], file),
+            multipart(
+                &[("description", DESCRIPTION), ("doc_date", "31/05/2026")],
+                file,
+            ),
             StatusCode::BAD_REQUEST,
             "doc_date",
         ),
         (
-            multipart(&[("source_bot", "x")], file),
+            multipart(&[("description", DESCRIPTION), ("source_bot", "x")], file),
             StatusCode::BAD_REQUEST,
             "source_bot",
         ),
         (
-            multipart(&[], Some(("big.pdf", &vec![b'x'; MAX_UPLOAD + 1]))),
+            multipart(
+                &[("description", DESCRIPTION)],
+                Some(("big.pdf", &vec![b'x'; MAX_UPLOAD + 1])),
+            ),
             StatusCode::PAYLOAD_TOO_LARGE,
             "larger than",
         ),
@@ -717,7 +732,10 @@ async fn htmx_uploads_get_only_the_result(db: PgPool) {
     let ui = Ui::new(db);
     let page = ui
         .upload(
-            multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))),
+            multipart(
+                &[("description", DESCRIPTION)],
+                Some(("x.pdf", b"%PDF-1.4 x")),
+            ),
             &[("HX-Request", "true")],
         )
         .await;
@@ -846,7 +864,10 @@ async fn cross_site_uploads_are_refused(db: PgPool) {
         (&[host], StatusCode::OK),
     ];
     for (headers, status) in cases {
-        let body = multipart(&[], Some(("x.pdf", b"%PDF-1.4 x")));
+        let body = multipart(
+            &[("description", DESCRIPTION)],
+            Some(("x.pdf", b"%PDF-1.4 x")),
+        );
         let page = ui.upload(body, headers).await;
         assert_eq!(page.status, status, "{headers:?}: {}", page.body);
     }
@@ -913,12 +934,21 @@ async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
     }
 
     let upload = ui
-        .upload(multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))), &[])
+        .upload(
+            multipart(
+                &[("description", DESCRIPTION)],
+                Some(("x.pdf", b"%PDF-1.4 x")),
+            ),
+            &[],
+        )
         .await;
     assert_eq!(upload.status, StatusCode::UNAUTHORIZED);
     let upload = ui
         .upload(
-            multipart(&[], Some(("x.pdf", b"%PDF-1.4 x"))),
+            multipart(
+                &[("description", DESCRIPTION)],
+                Some(("x.pdf", b"%PDF-1.4 x")),
+            ),
             &[("Authorization", &good)],
         )
         .await;
