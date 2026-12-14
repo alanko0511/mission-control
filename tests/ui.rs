@@ -111,12 +111,24 @@ impl Ui {
 
     /// Ingest `bytes` as `filename` with `metadata`; returns the document id.
     async fn add(&self, filename: &str, bytes: &[u8], metadata: Metadata) -> i64 {
+        self.add_described(filename, bytes, Some(DESCRIPTION), metadata)
+            .await
+    }
+
+    /// Like [`add`](Self::add) with a given description (`None`: like an inbox drop).
+    async fn add_described(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        description: Option<&str>,
+        metadata: Metadata,
+    ) -> i64 {
         self.harness
             .ingestor
             .ingest(Upload {
                 filename: filename.into(),
                 bytes: bytes.to_vec(),
-                description: Some(Description::parse("A test document.").unwrap()),
+                description: description.map(|d| Description::parse(d).unwrap()),
                 metadata,
                 source: "test-bot".into(),
                 extra: serde_json::Map::new(),
@@ -608,6 +620,7 @@ async fn upload_page_has_a_multipart_form(db: PgPool) {
     assert!(page.body.contains(r#"enctype="multipart/form-data""#));
     for field in [
         "file",
+        "description",
         "title",
         "correspondent",
         "doc_type",
@@ -1011,5 +1024,169 @@ async fn search_page_explains_when_the_index_is_down(db: PgPool) {
     assert!(
         page.body.contains("<form"),
         "the search form is still shown"
+    );
+}
+
+#[sqlx::test]
+async fn document_page_shows_the_full_description(db: PgPool) {
+    let ui = Ui::new(db);
+    let long = format!(
+        "Lease agreement for the flat. {}",
+        "Clause text. ".repeat(20)
+    );
+    let id = ui
+        .add_described(
+            "lease.pdf",
+            b"%PDF-1.4 lease",
+            Some(&long),
+            Metadata::default(),
+        )
+        .await;
+
+    let page = ui.get(&format!("/documents/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(long.trim()), "{}", page.body);
+    assert!(
+        !page.body.contains('…'),
+        "not truncated on the document page"
+    );
+}
+
+#[sqlx::test]
+async fn a_document_without_a_description_shows_none(db: PgPool) {
+    let ui = Ui::new(db);
+    let id = ui
+        .add_described("scan.pdf", b"%PDF-1.4 scan", None, Metadata::default())
+        .await;
+
+    let detail = ui.get(&format!("/documents/{id}")).await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert!(
+        !detail.body.contains(r#"class="description""#),
+        "{}",
+        detail.body
+    );
+    let list = ui.get("/documents").await;
+    assert_eq!(linked_ids(&list.body), [id]);
+    assert!(
+        !list.body.contains(r#"class="description""#),
+        "{}",
+        list.body
+    );
+}
+
+#[sqlx::test]
+async fn lists_show_descriptions_truncated_to_160_characters(db: PgPool) {
+    let ui = Ui::new(db);
+    let long = format!("{} {}", "a".repeat(150), "b".repeat(50));
+    // Two-byte characters: cutting at a byte offset would split one.
+    let accented = "é".repeat(200);
+    ui.add_described(
+        "long.pdf",
+        b"%PDF-1.4 long",
+        Some(&long),
+        Metadata::default(),
+    )
+    .await;
+    ui.add_described(
+        "accented.pdf",
+        b"%PDF-1.4 acc",
+        Some(&accented),
+        Metadata::default(),
+    )
+    .await;
+    ui.add_described(
+        "short.pdf",
+        b"%PDF-1.4 short",
+        Some("A short one."),
+        Metadata::default(),
+    )
+    .await;
+
+    let expected_long = format!("{} {}…", "a".repeat(150), "b".repeat(9));
+    let expected_accented = format!("{}…", "é".repeat(160));
+    for path in ["/documents", "/?q="] {
+        let page = ui.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        let text = unescape(&page.body);
+        assert!(text.contains(&expected_long), "{path}: {}", page.body);
+        assert!(!text.contains(&long), "{path}: the full text is not shown");
+        assert!(text.contains(&expected_accented), "{path}: {}", page.body);
+        assert!(
+            text.contains(">A short one.<"),
+            "{path}: no ellipsis when it fits"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn descriptions_are_escaped(db: PgPool) {
+    let ui = Ui::new(db);
+    let evil = "<script>alert('d')</script><img src=x onerror=alert(1)>";
+    let id = ui
+        .add_described("x.pdf", b"%PDF-1.4 x", Some(evil), Metadata::default())
+        .await;
+
+    for path in [
+        format!("/documents/{id}"),
+        "/documents".into(),
+        "/?q=".into(),
+    ] {
+        let page = ui.get(&path).await;
+        assert!(
+            !page.body.contains("<script>alert"),
+            "{path}: {}",
+            page.body
+        );
+        assert!(!page.body.contains("<img src=x"), "{path}: {}", page.body);
+        assert!(unescape(&page.body).contains(evil), "{path}: shown as text");
+    }
+}
+
+#[sqlx::test]
+async fn the_upload_form_requires_a_description(db: PgPool) {
+    let ui = Ui::new(db);
+    let form = ui.get("/upload").await;
+    let textarea = form
+        .body
+        .split("<textarea")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .unwrap_or_else(|| panic!("no textarea: {}", form.body));
+    assert!(textarea.contains(r#"name="description""#), "{textarea}");
+    assert!(textarea.contains("required"), "{textarea}");
+    assert!(textarea.contains(r#"maxlength="2000""#), "{textarea}");
+
+    let file = Some(("x.pdf", b"%PDF-1.4 x".as_slice()));
+    for (fields, error) in [
+        (
+            vec![("title", "No description")],
+            "description is required: a short plain-text summary of the file",
+        ),
+        (
+            vec![("description", "   ")],
+            "description must not be blank",
+        ),
+    ] {
+        let page = ui.upload(multipart(&fields, file), &[]).await;
+        assert_eq!(page.status, StatusCode::BAD_REQUEST, "{}", page.body);
+        assert!(page.body.contains("<form"), "the form is shown again");
+        assert!(page.body.contains(error), "{error}: {}", page.body);
+        assert!(linked_ids(&page.body).is_empty());
+    }
+
+    let stored = ui
+        .upload(
+            multipart(&[("description", "  Receipt for the new bike.  ")], file),
+            &[],
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.body);
+    let id = linked_ids(&stored.body)[0];
+    let page = ui.get(&format!("/documents/{id}")).await;
+    assert!(
+        page.body.contains(">Receipt for the new bike.<"),
+        "{}",
+        page.body
     );
 }

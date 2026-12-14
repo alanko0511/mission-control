@@ -2,6 +2,7 @@
 {% block title %}{{ doc.heading }} · mission-control{% endblock %}
 {% block content %}
 <h1>{{ doc.heading }}</h1>
+{% if let Some(v) = doc.description %}<p class="description">{{ v }}</p>{% endif %}
 <dl class="meta">
   <dt>File</dt><dd>{{ doc.original_filename }}</dd>
   {% if let Some(v) = doc.correspondent %}<dt>Correspondent</dt><dd>{{ v }}</dd>{% endif %}

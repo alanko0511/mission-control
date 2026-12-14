@@ -10,6 +10,7 @@
       {% if let Some(v) = hit.owner %}<span>{{ v }}</span>{% endif %}
       {% for t in hit.tags %}<span class="tag">{{ t }}</span>{% endfor %}
     </span>
+    {% if let Some(d) = hit.description %}<p class="description">{{ crate::ui::excerpt(d) }}</p>{% endif %}
     {% if let Some(s) = hit.snippet %}<p class="snippet">{{ s }}</p>{% endif %}
   </li>
 {% endfor %}
