@@ -9,13 +9,16 @@ h2 { font-size: 1.1rem; }
 form.filters, form.upload { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: end; margin-bottom: 1rem; }
 form.upload { flex-direction: column; align-items: start; }
 label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); }
-input, button { font: inherit; padding: .3rem .5rem; }
+input, textarea, button { font: inherit; padding: .3rem .5rem; }
+form.upload textarea { width: min(40rem, 90vw); }
 input[type=search] { min-width: 20rem; }
 ul.hits { list-style: none; padding: 0; }
 ul.hits li { padding: .5rem 0; border-bottom: 1px solid var(--line); }
 .facts span { color: var(--muted); margin-left: .75rem; font-size: .9rem; }
 .tag { border: 1px solid var(--line); border-radius: .5rem; padding: 0 .4rem; }
 .snippet { margin: .25rem 0 0; color: var(--muted); }
+ul.hits .description { margin: .25rem 0 0; }
+.description { overflow-wrap: anywhere; white-space: pre-line; }
 .pager { display: flex; gap: 1rem; margin-top: 1rem; }
 dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; }
 dl.meta dt { color: var(--muted); }

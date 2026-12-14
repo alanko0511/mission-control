@@ -69,11 +69,15 @@ fn error(e: impl std::fmt::Display) -> SearchError {
     SearchError(e.to_string())
 }
 
-/// Index settings for documents.
+/// Index settings for documents. Order matters: Meilisearch ranks matches
+/// in earlier attributes higher, so the uploader's description comes right
+/// after the title and well before the extracted text. Settings are applied
+/// by [`SearchIndex::configure`] on every startup and by `reindex`.
 pub fn document_settings() -> Settings {
     Settings::new()
         .with_searchable_attributes([
             "title",
+            "description",
             "correspondent",
             "doc_type",
             "tags",
@@ -290,6 +294,23 @@ mod tests {
 
     fn date(s: &str) -> Option<NaiveDate> {
         Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn description_ranks_right_after_title_and_before_the_text() {
+        // Meilisearch ranks matches in earlier attributes higher.
+        assert_eq!(
+            document_settings().searchable_attributes.unwrap(),
+            [
+                "title",
+                "description",
+                "correspondent",
+                "doc_type",
+                "tags",
+                "original_filename",
+                "markdown"
+            ]
+        );
     }
 
     #[test]

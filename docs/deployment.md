@@ -146,6 +146,12 @@ Meilisearch is not backed up: it is derived from Postgres and rebuilt with
 `reindex`. That is also the simplest way to upgrade it: change the image
 tag, remove the `mission-control_meili` volume, start, run `reindex`.
 
+Index settings (searchable, filterable and sortable attributes) are
+re-applied every time `serve` starts, so a release that changes them (for
+example the document `description` attribute) needs no manual step. If
+Meilisearch was unreachable when the app started, the log says so; run
+`reindex` once it is up.
+
 ### Local development
 
 `compose.override.yaml` is loaded automatically by `docker compose` when

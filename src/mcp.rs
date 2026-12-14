@@ -20,6 +20,7 @@ use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::description::{Description, MAX_DESCRIPTION_CHARS};
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata, Upload};
@@ -171,6 +172,13 @@ pub struct UploadParams {
     pub filename: String,
     /// The file's bytes, base64-encoded (standard alphabet, with padding).
     pub content_base64: String,
+    /// Required: a short plain-text summary of what the file is about
+    /// (1 to 2000 characters after trimming), e.g. "March power bill for
+    /// the house, due April 15". Searchable and shown in the web UI.
+    // `Option` so a missing value reaches `Description::required` and gets
+    // the same error message as a blank one; the schema still says required.
+    #[schemars(required, with = "String", length(min = 1, max = MAX_DESCRIPTION_CHARS))]
+    pub description: Option<String>,
     /// Optional metadata: title, correspondent, doc_type, doc_date
     /// (YYYY-MM-DD), owner (person; created if new), amounts, tags.
     #[serde(default)]
@@ -184,12 +192,34 @@ pub struct UploadParams {
 pub struct UploadResult {
     pub document_id: i64,
     /// True if these bytes were already stored: the existing document is
-    /// returned and the new metadata ignored.
+    /// returned and the new metadata ignored (a missing stored description
+    /// is filled in from this upload).
     pub duplicate: bool,
     pub job_id: i64,
     /// succeeded, failed, unsupported or pending.
     pub extraction_status: String,
     pub extraction_error: Option<String>,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetDescriptionParams {
+    /// Document id (from search results or upload_document).
+    pub document_id: i64,
+    /// The new summary: plain text, 1 to 2000 characters after trimming.
+    /// Replaces the current description.
+    // `Option` for the same reason as in `UploadParams`.
+    #[schemars(required, with = "String", length(min = 1, max = MAX_DESCRIPTION_CHARS))]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetDescriptionResult {
+    pub document_id: i64,
+    /// The description as stored (trimmed).
+    pub description: String,
     /// The document's page in the web UI.
     pub url: String,
 }
@@ -335,8 +365,9 @@ impl Tools {
     }
 
     #[tool(
-        description = "Upload a document (PDF, office file, CSV or image) as base64 with \
-                       optional metadata. Text is extracted locally (OCR for scans) before \
+        description = "Upload a document (PDF, office file, CSV or image) as base64 with a \
+                       required description (a short plain-text summary of what the file is \
+                       about, at most 2000 characters) and optional metadata. Text is extracted locally (OCR for scans) before \
                        this returns. Identical bytes are stored once: a re-upload returns the \
                        existing document with duplicate=true. Requires the write scope."
     )]
@@ -348,6 +379,8 @@ impl Tools {
         use base64::Engine;
 
         let bot = authorize(&parts, Scope::Write)?;
+        let description =
+            Description::required(params.description.as_deref()).map_err(|e| e.to_string())?;
         let state = &self.state;
         let max = state.max_upload_bytes;
         let encoded = params.content_base64.trim();
@@ -373,6 +406,7 @@ impl Tools {
             .ingest(Upload {
                 filename: params.filename,
                 bytes,
+                description: Some(description),
                 metadata: params.metadata,
                 source,
                 extra,
@@ -393,6 +427,35 @@ impl Tools {
             extraction_status: document.extraction_status,
             extraction_error: document.extraction_error,
             url: document_url(state, document.id),
+        }))
+    }
+
+    #[tool(
+        description = "Set or replace the description of an existing document: a short \
+                       plain-text summary of what the file is about (1 to 2000 characters). \
+                       Use it for documents that have none (description null) or to correct \
+                       one. The document is re-indexed for search. Requires the write scope."
+    )]
+    async fn set_description(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<SetDescriptionParams>,
+    ) -> Result<Json<SetDescriptionResult>, String> {
+        authorize(&parts, Scope::Write)?;
+        let description =
+            Description::required(params.description.as_deref()).map_err(|e| e.to_string())?;
+        let state = &self.state;
+        let id = params.document_id;
+        let found = documents::set_description(&state.db, state.search.as_ref(), id, &description)
+            .await
+            .map_err(internal)?;
+        if !found {
+            return Err(format!("document {id} not found"));
+        }
+        Ok(Json(SetDescriptionResult {
+            document_id: id,
+            description: description.to_string(),
+            url: document_url(state, id),
         }))
     }
 }

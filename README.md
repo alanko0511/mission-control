@@ -13,7 +13,7 @@ them to AI bots through an MCP server and to people through a small web UI.
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
 > (HTTP upload API, web UI, MCP and an optional inbox directory) with local
 > text extraction and OCR, the originals store, search indexing with
-> `reindex`, the MCP server with its five tools, the browsing web UI, and
+> `reindex`, the MCP server with its six tools, the browsing web UI, and
 > a Docker image, compose stack and CI/CD pipeline.
 
 ## Architecture
@@ -60,10 +60,10 @@ build step and no CDN. Everything works without JavaScript too.
 | path | what it shows |
 |---|---|
 | `GET /` | search box with filters (type, correspondent, owner, date range); htmx swaps the results as you type. If Meilisearch is down it says so (503) and points to the list. |
-| `GET /documents` | all documents, newest document date first, same filters, 25 per page (read from Postgres) |
-| `GET /documents/{id}` | metadata, the original (PDF in the browser's viewer, PNG/JPEG as an image, other types as a download link) next to the extracted text, and linked records |
+| `GET /documents` | all documents, newest document date first, same filters, 25 per page (read from Postgres); each shows the first 160 characters of its description |
+| `GET /documents/{id}` | description, metadata, the original (PDF in the browser's viewer, PNG/JPEG as an image, other types as a download link) next to the extracted text, and linked records |
 | `GET /documents/{id}/file` | the original. PDF, PNG and JPEG are served inline with their type; everything else as an `application/octet-stream` attachment |
-| `GET /upload`, `POST /upload` | upload form (file plus title, correspondent, type, date, owner, tags); shows the new document, the existing one for a duplicate, or why it failed. Source is `ui`. |
+| `GET /upload`, `POST /upload` | upload form (file and a required description, plus title, correspondent, type, date, owner, tags); shows the new document, the existing one for a duplicate, or why it failed. Source is `ui`. |
 
 The `<PUBLIC_BASE_URL>/documents/{id}` links that MCP tools hand to bots
 open the document page.
@@ -76,10 +76,11 @@ responses) with `Authorization: Bearer <token>`. Tools:
 | tool | scope | what it does |
 |---|---|---|
 | `search` | read | full-text search over documents and records, filtered by type, source, date range and amount range |
-| `get_document` | read | a document's Markdown, tags, metadata, linked records and the URL of its page |
+| `get_document` | read | a document's description, Markdown, tags, metadata, linked records and the URL of its page |
 | `query` | read | read-only SQL (one statement, read-only transaction, timeout, row cap) or named presets such as `spending_by_counterparty` |
 | `add_records` | write | idempotent batch upsert of records keyed by `source` + `external_id` |
-| `upload_document` | write | base64 file plus metadata, through the same ingest pipeline as uploads |
+| `upload_document` | write | base64 file, a required `description` and optional metadata, through the same ingest pipeline as uploads |
+| `set_description` | write | set or replace a stored document's description (`document_id`, `description`) and re-index it |
 
 A missing or invalid token gets 401; a token without the tool's scope gets
 an error result. Bots usually reach the server by a name other than
@@ -168,6 +169,7 @@ cargo run -- migrate               # apply database migrations
 cargo run -- serve                 # also migrates on startup
 TOKEN=$(cargo run -q -- create-token --name example-bot --scope read --scope write)
 curl -H "Authorization: Bearer $TOKEN" -F file=@statement.pdf \
+     --form-string description="January statement for the joint checking account" \
      -F correspondent="Example Bank" -F doc_type=statement -F doc_date=2026-01-31 \
      http://127.0.0.1:8080/api/documents
 ```
@@ -192,10 +194,13 @@ Errors are JSON: `{"error": "..."}`.
 | method and path | scope | what it does |
 |---|---|---|
 | `POST /api/documents` | write | multipart upload, see below. 201 with `{document, duplicate: false, job_id}`; 200 with `duplicate: true` if the same bytes were already stored (existing document returned, new metadata ignored) |
-| `GET /api/documents/{id}` | read | metadata, extraction status and Markdown |
+| `GET /api/documents/{id}` | read | description, metadata, extraction status and Markdown |
+| `PATCH /api/documents/{id}` | write | JSON `{"description": "..."}`: set or replace the description and re-index the document; 200 with the updated document, 400 for an invalid body or description, 404 for an unknown id |
 | `GET /api/documents/{id}/original` | read | the original file |
 
-Upload fields: `file` (required, one per request), and optional `title`,
+Upload fields: `file` (required, one per request), `description`
+(required: a short plain-text summary of what the file is about, at most
+2000 characters after trimming), and optional `title`,
 `correspondent`, `doc_type`, `doc_date` (`YYYY-MM-DD`), `owner` (person
 name; created if new), `amounts` (JSON array of
 `{"label": "total", "amount": "42.50", "currency": "CAD"}`, amounts as
@@ -203,6 +208,13 @@ decimal strings), `tags` (repeat the field or separate with commas) and
 `source_bot` (stored as the document's `source`; defaults to the token's
 bot name, which is always kept as `extra.uploaded_by`). Unknown fields are
 rejected. Files up to `MAX_UPLOAD_BYTES`; larger requests get 413.
+
+A missing, blank or too-long description is a 400 naming the field, e.g.
+`{"error": "description must not be blank"}`. A duplicate upload still
+needs a valid description; it does not overwrite the stored one, but fills
+it in if the stored document has none. The full bot contract (fields, tool
+arguments, every error message) is in
+[docs/mcp.md](docs/mcp.md#bot-contract-document-descriptions).
 
 Extraction runs during the request. If it fails (unsupported type, OCR not
 configured, ...) the document is still stored, with `extraction_status`
@@ -215,7 +227,8 @@ ingested once its size and modification time are unchanged between two
 scans (so files still being copied are left alone), then moved to
 `processed/` (also duplicates), or to `failed/` with a `<name>.error.txt`
 explaining why. Hidden files and subdirectories are ignored. Inbox
-documents have `source = inbox` and no metadata.
+documents have `source = inbox`, no metadata and no description (add one
+with `set_description` or `PATCH /api/documents/{id}`).
 
 ## OCR
 

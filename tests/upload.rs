@@ -5,9 +5,11 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{BOUNDARY, Harness, multipart};
+use common::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::http::router;
+use mission_control::ingest::{Metadata, Upload};
+use mission_control::search::{MemoryIndex, SearchIndex, SearchRequest};
 use mission_control::tokens::{self, Scope};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -36,6 +38,11 @@ impl Reply {
 impl Api {
     fn new(db: PgPool) -> Self {
         let harness = Harness::basic(&db);
+        Self { db, harness }
+    }
+
+    fn with_index(db: PgPool, index: MemoryIndex) -> Self {
+        let harness = Harness::new(&db, common::ok_extractor(), index);
         Self { db, harness }
     }
 
@@ -79,13 +86,26 @@ impl Api {
         self.send(request).await
     }
 
+    /// `PATCH {path}` with a JSON body (sent as-is).
+    async fn patch(&self, token: Option<&str>, path: &str, body: &str) -> Reply {
+        let mut request = Request::patch(path).header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        self.send(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+    }
+
     async fn token(&self, name: &str, scopes: &[Scope]) -> String {
         tokens::create(&self.db, name, scopes).await.unwrap()
     }
 }
 
 fn simple_upload() -> Vec<u8> {
-    multipart(&[], Some(("bill.pdf", b"%PDF-1.4 bill")))
+    multipart(
+        &[("description", DESCRIPTION)],
+        Some(("bill.pdf", b"%PDF-1.4 bill")),
+    )
 }
 
 #[sqlx::test]
@@ -125,6 +145,7 @@ async fn upload_with_metadata_then_duplicate(db: PgPool) {
     let token = api.token("finance-bot", &[Scope::Read, Scope::Write]).await;
     let body = multipart(
         &[
+            ("description", DESCRIPTION),
             ("correspondent", "Example Bank"),
             ("doc_type", "statement"),
             ("doc_date", "2026-02-28"),
@@ -180,7 +201,7 @@ async fn source_bot_overrides_the_source(db: PgPool) {
     let api = Api::new(db);
     let token = api.token("relay-bot", &[Scope::Write]).await;
     let body = multipart(
-        &[("source_bot", "mail-bot")],
+        &[("description", DESCRIPTION), ("source_bot", "mail-bot")],
         Some(("a.pdf", b"%PDF-1.4 relayed")),
     );
     let reply = api.upload(Some(&token), body).await;
@@ -199,15 +220,27 @@ async fn bad_uploads_are_400_or_413(db: PgPool) {
     let file = Some(("a.pdf", b"%PDF-1.4 x".as_slice()));
 
     let cases = [
-        multipart(&[("correspondent", "x")], None),
-        multipart(&[("doc_date", "31/12/2026")], file),
-        multipart(&[("amounts", "not json")], file),
         multipart(
-            &[("amounts", r#"[{"amount": "1,00", "currency": "CAD"}]"#)],
+            &[("description", DESCRIPTION), ("correspondent", "x")],
+            None,
+        ),
+        multipart(
+            &[("description", DESCRIPTION), ("doc_date", "31/12/2026")],
             file,
         ),
-        multipart(&[("colour", "blue")], file),
-        multipart(&[], Some(("empty.pdf", b""))),
+        multipart(
+            &[("description", DESCRIPTION), ("amounts", "not json")],
+            file,
+        ),
+        multipart(
+            &[
+                ("description", DESCRIPTION),
+                ("amounts", r#"[{"amount": "1,00", "currency": "CAD"}]"#),
+            ],
+            file,
+        ),
+        multipart(&[("description", DESCRIPTION), ("colour", "blue")], file),
+        multipart(&[("description", DESCRIPTION)], Some(("empty.pdf", b""))),
     ];
     for body in cases {
         let reply = api.upload(Some(&token), body).await;
@@ -215,13 +248,16 @@ async fn bad_uploads_are_400_or_413(db: PgPool) {
         assert!(reply.json()["error"].is_string());
     }
 
-    let mut two_files = multipart(&[], file);
+    let mut two_files = multipart(&[("description", DESCRIPTION)], file);
     two_files.truncate(two_files.len() - format!("--{BOUNDARY}--\r\n").len());
-    two_files.extend_from_slice(&multipart(&[], file));
+    two_files.extend_from_slice(&multipart(&[("description", DESCRIPTION)], file));
     let reply = api.upload(Some(&token), two_files).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 
-    let too_big = multipart(&[], Some(("big.pdf", &vec![b'x'; MAX_UPLOAD * 20])));
+    let too_big = multipart(
+        &[("description", DESCRIPTION)],
+        Some(("big.pdf", &vec![b'x'; MAX_UPLOAD * 20])),
+    );
     let reply = api.upload(Some(&token), too_big).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
@@ -233,7 +269,10 @@ async fn documents_and_originals_need_the_read_scope(db: PgPool) {
     let reader = api.token("reader", &[Scope::Read]).await;
     let bytes = b"%PDF-1.4 original bytes";
     let created = api
-        .upload(Some(&writer), multipart(&[], Some(("Relevé.pdf", bytes))))
+        .upload(
+            Some(&writer),
+            multipart(&[("description", DESCRIPTION)], Some(("Relevé.pdf", bytes))),
+        )
         .await;
     let id = created.json()["document"]["id"].as_i64().unwrap();
 
@@ -312,14 +351,317 @@ async fn a_file_one_byte_over_the_limit_is_413(db: PgPool) {
     let api = Api::new(db);
     let token = api.token("bot", &[Scope::Write]).await;
 
-    let at_limit = multipart(&[], Some(("max.bin", &vec![b'x'; MAX_UPLOAD])));
+    let at_limit = multipart(
+        &[("description", DESCRIPTION)],
+        Some(("max.bin", &vec![b'x'; MAX_UPLOAD])),
+    );
     assert_eq!(
         api.upload(Some(&token), at_limit).await.status,
         StatusCode::CREATED
     );
 
-    let over = multipart(&[], Some(("over.bin", &vec![b'y'; MAX_UPLOAD + 1])));
+    let over = multipart(
+        &[("description", DESCRIPTION)],
+        Some(("over.bin", &vec![b'y'; MAX_UPLOAD + 1])),
+    );
     let reply = api.upload(Some(&token), over).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(reply.json()["error"].is_string());
+}
+
+#[sqlx::test]
+async fn upload_requires_a_valid_description(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.token("bot", &[Scope::Write]).await;
+    let file = Some(("a.pdf", b"%PDF-1.4 x".as_slice()));
+    let too_long = "a".repeat(2001);
+
+    let cases = [
+        (
+            multipart(&[("title", "No description")], file),
+            "description is required: a short plain-text summary of the file",
+        ),
+        (
+            multipart(&[("description", " \r\n\t ")], file),
+            "description must not be blank",
+        ),
+        (
+            multipart(&[("description", &too_long)], file),
+            "description is 2001 characters long; the maximum is 2000",
+        ),
+    ];
+    for (body, error) in cases {
+        let reply = api.upload(Some(&token), body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.json());
+        assert_eq!(reply.json()["error"], error);
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test]
+async fn the_description_is_stored_trimmed_and_returned(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Read, Scope::Write]).await;
+    let body = multipart(
+        &[("description", "  March power bill for the house.\n")],
+        Some(("bill.pdf", b"%PDF-1.4 march")),
+    );
+
+    let created = api.upload(Some(&token), body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json());
+    assert_eq!(
+        created.json()["document"]["description"],
+        "March power bill for the house."
+    );
+
+    let id = created.json()["document"]["id"].as_i64().unwrap();
+    let fetched = api.get(&token, &format!("/api/documents/{id}")).await;
+    assert_eq!(
+        fetched.json()["description"],
+        "March power bill for the house."
+    );
+}
+
+#[sqlx::test]
+async fn a_description_of_exactly_2000_characters_is_accepted(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+    let longest = "é".repeat(2000);
+    let body = multipart(&[("description", &longest)], Some(("a.pdf", b"%PDF-1.4 y")));
+
+    let created = api.upload(Some(&token), body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json());
+    assert_eq!(created.json()["document"]["description"], longest);
+}
+
+#[sqlx::test]
+async fn a_document_without_a_description_returns_null(db: PgPool) {
+    let api = Api::new(db);
+    let reader = api.token("reader", &[Scope::Read]).await;
+    // Like an inbox drop, or a document stored before descriptions existed.
+    let ingested = api
+        .harness
+        .ingestor
+        .ingest(Upload {
+            filename: "scan.pdf".into(),
+            bytes: b"%PDF-1.4 scan".to_vec(),
+            description: None,
+            metadata: Metadata::default(),
+            source: "inbox".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap();
+
+    let document = api
+        .get(&reader, &format!("/api/documents/{}", ingested.document_id))
+        .await
+        .json();
+    assert_eq!(document.get("description"), Some(&Value::Null));
+}
+
+#[sqlx::test]
+async fn a_duplicate_upload_keeps_the_existing_description(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+    let file = Some(("bill.pdf", b"%PDF-1.4 same bytes".as_slice()));
+    let first = api
+        .upload(
+            Some(&token),
+            multipart(&[("description", "First summary.")], file),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED);
+
+    let again = api
+        .upload(
+            Some(&token),
+            multipart(&[("description", "Second summary.")], file),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.json()["duplicate"], true);
+    assert_eq!(again.json()["document"]["description"], "First summary.");
+
+    // Validation applies to duplicates too.
+    let blank = api
+        .upload(Some(&token), multipart(&[("description", " ")], file))
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+async fn a_duplicate_upload_fills_a_missing_description(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.token("bot", &[Scope::Write]).await;
+    let bytes = b"%PDF-1.4 dropped in the inbox";
+    let stored = api
+        .harness
+        .ingestor
+        .ingest(Upload {
+            filename: "scan.pdf".into(),
+            bytes: bytes.to_vec(),
+            description: None,
+            metadata: Metadata::default(),
+            source: "inbox".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap();
+
+    let again = api
+        .upload(
+            Some(&token),
+            multipart(
+                &[("description", "Home insurance renewal notice.")],
+                Some(("renewal.pdf", bytes)),
+            ),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.json());
+    assert_eq!(again.json()["duplicate"], true);
+    assert_eq!(again.json()["document"]["id"], stored.document_id);
+    assert_eq!(
+        again.json()["document"]["description"],
+        "Home insurance renewal notice."
+    );
+    // Re-indexed, so the new description is searchable.
+    let found = api
+        .harness
+        .index
+        .search(&SearchRequest::new("insurance renewal"))
+        .await
+        .unwrap();
+    assert_eq!(found.documents.len(), 1);
+}
+
+/// Upload a small file described as `description`; returns its id.
+async fn uploaded(api: &Api, token: &str, description: &str) -> i64 {
+    let body = multipart(
+        &[("description", description)],
+        Some(("letter.pdf", b"%PDF-1.4 letter")),
+    );
+    let reply = api.upload(Some(token), body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    reply.json()["document"]["id"].as_i64().unwrap()
+}
+
+#[sqlx::test]
+async fn patch_sets_the_description_and_reindexes(db: PgPool) {
+    let api = Api::new(db);
+    let bot = api.token("bot", &[Scope::Read, Scope::Write]).await;
+    let id = uploaded(&api, &bot, "A letter.").await;
+    let path = format!("/api/documents/{id}");
+
+    let reply = api
+        .patch(
+            Some(&bot),
+            &path,
+            r#"{"description": "  Letter from the school about the field trip.  "}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_eq!(reply.json()["id"], id);
+    assert_eq!(
+        reply.json()["description"],
+        "Letter from the school about the field trip."
+    );
+
+    let fetched = api.get(&bot, &path).await;
+    assert_eq!(
+        fetched.json()["description"],
+        "Letter from the school about the field trip."
+    );
+    let found = api
+        .harness
+        .index
+        .search(&SearchRequest::new("field trip"))
+        .await
+        .unwrap();
+    assert_eq!(found.documents.len(), 1);
+}
+
+#[sqlx::test]
+async fn patch_needs_a_write_token(db: PgPool) {
+    let api = Api::new(db);
+    let writer = api.token("writer", &[Scope::Write]).await;
+    let reader = api.token("reader", &[Scope::Read]).await;
+    let id = uploaded(&api, &writer, "A letter.").await;
+    let path = format!("/api/documents/{id}");
+    let body = r#"{"description": "Changed."}"#;
+
+    let missing = api.patch(None, &path, body).await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    let forbidden = api.patch(Some(&reader), &path, body).await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden.json()["error"], "token lacks the write scope");
+
+    let unknown = api
+        .patch(Some(&writer), "/api/documents/999999", body)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json()["error"], "not found");
+}
+
+#[sqlx::test]
+async fn patch_rejects_invalid_descriptions(db: PgPool) {
+    let api = Api::new(db);
+    let bot = api.token("bot", &[Scope::Read, Scope::Write]).await;
+    let id = uploaded(&api, &bot, "Original summary.").await;
+    let path = format!("/api/documents/{id}");
+    let too_long = format!(r#"{{"description": "{}"}}"#, "a".repeat(2001));
+
+    let cases = [
+        (
+            "{}",
+            "description is required: a short plain-text summary of the file",
+        ),
+        (
+            r#"{"description": null}"#,
+            "description is required: a short plain-text summary of the file",
+        ),
+        (
+            r#"{"description": " \n "}"#,
+            "description must not be blank",
+        ),
+        (
+            too_long.as_str(),
+            "description is 2001 characters long; the maximum is 2000",
+        ),
+    ];
+    for (body, error) in cases {
+        let reply = api.patch(Some(&bot), &path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(reply.json()["error"], error, "{body}");
+    }
+    for body in ["not json", r#"{"description": 5}"#, r#"{"title": "x"}"#] {
+        let reply = api.patch(Some(&bot), &path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(reply.json()["error"].is_string(), "{body}");
+    }
+
+    let fetched = api.get(&bot, &path).await;
+    assert_eq!(fetched.json()["description"], "Original summary.");
+}
+
+#[sqlx::test]
+async fn patch_succeeds_when_the_search_index_is_down(db: PgPool) {
+    let api = Api::with_index(db, MemoryIndex::failing());
+    let bot = api.token("bot", &[Scope::Read, Scope::Write]).await;
+    let id = uploaded(&api, &bot, "A letter.").await;
+
+    let reply = api
+        .patch(
+            Some(&bot),
+            &format!("/api/documents/{id}"),
+            r#"{"description": "Saved in Postgres anyway."}"#,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_eq!(reply.json()["description"], "Saved in Postgres anyway.");
 }

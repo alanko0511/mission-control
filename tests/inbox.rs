@@ -5,6 +5,7 @@ mod common;
 use std::fs;
 
 use common::Harness;
+use mission_control::documents::{self, ListFilter};
 use mission_control::inbox::{FAILED, Inbox, PROCESSED, ScanStats};
 use sqlx::PgPool;
 
@@ -101,4 +102,21 @@ async fn changing_files_wait_and_name_clashes_are_kept(db: PgPool) {
         processed.iter().any(|name| name.ends_with("-scan.pdf")),
         "{processed:?}"
     );
+}
+
+#[sqlx::test]
+async fn inbox_documents_have_no_description_until_one_is_set(db: PgPool) {
+    let harness = Harness::basic(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let mut inbox = Inbox::new(dir.path(), harness.ingestor.clone(), 1024);
+    fs::write(dir.path().join("scan.pdf"), b"%PDF-1.4 scanned letter").unwrap();
+    inbox.scan().await.unwrap();
+    inbox.scan().await.unwrap();
+
+    let found = documents::list(&db, &ListFilter::default(), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    // No placeholder text: a bot or the operator adds one later.
+    assert_eq!(found[0].description, None);
 }

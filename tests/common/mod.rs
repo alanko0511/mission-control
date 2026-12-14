@@ -84,6 +84,9 @@ impl Harness {
     }
 }
 
+/// A valid description for uploads whose description is not under test.
+pub const DESCRIPTION: &str = "A test document.";
+
 pub const BOUNDARY: &str = "test-boundary-7MA4YWxkTrZu0gW";
 
 /// A multipart body: text fields, then optionally a file.

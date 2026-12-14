@@ -180,3 +180,49 @@ async fn record_periods_are_optional_and_ordered(pool: PgPool) {
         "records_period_order"
     );
 }
+
+/// The migration before `documents.description` existed.
+const BEFORE_DESCRIPTION: i64 = 20261213000006;
+
+#[sqlx::test(migrations = false)]
+async fn the_description_migration_keeps_existing_documents_without_one(pool: PgPool) {
+    db::MIGRATOR
+        .run_to(BEFORE_DESCRIPTION, &pool)
+        .await
+        .unwrap();
+    let id = insert_document(&pool, SHA_A, "aa/aaaa.pdf").await.unwrap();
+
+    db::migrate(&pool).await.unwrap();
+
+    // No backfill and no placeholder: the old row simply has none.
+    let description: Option<String> =
+        sqlx::query_scalar("SELECT description FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(description, None);
+}
+
+#[sqlx::test]
+async fn a_stored_description_is_non_blank_and_at_most_2000_characters(pool: PgPool) {
+    let id = insert_document(&pool, SHA_A, "aa/aaaa.pdf").await.unwrap();
+    let set = |value: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE documents SET description = $2 WHERE id = $1")
+                .bind(id)
+                .bind(value)
+                .execute(&pool)
+                .await
+        }
+    };
+
+    set("Monthly power bill.".into()).await.unwrap();
+    // 2000 two-byte characters: the limit is in characters, not bytes.
+    set("é".repeat(2000)).await.unwrap();
+
+    for bad in [String::new(), " \n\t ".into(), "é".repeat(2001)] {
+        assert_eq!(violated(set(bad).await), "documents_description_check");
+    }
+}

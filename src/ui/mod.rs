@@ -103,11 +103,24 @@ impl Viewer {
     }
 }
 
+/// Characters of a description shown in document lists.
+const EXCERPT_CHARS: usize = 160;
+
+/// The first [`EXCERPT_CHARS`] characters of `text`, with `…` if cut.
+/// Counts characters, so a multi-byte character is never split.
+pub(crate) fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(EXCERPT_CHARS) {
+        None => text.to_owned(),
+        Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+    }
+}
+
 /// A document prepared for display.
 struct DocumentView {
     id: i64,
     viewer: Viewer,
     heading: String,
+    description: Option<String>,
     original_filename: String,
     correspondent: Option<String>,
     doc_type: Option<String>,
@@ -142,6 +155,7 @@ impl From<Document> for DocumentView {
                 .title
                 .clone()
                 .unwrap_or_else(|| d.original_filename.clone()),
+            description: d.description,
             original_filename: d.original_filename,
             correspondent: d.correspondent,
             doc_type: d.doc_type,
@@ -550,6 +564,7 @@ async fn ingest_form(
     let UploadForm {
         filename,
         bytes,
+        description,
         metadata,
         ..
     } = upload_form::read(form, state.max_upload_bytes, Fields::Metadata)
@@ -560,6 +575,7 @@ async fn ingest_form(
         .ingest(Upload {
             filename,
             bytes,
+            description: Some(description),
             metadata,
             source: "ui".into(),
             extra: serde_json::Map::new(),

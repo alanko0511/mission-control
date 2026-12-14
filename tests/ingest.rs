@@ -8,6 +8,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use common::{FakeExtractor, Harness, pdf};
 use image::RgbImage;
+use mission_control::description::Description;
 use mission_control::extract::ocr::{Ocr, OcrError};
 use mission_control::extract::{ExtractError, LocalExtractor};
 use mission_control::ingest::{Amount, IngestError, Metadata, Upload};
@@ -18,6 +19,7 @@ fn upload(filename: &str, bytes: &[u8]) -> Upload {
     Upload {
         filename: filename.into(),
         bytes: bytes.to_vec(),
+        description: Some(Description::parse("A test document.").unwrap()),
         metadata: Metadata::default(),
         source: "test-bot".into(),
         extra: serde_json::Map::new(),

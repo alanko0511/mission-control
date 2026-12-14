@@ -45,6 +45,7 @@ One row per distinct original file.
 | `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
 | `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. New files are stored as `<aa>/<sha256>` (content only, no extension, so the same bytes under another name never make a second file); older refs with an extension stay valid. |
 | `mime`, `original_filename`, `size_bytes` | as uploaded / detected. |
+| `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, MCP, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with MCP `set_description` or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
 | `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
 | `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
 | `tags` | `text[]` with a GIN index. |
@@ -57,7 +58,9 @@ One row per distinct original file.
 Ingestion notes:
 
 - Uploading bytes that already exist returns the existing document; the
-  new metadata is ignored (no merge).
+  new metadata is ignored (no merge). The one exception: if the stored
+  document has no description, it takes the (validated) one from the new
+  upload. An existing description is never overwritten by an upload.
 - `owner` is given as a person name and created in `people` when it does
   not exist yet.
 - `title` is only set when supplied; nothing is guessed from the content.
@@ -103,7 +106,7 @@ Derived from Postgres by `src/search/` and rebuilt by `reindex`.
 
 | index | searchable | filterable | sortable |
 |---|---|---|---|
-| `documents` | title, correspondent, doc_type, tags, original_filename, markdown | doc_type, correspondent, owner, tags, source, mime, extraction_status, doc_date_ts, created_at_ts, amount_values | doc_date_ts, created_at_ts |
+| `documents` | title, description, correspondent, doc_type, tags, original_filename, markdown | doc_type, correspondent, owner, tags, source, mime, extraction_status, doc_date_ts, created_at_ts, amount_values | doc_date_ts, created_at_ts |
 | `records` | description, counterparty, account, kind, source, external_id | kind, source, currency, account_id, document_id, occurred_on_ts, amount | occurred_on_ts, amount |
 
 Dates are indexed as `YYYY-MM-DD` strings and as Unix-second `*_ts`
@@ -113,6 +116,15 @@ Documents also carry `amount_values`, the numeric values of their
 `amounts`, so the `search` tool's amount filter matches a document when
 any of its amounts is in range. After upgrading, run `reindex` once so the
 new filterable attribute is applied.
+
+Searchable attributes are listed in ranking order: Meilisearch ranks a
+match in an earlier attribute higher, so `description` sits right after
+`title` and before the extracted `markdown`. Index settings are applied on
+every `serve` startup and by `reindex`, so an existing index picks up the
+`description` attribute when the new version starts (if Meilisearch is
+unreachable at startup, run `reindex`). Documents have no description
+until one is set, and setting one re-indexes the document, so no reindex
+is needed for the data itself.
 
 ## Deliberately not (yet) included
 

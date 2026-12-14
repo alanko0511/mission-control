@@ -57,7 +57,10 @@ pub fn router(state: AppState) -> Router {
             "/api/documents",
             post(documents::upload).layer(DefaultBodyLimit::max(upload_limit)),
         )
-        .route("/api/documents/{id}", get(documents::get))
+        .route(
+            "/api/documents/{id}",
+            get(documents::get).patch(documents::patch),
+        )
         .route("/api/documents/{id}/original", get(documents::original))
         .route_service(
             "/mcp",

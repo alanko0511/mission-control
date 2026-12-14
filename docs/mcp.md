@@ -33,9 +33,9 @@ tool result with `isError: true` and the text
 | tool | scope |
 |---|---|
 | `search`, `get_document`, `query` | read |
-| `add_records`, `upload_document` | write |
+| `add_records`, `upload_document`, `set_description` | write |
 
-`tools/list` shows all five tools to every token; the descriptions say
+`tools/list` shows all six tools to every token; the descriptions say
 which need `write`.
 
 ## Network settings
@@ -94,7 +94,10 @@ server log).
 
 ### `search` (read)
 
-Full-text, typo-tolerant search over the Meilisearch indexes.
+Full-text, typo-tolerant search over the Meilisearch indexes. Documents
+match on their title, description, correspondent, type, tags, file name
+and extracted text, ranked in that order (a match in the description
+counts for more than one deep in the text).
 
 | argument | type | notes |
 |---|---|---|
@@ -107,7 +110,7 @@ Full-text, typo-tolerant search over the Meilisearch indexes.
 | `limit` | 1-100, default 20 | hits per index |
 
 Returns `{"documents": [...], "records": [...]}`. A document hit has `id`,
-`title`, `original_filename`, `correspondent`, `doc_type`, `doc_date`,
+`title`, `description` (`null` if the document has none), `original_filename`, `correspondent`, `doc_type`, `doc_date`,
 `owner`, `tags`, `source`, `snippet` (cropped text around the match) and
 `url`; use `get_document` for the full text. A record hit has the record's
 fields (`kind`, `source`, `external_id`, `occurred_on`, `amount`,
@@ -115,7 +118,8 @@ fields (`kind`, `source`, `external_id`, `occurred_on`, `amount`,
 
 ### `get_document` (read)
 
-`{"id": 42}` returns the document's metadata (`title`, `correspondent`,
+`{"id": 42}` returns the document's metadata (`title`, `description`
+(`null` if it has none), `correspondent`,
 `doc_type`, `doc_date`, `owner`, `amounts`, `tags`, `mime`,
 `original_filename`, `size_bytes`, `sha256`, `source`, `extra`,
 timestamps), its extracted `markdown`, `extraction_method`,
@@ -208,6 +212,7 @@ written, so re-sending a batch is safe).
 |---|---|---|
 | `filename` | string, required | the extension helps with CSV detection |
 | `content_base64` | string, required | standard base64 with padding, at most `MAX_UPLOAD_BYTES` once decoded |
+| `description` | string, required | a short plain-text summary of what the file is about, 1 to 2000 characters after trimming (see the bot contract below) |
 | `metadata` | object | `title`, `correspondent`, `doc_type`, `doc_date`, `owner` (person name; created if new), `amounts` (`[{"label", "amount", "currency"}]`), `tags` |
 | `source` | string | defaults to the bot's token name; the bot name is always kept in `extra.uploaded_by` |
 
@@ -216,14 +221,76 @@ inbox: SHA-256 dedupe, originals store, local text extraction (anydoc, OCR
 fallback), Postgres, search index. Extraction runs before the tool returns
 (see "Extraction runs inline" in the README). Returns `document_id`,
 `duplicate` (true if the same bytes were already stored; the existing
-document is returned and the new metadata ignored), `job_id`,
+document is returned and the new metadata ignored, except that a stored
+document without a description takes this one), `job_id`,
 `extraction_status`, `extraction_error` and `url`.
+
+### `set_description` (write)
+
+| argument | type | notes |
+|---|---|---|
+| `document_id` | integer, required | from `search`, `get_document` or `upload_document` |
+| `description` | string, required | replaces the current description; same rules as on upload |
+
+Sets or replaces the description of a stored document, for example one
+dropped into the inbox (those have none) or one whose summary was wrong.
+Postgres is updated and the document re-indexed (an index failure is only
+logged; `reindex` repairs it). Returns `{"document_id", "description"
+(as stored, trimmed), "url"}`.
+
+## Bot contract: document descriptions
+
+Every document a bot uploads carries a **description**: a short plain-text
+summary, written by the bot, of what the file is about ("March power bill
+for the house, due April 15", "Signed lease renewal for the flat,
+2026-2027"). It is searchable (ranked right after the title), returned
+with the document and shown in the web UI. Write it for a person skimming
+a list: what the document is, who it is from or about, and the period or
+date if that matters. No Markdown or HTML; it is shown as text.
+
+Rules, the same on every entry point:
+
+- trimmed of surrounding whitespace before it is stored;
+- required and must not be blank after trimming;
+- at most 2000 characters after trimming (characters, not bytes; the
+  constant is `MAX_DESCRIPTION_CHARS` in `src/description.rs`, and a
+  database CHECK enforces the same limit).
+
+| action | MCP | HTTP |
+|---|---|---|
+| upload a document | `upload_document` with `description` (string) | `POST /api/documents`, multipart field `description` |
+| read it | `get_document` and `search` hits: `description` (`null` if none) | `GET /api/documents/{id}`: `description` |
+| set or replace it | `set_description` with `document_id` (integer), `description` (string) | `PATCH /api/documents/{id}`, JSON `{"description": "..."}` |
+
+Errors (MCP: a tool result with `isError: true` and this text; HTTP: 400
+with `{"error": "<text>"}`):
+
+| case | message |
+|---|---|
+| missing (or JSON `null`) | `description is required: a short plain-text summary of the file` |
+| blank or only whitespace | `description must not be blank` |
+| too long | `description is 2001 characters long; the maximum is 2000` (with the actual length) |
+| unknown document (`set_description` / `PATCH`) | MCP: `document 42 not found`; HTTP: 404 `not found` |
+| token without the write scope | MCP: `this token lacks the write scope`; HTTP: 403 `token lacks the write scope` |
+| missing or invalid token | HTTP 401 (for MCP too, before any tool runs) |
+
+Duplicates: re-uploading bytes that are already stored still needs a valid
+description. The existing document is returned unchanged (`duplicate:
+true`) and its description is **not** overwritten; the one exception is a
+document that has no description yet (an inbox drop, or one stored before
+descriptions existed), which takes the uploaded one. Use `set_description`
+to change an existing description.
+
+Documents without a description (inbox drops, older documents) show
+`null` in the API and nothing in the web UI; nothing invents a placeholder.
 
 ## Implementation notes
 
 - `src/mcp.rs` holds the rmcp `ServerHandler` (`#[tool_router]` /
   `#[tool_handler]` macros). Tools are thin adapters over the services in
-  `src/records.rs`, `src/query.rs`, `src/search/` and `src/ingest.rs`.
+  `src/records.rs`, `src/query.rs`, `src/search/`, `src/ingest.rs` and
+  `src/documents.rs` (`set_description`); descriptions are validated by
+  `description::Description`, shared with the HTTP API and the web UI.
 - The `/mcp` route is an rmcp `StreamableHttpService` with
   `NeverSessionManager`, `legacy_session_mode = false` and
   `json_response = true`, wrapped in axum middleware that authenticates the

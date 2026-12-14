@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
+use crate::description::Description;
 use crate::digest;
 use crate::extract::{ExtractError, Extracted, Extractor, FileKind};
 use crate::originals::OriginalsStore;
@@ -54,6 +55,8 @@ pub struct Amount {
 pub struct Upload {
     pub filename: String,
     pub bytes: Vec<u8>,
+    /// Required from bots and the web UI; `None` for inbox drops.
+    pub description: Option<Description>,
     pub metadata: Metadata,
     /// Who supplied it: a bot name, `ui` or `inbox`.
     pub source: String,
@@ -66,7 +69,8 @@ pub struct Ingested {
     pub document_id: i64,
     pub job_id: i64,
     /// True if a document with the same bytes already existed; it is
-    /// returned unchanged (the new metadata is ignored).
+    /// returned unchanged (the new metadata is ignored), except that a
+    /// missing description is filled in from this upload.
     pub duplicate: bool,
 }
 
@@ -130,6 +134,7 @@ impl Ingestor {
         let pending = Pending {
             filename,
             bytes: Arc::new(upload.bytes),
+            description: upload.description,
             metadata,
             source,
             extra: upload.extra,
@@ -173,6 +178,8 @@ impl Ingestor {
     async fn run(&self, upload: Pending) -> Result<(i64, bool), IngestError> {
         let sha256 = digest::sha256_hex(&upload.bytes);
         if let Some(id) = self.find(&sha256).await? {
+            self.fill_description(id, upload.description.as_ref())
+                .await?;
             return Ok((id, true));
         }
 
@@ -210,8 +217,9 @@ impl Ingestor {
             "INSERT INTO documents (
                  sha256, file_ref, mime, original_filename, size_bytes, title, correspondent,
                  doc_type, doc_date, owner_id, amounts, tags, markdown, extraction_method,
-                 extraction_status, extraction_error, source, extra)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                 extraction_status, extraction_error, source, extra, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                     $19)
              -- No conflict target: a racing upload of the same bytes trips both the
              -- sha256 and the file_ref (derived from sha256) unique indexes.
              ON CONFLICT DO NOTHING
@@ -235,21 +243,53 @@ impl Ingestor {
         .bind(&error)
         .bind(&upload.source)
         .bind(sqlx::types::Json(&upload.extra))
+        .bind(upload.description.as_ref().map(Description::as_str))
         .fetch_optional(&self.db)
         .await?;
 
         let Some(id) = inserted else {
             // Lost a race with a concurrent upload of the same bytes.
             let id = self.find(&sha256).await?.ok_or(sqlx::Error::RowNotFound)?;
+            self.fill_description(id, upload.description.as_ref())
+                .await?;
             return Ok((id, true));
         };
+        self.index(id).await;
+        Ok((id, false))
+    }
+
+    /// A duplicate upload keeps the stored document as it is, except that
+    /// a missing description (inbox drops, documents from before
+    /// descriptions existed) is filled in from the new upload.
+    async fn fill_description(
+        &self,
+        id: i64,
+        description: Option<&Description>,
+    ) -> Result<(), sqlx::Error> {
+        let Some(description) = description else {
+            return Ok(());
+        };
+        let filled = sqlx::query(
+            "UPDATE documents SET description = $2 WHERE id = $1 AND description IS NULL",
+        )
+        .bind(id)
+        .bind(description.as_str())
+        .execute(&self.db)
+        .await?;
+        if filled.rows_affected() > 0 {
+            self.index(id).await;
+        }
+        Ok(())
+    }
+
+    /// (Re)index a stored document; a failure is logged, `reindex` repairs it.
+    async fn index(&self, id: i64) {
         if let Err(e) = search::index_document(&self.db, self.search.as_ref(), id).await {
             tracing::warn!(
                 document_id = id,
                 "document stored but not indexed (run reindex): {e}"
             );
         }
-        Ok((id, false))
     }
 
     async fn extract(
@@ -291,6 +331,7 @@ impl Ingestor {
 struct Pending {
     filename: String,
     bytes: Arc<Vec<u8>>,
+    description: Option<Description>,
     metadata: Metadata,
     source: String,
     extra: serde_json::Map<String, serde_json::Value>,
