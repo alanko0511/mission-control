@@ -109,12 +109,17 @@ jobs:
           CHECK_CONFIG_STRICT: "1"
         run: scripts/check-config.sh
 
+  # Pull requests: a dry run (build the image, no GHCR login, no push).
+  # Pushes to main: build and push the image the deploy job ships.
   build:
     needs: [rust, config]
     # The app host is arm64: build natively. (linux/amd64 builds with the same
     # Dockerfile; emulating it here with QEMU would take far longer.)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    # Only pushes to main use packages: write, but permissions: takes no
+    # expressions, so the job always asks for it. Pull requests never log in
+    # or push, and fork pull requests get a read-only token anyway.
     permissions:
       contents: read
       packages: write
@@ -123,7 +128,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -132,7 +138,8 @@ jobs:
         with:
           context: .
           platforms: linux/arm64
-          push: true
+          push: ${{ github.event_name == 'push' }}
+          # Tags and labels name the pushed image; a dry run discards them.
           tags: |
             ghcr.io/${{ github.repository }}:${{ github.sha }}
             ghcr.io/${{ github.repository }}:main
@@ -140,7 +147,9 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=linux-arm64
-          cache-to: type=gha,scope=linux-arm64,mode=max
+          # Pull requests only read the layer cache that main writes, so they
+          # cannot evict main's layers from the repository's cache quota.
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=linux-arm64,mode=max' || '' }}
 
   deploy:
     needs: build

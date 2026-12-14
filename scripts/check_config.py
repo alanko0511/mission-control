@@ -351,6 +351,33 @@ def check_pipeline():
         ("secrets.GITHUB_TOKEN", "GHCR login uses GITHUB_TOKEN"),
     ):
         check(needle in build_raw, rule)
+    # Pull requests get a dry run: the image builds, nothing logs in to GHCR
+    # or pushes, and the layer cache is only read.
+    on_push = "github.event_name == 'push'"
+    build_steps = build.get("steps") or []
+    login = [s for s in build_steps if str(s.get("uses", "")).startswith("docker/login-action@")]
+    check(
+        len(login) == 1 and login[0].get("if") == on_push,
+        f"build logs in to GHCR only on push (if: {on_push})",
+    )
+    for step in build_steps:
+        if "secrets." in yaml.safe_dump(step, width=1000):
+            check(step.get("if") == on_push, "build uses secrets only in steps gated on push")
+    image = [s for s in build_steps if str(s.get("uses", "")).startswith("docker/build-push-action@")]
+    inputs = (image[0].get("with") or {}) if len(image) == 1 else {}
+    check(
+        inputs.get("push") == "${{ %s }}" % on_push,
+        "build pushes the image only on push (pull requests are a dry run)",
+    )
+    check(
+        inputs.get("cache-from") == "type=gha,scope=linux-arm64",
+        "build reads the GitHub Actions layer cache (scope linux-arm64)",
+    )
+    check(
+        inputs.get("cache-to")
+        == "${{ %s && 'type=gha,scope=linux-arm64,mode=max' || '' }}" % on_push,
+        "build writes the layer cache only on push (pull requests only read it)",
+    )
 
     # Deploy stage.
     check(job.get("environment") == "production", "deploy runs in the production environment")
