@@ -21,7 +21,7 @@ use crate::http::original::{self, Disposition};
 use crate::http::upload_form::{self, Fields, UploadForm};
 use crate::ingest::{IngestError, Upload};
 use crate::records;
-use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
+use crate::search::{DocumentHit, RecordEntry, SearchRequest, Target};
 
 /// The UI routes, behind basic auth if configured in `state`.
 /// `upload_limit` caps the `/upload` request body.
@@ -116,12 +116,6 @@ impl IntoResponse for UiError {
             }
         };
         (status, message).into_response()
-    }
-}
-
-impl From<SearchError> for UiError {
-    fn from(e: SearchError) -> Self {
-        UiError::Internal(e.to_string())
     }
 }
 
@@ -420,33 +414,49 @@ struct SearchPage {
     filters: Filters,
     facets: Facets,
     hits: Vec<DocumentHit>,
+    unavailable: bool,
 }
 
 #[derive(Template)]
-#[template(path = "_results.html")]
+#[template(path = "_search_results.html")]
 struct SearchResultsFragment {
     hits: Vec<DocumentHit>,
+    unavailable: bool,
 }
 
-/// `GET /`: full-text search over documents with filters.
+/// `GET /`: full-text search over documents with filters. If the search
+/// index is down the page says so (503) and points to the document list,
+/// which reads Postgres.
 async fn search_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(filters): Query<Filters>,
 ) -> Result<Response, UiError> {
     let request = filters.search_request()?;
-    let hits = state.search.search(&request).await?.documents;
+    let (hits, unavailable) = match state.search.search(&request).await {
+        Ok(results) => (results.documents, false),
+        Err(e) => {
+            tracing::warn!("UI search failed: {e}");
+            (Vec::new(), true)
+        }
+    };
     let html = if is_partial(&headers) {
-        render(&SearchResultsFragment { hits })?
+        render(&SearchResultsFragment { hits, unavailable })?
     } else {
         let facets = Facets::load(&state.db).await?;
         render(&SearchPage {
             filters,
             facets,
             hits,
+            unavailable,
         })?
     };
-    Ok(varies_on_htmx(html))
+    let status = if unavailable {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, varies_on_htmx(html)).into_response())
 }
 
 /// Documents per list page.

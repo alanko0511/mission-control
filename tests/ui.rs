@@ -965,3 +965,21 @@ async fn basic_auth_leaves_health_api_and_mcp_to_their_own_auth(db: PgPool) {
         .unwrap();
     assert_eq!(ui.send(mcp).await.status, StatusCode::OK);
 }
+
+#[sqlx::test]
+async fn search_page_explains_when_the_index_is_down(db: PgPool) {
+    let harness = Harness::new(&db, common::ok_extractor(), MemoryIndex::failing());
+    let ui = Ui {
+        db,
+        harness,
+        basic_auth: None,
+    };
+    let page = ui.get("/?q=hydro").await;
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.body.contains("Search is unavailable"), "{}", page.body);
+    assert!(page.body.contains(r#"href="/documents""#));
+    assert!(
+        page.body.contains("<form"),
+        "the search form is still shown"
+    );
+}
