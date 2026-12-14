@@ -72,6 +72,12 @@ impl SearchIndex for MemoryIndex {
         Ok(())
     }
 
+    async fn delete_document(&self, id: i64) -> Result<(), SearchError> {
+        self.check()?;
+        self.documents.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
     /// Every query word must appear (case-insensitively) in the searchable
     /// fields; filters behave like the Meilisearch ones.
     async fn search(&self, request: &SearchRequest) -> Result<SearchResults, SearchError> {

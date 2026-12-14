@@ -356,6 +356,42 @@ async fn anydoc_end_to_end(db: PgPool) {
     );
 }
 
+#[sqlx::test]
+async fn email_end_to_end(db: PgPool) {
+    let extractor = Arc::new(LocalExtractor::new(NoOcr));
+    let harness = Harness::new(&db, extractor, MemoryIndex::default());
+    let eml = "Received: from mx.example.com by mail.example.com\r\n\
+        From: Example Utility <billing@example.com>\r\n\
+        To: sam@example.com\r\n\
+        Subject: Your March bill\r\n\
+        Date: Tue, 31 Mar 2026 08:00:00 -0400\r\n\
+        \r\n\
+        Amount due: 61.20\r\n";
+
+    // Sniffed from the content, whatever the name.
+    let ingested = harness
+        .ingestor
+        .ingest(upload("message", eml.as_bytes()))
+        .await
+        .unwrap();
+    let row = document(&db, ingested.document_id).await;
+    assert_eq!(row.mime, "message/rfc822");
+    assert_eq!(row.extraction_method, "email");
+    assert_eq!(row.extraction_status, "succeeded");
+    let markdown = row.markdown.unwrap();
+    assert!(markdown.starts_with("# Your March bill\n"), "{markdown}");
+    assert!(markdown.contains("Amount due: 61.20"), "{markdown}");
+
+    let hits = harness.index.documents();
+    assert!(
+        hits[0]
+            .markdown
+            .as_deref()
+            .unwrap()
+            .contains("billing@example.com")
+    );
+}
+
 /// Waits until `n` extractions are in progress, so concurrent ingests of
 /// the same bytes all get past the duplicate check before any inserts.
 struct RendezvousExtractor(std::sync::Barrier);

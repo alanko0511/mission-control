@@ -41,6 +41,11 @@ impl Api {
         Self { db, harness }
     }
 
+    fn with_real_extraction(db: PgPool) -> Self {
+        let harness = Harness::new(&db, common::local_extractor(), MemoryIndex::default());
+        Self { db, harness }
+    }
+
     fn with_index(db: PgPool, index: MemoryIndex) -> Self {
         let harness = Harness::new(&db, common::ok_extractor(), index);
         Self { db, harness }
@@ -664,4 +669,32 @@ async fn patch_succeeds_when_the_search_index_is_down(db: PgPool) {
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     assert_eq!(reply.json()["description"], "Saved in Postgres anyway.");
+}
+
+#[sqlx::test]
+async fn an_email_upload_is_stored_as_an_email_with_its_description(db: PgPool) {
+    let api = Api::with_real_extraction(db);
+    let token = api.token("mail-bot", &[Scope::Read, Scope::Write]).await;
+    let body = multipart(
+        &[("description", "March utility bill sent by email.")],
+        Some(("bill.eml", common::EML.as_bytes())),
+    );
+
+    let created = api.upload(Some(&token), body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json());
+    let id = created.json()["document"]["id"].as_i64().unwrap();
+    let fetched = api
+        .get(&token, &format!("/api/documents/{id}"))
+        .await
+        .json();
+    assert_eq!(fetched["mime"], "message/rfc822");
+    assert_eq!(fetched["extraction_method"], "email");
+    assert_eq!(fetched["extraction_status"], "succeeded");
+    assert_eq!(fetched["description"], "March utility bill sent by email.");
+    let indexed = api.harness.index.documents();
+    assert_eq!(
+        indexed[0].description.as_deref(),
+        Some("March utility bill sent by email.")
+    );
+    assert!(indexed[0].markdown.as_deref().unwrap().contains("61.20"));
 }

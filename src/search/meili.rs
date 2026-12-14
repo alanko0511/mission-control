@@ -233,6 +233,11 @@ impl SearchIndex for Meili {
             .await
     }
 
+    async fn delete_document(&self, id: i64) -> Result<(), SearchError> {
+        let index = self.client.index(&self.documents);
+        self.wait(index.delete_document(id).await).await
+    }
+
     async fn search(&self, request: &SearchRequest) -> Result<SearchResults, SearchError> {
         let mut results = SearchResults::default();
         if request.searches_documents() {

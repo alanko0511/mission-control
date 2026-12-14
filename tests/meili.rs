@@ -71,6 +71,17 @@ async fn reindex_into_meilisearch_and_filter(db: PgPool) {
     assert!(found.documents[0].snippet.is_some());
     assert!(found.records.is_empty());
 
+    // Deleting one entry (twice: a missing entry is fine) leaves the other.
+    let deleted = found.documents[0].id;
+    meili.delete_document(deleted).await.unwrap();
+    meili.delete_document(deleted).await.unwrap();
+    let left = meili
+        .search(&SearchRequest::new("extracted"))
+        .await
+        .unwrap();
+    assert_eq!(left.documents.len(), 1);
+    assert_eq!(left.documents[0].original_filename, "b.pdf");
+
     for uid in ["documents", "records"] {
         let _ = client.index(format!("{prefix}{uid}")).delete().await;
     }

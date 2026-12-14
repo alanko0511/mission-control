@@ -38,7 +38,7 @@ them to AI bots through an MCP server and to people through a small web UI.
 ```
 HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>)
 UI upload  ──┤
-inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, OCR fallback (local only)
+inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, email, OCR fallback (local)
 MCP upload ──┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
                                                  └─► Meilisearch index (rebuildable with `reindex`)
 ```
@@ -183,7 +183,14 @@ curl -H "Authorization: Bearer $TOKEN" -F file=@statement.pdf \
 | `reindex` | apply index settings and rebuild the search indexes from Postgres |
 | `create-token --name N [--scope read\|write]...` | print a new bot token once; only its SHA-256 is stored |
 | `revoke-token --name N` | revoke the bot's active token |
+| `delete-document --id N [--force]` | delete a document, its search entry and its original; refuses (exit 3) while records link to it unless `--force`, which unlinks them |
+| `reextract --id N` | detect the type of a stored document again and re-extract its text from the original (metadata is kept) |
 | `healthcheck` | exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200 (the container health check; needs no other settings) |
+
+`delete-document` and `reextract` run on the host only (no HTTP route or
+MCP tool can delete or re-extract a document). Exit codes: 0 done, 1 failed, 2 invalid arguments, 3 refused
+(linked records), 4 done in Postgres but the index or file cleanup failed
+(run `reindex`). See [docs/deployment.md](docs/deployment.md#admin-commands).
 
 ## Bot API
 

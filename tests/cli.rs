@@ -1,4 +1,5 @@
-//! Startup wiring: the app `serve` builds from a configuration.
+//! Startup wiring (the app `serve` builds from a configuration) and the
+//! admin commands run through the real binary: messages and exit codes.
 
 mod common;
 
@@ -91,4 +92,151 @@ async fn serve_wiring_turns_on_ui_basic_auth(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Run the real binary against this test's database. Meilisearch points at
+/// a closed port, so index updates fail.
+async fn run_cli(db: &PgPool, originals: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let base = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for sqlx tests");
+    let (server, _) = base.rsplit_once('/').unwrap();
+    let database = db.connect_options().get_database().unwrap().to_owned();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mission-control"))
+        .args(args)
+        .env_clear()
+        .env("DATABASE_URL", format!("{server}/{database}"))
+        .env("ORIGINALS_DIR", originals)
+        .env("MEILI_URL", "http://127.0.0.1:9")
+        .env("RUST_LOG", "warn")
+        .output()
+        .await
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[sqlx::test]
+async fn delete_document_of_an_unknown_id_exits_1(db: PgPool) {
+    let originals = tempfile::tempdir().unwrap();
+    let (code, _, stderr) =
+        run_cli(&db, originals.path(), &["delete-document", "--id", "999"]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("no document with id 999"), "{stderr}");
+}
+
+async fn ingest_one(db: &PgPool) -> (common::Harness, i64) {
+    let harness = common::Harness::basic(db);
+    let id = harness
+        .ingestor
+        .ingest(mission_control::ingest::Upload {
+            filename: "bill.pdf".into(),
+            bytes: b"%PDF-1.4 bill".to_vec(),
+            description: Some(
+                mission_control::description::Description::parse("A test document.").unwrap(),
+            ),
+            metadata: Default::default(),
+            source: "test-bot".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap()
+        .document_id;
+    (harness, id)
+}
+
+#[sqlx::test]
+async fn delete_document_with_linked_records_exits_3_unless_forced(db: PgPool) {
+    let (harness, id) = ingest_one(&db).await;
+    sqlx::query(
+        "INSERT INTO records (kind, source, external_id, occurred_on, document_id)
+         VALUES ('bill', 'test-bot', 'b-1', '2026-01-31', $1)",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let id_arg = id.to_string();
+    let originals = harness.originals.path();
+
+    let (code, _, stderr) = run_cli(&db, originals, &["delete-document", "--id", &id_arg]).await;
+    assert_eq!(code, 3, "{stderr}");
+    assert!(stderr.contains("linked to 1 record(s)"), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+
+    // Forced: deleted, but Meilisearch is unreachable, so exit 4.
+    let (code, stdout, stderr) = run_cli(
+        &db,
+        originals,
+        &["delete-document", "--id", &id_arg, "--force"],
+    )
+    .await;
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stdout.contains(&format!("Deleted document {id}.")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Unlinked 1 record(s)"), "{stdout}");
+    assert!(stderr.contains("reindex"), "{stderr}");
+
+    let (code, _, stderr) = run_cli(&db, originals, &["delete-document", "--id", &id_arg]).await;
+    assert_eq!(
+        code, 1,
+        "a repeated delete reports the unknown id: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("no document with id {id}")),
+        "{stderr}"
+    );
+}
+
+#[sqlx::test]
+async fn reextract_runs_the_real_extractor_and_reports(db: PgPool) {
+    let harness = common::Harness::basic(&db);
+    let eml = "From: billing@example.com\r\nSubject: Your bill\r\n\r\nAmount due: 61.20\r\n";
+    let id = harness
+        .ingestor
+        .ingest(mission_control::ingest::Upload {
+            filename: "bill.eml".into(),
+            bytes: eml.as_bytes().to_vec(),
+            description: Some(
+                mission_control::description::Description::parse("A test document.").unwrap(),
+            ),
+            metadata: Default::default(),
+            source: "test-bot".into(),
+            extra: serde_json::Map::new(),
+        })
+        .await
+        .unwrap()
+        .document_id;
+    let originals = harness.originals.path();
+
+    let (code, _, stderr) = run_cli(&db, originals, &["reextract", "--id", "999"]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("no document with id 999"), "{stderr}");
+
+    // Meilisearch is unreachable: Postgres is updated, exit 4.
+    let (code, stdout, stderr) =
+        run_cli(&db, originals, &["reextract", "--id", &id.to_string()]).await;
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Re-extracted document {id}: message/rfc822, email, succeeded."
+        )),
+        "{stdout}"
+    );
+    assert!(stderr.contains("reindex"), "{stderr}");
+    let doc = mission_control::documents::get(&db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.extraction_method, "email");
+    assert!(doc.markdown.unwrap().contains("Amount due: 61.20"));
+
+    // Without the original: a clear error, exit 1.
+    std::fs::remove_file(harness.ingestor.store().path(&doc.file_ref).unwrap()).unwrap();
+    let (code, _, stderr) = run_cli(&db, originals, &["reextract", "--id", &id.to_string()]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("is missing from ORIGINALS_DIR"), "{stderr}");
 }

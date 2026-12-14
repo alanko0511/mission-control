@@ -5,6 +5,7 @@
 //! use their own fakes. Everything here runs locally: nothing is sent over
 //! the network.
 
+mod email;
 mod local;
 pub mod ocr;
 mod pdf;
@@ -21,6 +22,8 @@ pub use local::LocalExtractor;
 pub enum Method {
     Anydoc,
     Ocr,
+    /// Parsed as an email message (headers and text body).
+    Email,
 }
 
 impl Method {
@@ -28,6 +31,7 @@ impl Method {
         match self {
             Method::Anydoc => "anydoc",
             Method::Ocr => "ocr",
+            Method::Email => "email",
         }
     }
 }
@@ -61,6 +65,8 @@ pub enum FileKind {
     Document(anydoc::Format),
     /// A raster image that goes straight to OCR.
     Image(ImageKind),
+    /// An email message (RFC 5322, `.eml`).
+    Email,
     Unknown,
 }
 
@@ -91,13 +97,16 @@ impl FileKind {
             Ok(image::ImageFormat::Tiff) => return FileKind::Image(ImageKind::Tiff),
             _ => {}
         }
-        let by_extension = || {
-            Path::new(filename)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .and_then(anydoc::Format::from_extension)
-        };
-        match anydoc::Format::from_bytes(bytes).or_else(by_extension) {
+        if let Some(format) = anydoc::Format::from_bytes(bytes) {
+            return FileKind::Document(format);
+        }
+        let extension = Path::new(filename).extension().and_then(|ext| ext.to_str());
+        if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+            || email::looks_like_email(bytes)
+        {
+            return FileKind::Email;
+        }
+        match extension.and_then(anydoc::Format::from_extension) {
             Some(format) => FileKind::Document(format),
             None => FileKind::Unknown,
         }
@@ -133,6 +142,7 @@ impl FileKind {
                 Format::Ods => "application/vnd.oasis.opendocument.spreadsheet",
                 Format::Csv => "text/csv",
             },
+            FileKind::Email => "message/rfc822",
             FileKind::Unknown => "application/octet-stream",
         }
     }
@@ -186,5 +196,69 @@ mod tests {
         assert!(excel.mime("new.xlsx").contains("spreadsheetml"));
         assert_eq!(FileKind::Unknown.mime("x"), "application/octet-stream");
         assert_eq!(FileKind::Image(ImageKind::Tiff).mime("x"), "image/tiff");
+        assert_eq!(FileKind::Email.mime("x.eml"), "message/rfc822");
+    }
+
+    #[test]
+    fn email_is_sniffed_from_its_header_block() {
+        let crlf = b"Received: from mx.example.com by mail.example.com\r\n\
+            From: Alex Example <alex@example.com>\r\n\
+            To: sam@example.com\r\n\
+            Subject: Your invoice\r\n\
+            \tcontinued on a folded line\r\n\
+            Date: Sat, 31 Jan 2026 10:00:00 +0000\r\n\
+            Message-ID: <1@example.com>\r\n\
+            \r\n\
+            Hello\r\n";
+        let lf = b"MIME-Version: 1.0\nFrom: alex@example.com\nSubject: hi\n\nbody\n";
+        let headers_only = b"From: alex@example.com\nDate: Sat, 31 Jan 2026 10:00:00 +0000\n\n";
+        for (bytes, name) in [
+            (&crlf[..], "upload"),
+            (&lf[..], "mail.txt"),
+            (&headers_only[..], "noext"),
+        ] {
+            assert_eq!(FileKind::detect(bytes, name), FileKind::Email, "{name}");
+        }
+    }
+
+    #[test]
+    fn other_files_are_not_mistaken_for_email() {
+        let cases: [(&[u8], &str); 8] = [
+            // Magic bytes win, even with an .eml name.
+            (b"%PDF-1.7\nFrom: alex@example.com\nSubject: x\n\n", "x.eml"),
+            (PNG, "x.eml"),
+            // A note with a header-like first line.
+            (b"Subject: shopping\n\neggs, milk\n", "notes.txt"),
+            // Header-like lines that are not mail headers.
+            (b"Note: call back\nTodo: pay bill\n\nmore\n", "todo.txt"),
+            // No blank line ending the block.
+            (
+                b"From: alex@example.com\nSubject: x\nbody without a blank line",
+                "x",
+            ),
+            // Text before the headers.
+            (b"Hello\nFrom: alex@example.com\nSubject: x\n\n", "x"),
+            (b"date,amount\n2026-01-01,5\n", "export.csv"),
+            (b"", "empty"),
+        ];
+        for (bytes, name) in cases {
+            assert_ne!(
+                FileKind::detect(bytes, name),
+                FileKind::Email,
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn eml_extension_means_email() {
+        for name in ["message.eml", "Re: Invoice.EML", "x.Eml"] {
+            assert_eq!(
+                FileKind::detect(b"whatever", name),
+                FileKind::Email,
+                "{name}"
+            );
+        }
     }
 }

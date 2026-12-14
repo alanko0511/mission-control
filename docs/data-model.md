@@ -44,13 +44,13 @@ One row per distinct original file.
 |---|---|
 | `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
 | `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. New files are stored as `<aa>/<sha256>` (content only, no extension, so the same bytes under another name never make a second file); older refs with an extension stay valid. |
-| `mime`, `original_filename`, `size_bytes` | as uploaded / detected. |
+| `mime`, `original_filename`, `size_bytes` | as uploaded / detected (`message/rfc822` for emails). `reextract` re-detects `mime` and re-runs extraction. |
 | `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, MCP, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with MCP `set_description` or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
 | `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
 | `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
 | `tags` | `text[]` with a GIN index. |
 | `markdown` | extracted text (NULL until extraction succeeds). |
-| `extraction_method` | `anydoc`, `ocr` or `none`. |
+| `extraction_method` | `anydoc`, `ocr`, `email` (email messages, see [extraction.md](extraction.md#email-messages-eml)) or `none`. |
 | `extraction_status` | `pending`, `succeeded`, `failed`, `unsupported`; `extraction_error` holds the reason. |
 | `source` | who supplied it: the bot token name (or the upload's `source_bot` field), `ui` or `inbox`. |
 | `extra` | jsonb object for anything else. HTTP uploads record the authenticated token name as `uploaded_by`. |
@@ -74,7 +74,7 @@ Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}
 | `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
 | `period_start`, `period_end` | optional period the record covers (billing or usage period). A `CHECK` keeps `period_start <= period_end`; either may be NULL. |
 | `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). **Sign convention:** amounts are signed from the account holder's point of view, negative = money out (a purchase is `-4.50`, a salary deposit `2500.00`); balances are the balance as stated. The `spending_by_counterparty` preset relies on this. |
-| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. |
+| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. `delete-document` refuses to delete a document records still link to, unless `--force`, which unlinks them. |
 | `counterparty`, `description` | merchant/payee and free text, both searchable. |
 | `data` | jsonb object with kind-specific fields. |
 
@@ -98,7 +98,9 @@ existing document) or `failed` with the error (storage or database
 failures). A failed *extraction* still counts as a succeeded job: the
 document exists, and its `extraction_status` says what went wrong.
 `queued` is reserved for a future background queue. Requests rejected
-during validation (empty file, bad amounts) create no job.
+during validation (empty file, bad amounts) create no job. When the
+operator deletes a document (`delete-document`), its jobs stay as history
+with `document_id` NULL.
 
 ## Search index (Meilisearch)
 

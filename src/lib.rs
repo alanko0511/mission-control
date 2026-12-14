@@ -1,5 +1,6 @@
 //! mission-control: a self-hosted home data warehouse.
 
+pub mod admin;
 pub mod cli;
 pub mod config;
 pub mod db;

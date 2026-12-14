@@ -17,10 +17,17 @@ use crate::originals::OriginalsStore;
 use crate::query::Sandbox;
 use crate::search::{self, Meili, SearchIndex};
 use crate::tokens::{self, Scope};
-use crate::{db, healthcheck, http};
+use crate::{admin, db, healthcheck, http};
 
 /// How long `healthcheck` waits for `/healthz`.
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Exit statuses: 0 success, 1 failure, 2 usage error (clap), 3 refused
+/// (records link to the document; use `--force`), 4 done in Postgres but
+/// the search index or file cleanup failed.
+pub const EXIT_FAILURE: u8 = 1;
+pub const EXIT_REFUSED: u8 = 3;
+pub const EXIT_INCOMPLETE: u8 = 4;
 
 /// Cap on the JSON size of one `query` result.
 const QUERY_MAX_BYTES: usize = 1024 * 1024;
@@ -55,6 +62,24 @@ pub enum Command {
     RevokeToken {
         #[arg(long)]
         name: String,
+    },
+    /// Delete a document: its row, search entry and stored original
+    /// (host-only admin command). Refuses (exit 3) while records link to
+    /// it, unless `--force`.
+    DeleteDocument {
+        /// Document id.
+        #[arg(long)]
+        id: i64,
+        /// Also delete when records link to it; they are kept, unlinked.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Detect the type of a stored document again and re-extract its text
+    /// from the original (host-only admin command). Metadata is kept.
+    Reextract {
+        /// Document id.
+        #[arg(long)]
+        id: i64,
     },
     /// Exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200
     /// (the container health check). Needs no other configuration.
@@ -117,6 +142,45 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
             println!("{token}");
             eprintln!("Token for {name:?} created. Store it now: it cannot be shown again.");
         }
+        Command::DeleteDocument { id, force } => {
+            let search = meili(&config)?;
+            let store = OriginalsStore::new(&config.originals_dir);
+            let deleted = admin::delete_document(&pool, &store, search.as_ref(), id, force).await?;
+            println!("Deleted document {id}.");
+            if deleted.unlinked_records > 0 {
+                println!(
+                    "Unlinked {} record(s) (kept, now without a document).",
+                    deleted.unlinked_records
+                );
+            }
+            if deleted.original == admin::OriginalFile::AlreadyMissing {
+                println!("Its original file was already missing.");
+            }
+            incomplete(deleted.problems)?;
+        }
+        Command::Reextract { id } => {
+            let extractor = LocalExtractor::new(OarOcr::new(config.ocr.clone()));
+            let ingestor = Ingestor::new(
+                pool,
+                OriginalsStore::new(&config.originals_dir),
+                Arc::new(extractor),
+                meili(&config)?,
+            );
+            let done = ingestor.reextract(id).await?;
+            println!(
+                "Re-extracted document {id}: {}, {}, {}.",
+                done.mime, done.extraction_method, done.extraction_status
+            );
+            if let Some(error) = &done.extraction_error {
+                println!("Extraction error: {error}");
+            }
+            incomplete(
+                done.index_problem
+                    .map(|e| format!("{e} (run `reindex` to rebuild the index)"))
+                    .into_iter()
+                    .collect(),
+            )?;
+        }
         Command::Healthcheck => unreachable!("run handles it without a database"),
         Command::RevokeToken { name } => {
             if !tokens::revoke(&pool, &name).await? {
@@ -126,6 +190,36 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Fail with [`Incomplete`] if a follow-up step went wrong.
+fn incomplete(problems: Vec<String>) -> anyhow::Result<()> {
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Incomplete(problems).into())
+    }
+}
+
+/// The main change is committed in Postgres, but some follow-up steps
+/// (search index, file removal) failed.
+#[derive(Debug, thiserror::Error)]
+#[error("done in Postgres, but incomplete:\n  - {}", .0.join("\n  - "))]
+pub struct Incomplete(pub Vec<String>);
+
+/// Exit status for an error from [`run`] (clap exits with 2 on usage errors
+/// before `run` starts).
+pub fn exit_code(error: &anyhow::Error) -> u8 {
+    if matches!(
+        error.downcast_ref(),
+        Some(admin::DeleteError::LinkedRecords { .. })
+    ) {
+        EXIT_REFUSED
+    } else if error.is::<Incomplete>() {
+        EXIT_INCOMPLETE
+    } else {
+        EXIT_FAILURE
+    }
 }
 
 fn meili(config: &Config) -> anyhow::Result<Arc<dyn SearchIndex>> {
@@ -224,5 +318,23 @@ mod tests {
             Command::RevokeToken { name } if name == "bot"
         ));
         assert!(matches!(parse(&["serve"]).unwrap(), Command::Serve));
+        assert!(parse(&["delete-document"]).is_err(), "id is required");
+        assert!(parse(&["reextract"]).is_err(), "id is required");
+        assert!(matches!(
+            parse(&["reextract", "--id", "7"]).unwrap(),
+            Command::Reextract { id: 7 }
+        ));
+        assert!(parse(&["delete-document", "--id", "x"]).is_err());
+        assert!(matches!(
+            parse(&["delete-document", "--id", "7"]).unwrap(),
+            Command::DeleteDocument {
+                id: 7,
+                force: false
+            }
+        ));
+        assert!(matches!(
+            parse(&["delete-document", "--id", "7", "--force"]).unwrap(),
+            Command::DeleteDocument { id: 7, force: true }
+        ));
     }
 }
