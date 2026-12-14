@@ -146,11 +146,55 @@ Meilisearch is not backed up: it is derived from Postgres and rebuilt with
 `reindex`. That is also the simplest way to upgrade it: change the image
 tag, remove the `mission-control_meili` volume, start, run `reindex`.
 
+<<<<<<< HEAD
 Index settings (searchable, filterable and sortable attributes) are
 re-applied every time `serve` starts, so a release that changes them (for
 example the document `description` attribute) needs no manual step. If
 Meilisearch was unreachable when the app started, the log says so; run
 `reindex` once it is up.
+=======
+### Admin commands
+
+Some maintenance is for the operator on the host only: these commands
+have no HTTP route, UI action or MCP tool, so no bot token can run them.
+Run them in the app container, against the same configuration as the
+server (`DATABASE_URL`, `ORIGINALS_DIR`, `MEILI_URL`, `MEILI_MASTER_KEY`):
+
+```sh
+docker compose -f compose.yaml --env-file /etc/mission-control/host.env \
+  exec app mission-control delete-document --id 42 [--force]
+```
+
+`delete-document --id N [--force]` deletes a document for good:
+
+1. In one transaction it locks the document row (so no record can be
+   linked to it meanwhile), counts the records that link to it and
+   refuses (exit 3) if there are any, unless `--force`. With `--force`
+   the records are kept and unlinked (`document_id` set to NULL); the
+   command prints how many. Then the row is deleted. `ingestion_jobs`
+   rows are kept as history, with `document_id` NULL.
+2. After the commit it removes the document's search entry, refreshes the
+   entries of unlinked records, and deletes the original file from
+   `ORIGINALS_DIR`. A file that is already missing is fine (logged); a
+   `file_ref` that would point outside `ORIGINALS_DIR` is never followed.
+
+If a step of 2 fails, the document is still deleted: the command lists
+what failed and exits 4. Run `reindex` to rebuild the search index; a
+file left behind is an orphan nothing refers to. Deleting the same id
+again reports `no document with id N` (exit 1). Avoid re-uploading the
+same file while its deletion runs: the new upload could reuse the file
+that is about to be removed.
+
+Exit codes of the admin commands:
+
+| code | meaning |
+|---|---|
+| 0 | done |
+| 1 | failed, nothing changed (unknown id, database unreachable, ...) |
+| 2 | invalid arguments (from the argument parser) |
+| 3 | refused: records link to the document; check them, then use `--force` |
+| 4 | done in Postgres, but the search index or file cleanup failed; run `reindex` |
+>>>>>>> 4ffad88 (docs: delete-document, admin exit codes and what happens to linked rows)
 
 ### Local development
 
@@ -391,6 +435,9 @@ and `cifs-utils` installed). Paths match the defaults at the top of
    docker compose -f /srv/mission-control/compose.yaml --env-file /etc/mission-control/host.env \
      exec app mission-control create-token --name example-bot --scope read
    ```
+
+   Other host-only commands (deleting a document, re-extracting one) are
+   in [Admin commands](#admin-commands).
 
 9. **Nightly dumps**: add the cron entry from [Database dumps](#database-dumps).
 

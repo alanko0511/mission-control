@@ -74,7 +74,7 @@ Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}
 | `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
 | `period_start`, `period_end` | optional period the record covers (billing or usage period). A `CHECK` keeps `period_start <= period_end`; either may be NULL. |
 | `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). **Sign convention:** amounts are signed from the account holder's point of view, negative = money out (a purchase is `-4.50`, a salary deposit `2500.00`); balances are the balance as stated. The `spending_by_counterparty` preset relies on this. |
-| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. |
+| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. `delete-document` refuses to delete a document records still link to, unless `--force`, which unlinks them. |
 | `counterparty`, `description` | merchant/payee and free text, both searchable. |
 | `data` | jsonb object with kind-specific fields. |
 
@@ -98,7 +98,9 @@ existing document) or `failed` with the error (storage or database
 failures). A failed *extraction* still counts as a succeeded job: the
 document exists, and its `extraction_status` says what went wrong.
 `queued` is reserved for a future background queue. Requests rejected
-during validation (empty file, bad amounts) create no job.
+during validation (empty file, bad amounts) create no job. When the
+operator deletes a document (`delete-document`), its jobs stay as history
+with `document_id` NULL.
 
 ## Search index (Meilisearch)
 
