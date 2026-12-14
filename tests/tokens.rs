@@ -59,3 +59,42 @@ async fn create_rejects_empty_names_and_scopes(pool: PgPool) {
         Err(CreateTokenError::NoScopes)
     ));
 }
+
+#[sqlx::test]
+async fn verify_returns_the_bot_and_records_use(pool: PgPool) {
+    let token = tokens::create(&pool, "finance-bot", &[Scope::Read, Scope::Write])
+        .await
+        .unwrap();
+
+    let bot = tokens::verify(&pool, &token).await.unwrap().expect("valid");
+    assert_eq!(bot.name, "finance-bot");
+    assert_eq!(bot.scopes, [Scope::Read, Scope::Write]);
+    assert!(bot.has(Scope::Write));
+
+    let last_used: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = $1")
+            .bind(bot.token_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(last_used.is_some());
+
+    assert_eq!(
+        tokens::verify(&pool, &tokens::generate()).await.unwrap(),
+        None
+    );
+    assert_eq!(tokens::verify(&pool, "garbage").await.unwrap(), None);
+}
+
+#[sqlx::test]
+async fn revoked_tokens_stop_working(pool: PgPool) {
+    let token = tokens::create(&pool, "old-bot", &[Scope::Read])
+        .await
+        .unwrap();
+    assert!(tokens::revoke(&pool, "old-bot").await.unwrap());
+    assert!(
+        !tokens::revoke(&pool, "old-bot").await.unwrap(),
+        "nothing left to revoke"
+    );
+    assert_eq!(tokens::verify(&pool, &token).await.unwrap(), None);
+}

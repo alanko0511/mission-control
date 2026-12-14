@@ -1,10 +1,12 @@
-//! Per-bot bearer tokens: generation, hashing and storage.
+//! Per-bot bearer tokens: generation, hashing, verification and revocation.
 //!
 //! A token is `mc_` followed by 32 random bytes in hex. Only its SHA-256 is
-//! stored; with 256 bits of entropy a fast hash is enough (no password KDF).
+//! stored; with 256 bits of entropy a fast hash is enough (no password KDF),
+//! and looking a token up by its hash leaks nothing useful through timing.
 
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+
+use crate::digest;
 
 const PREFIX: &str = "mc_";
 
@@ -20,6 +22,28 @@ impl Scope {
             Scope::Read => "read",
             Scope::Write => "write",
         }
+    }
+
+    fn parse(value: &str) -> Option<Scope> {
+        match value {
+            "read" => Some(Scope::Read),
+            "write" => Some(Scope::Write),
+            _ => None,
+        }
+    }
+}
+
+/// An authenticated bot: the owner of a valid, unrevoked token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bot {
+    pub token_id: i64,
+    pub name: String,
+    pub scopes: Vec<Scope>,
+}
+
+impl Bot {
+    pub fn has(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
     }
 }
 
@@ -39,12 +63,24 @@ pub enum CreateTokenError {
 pub fn generate() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("operating system random number generator failed");
-    format!("{PREFIX}{}", hex(&bytes))
+    let mut token = String::from(PREFIX);
+    for byte in bytes {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    token
 }
 
 /// The value stored in `api_tokens.token_hash` for `token`.
 pub fn hash(token: &str) -> String {
-    hex(&Sha256::digest(token.as_bytes()))
+    digest::sha256_hex(token.as_bytes())
+}
+
+/// True if `token` has the shape [`generate`] produces. Checked before any
+/// database lookup.
+fn well_formed(token: &str) -> bool {
+    token.strip_prefix(PREFIX).is_some_and(|body| {
+        body.len() == 64 && body.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Create a token for the bot `name` and return its plaintext. Only the hash
@@ -82,14 +118,36 @@ pub async fn create(
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+/// Look up an unrevoked token and record its use (`last_used_at`).
+/// Returns `None` for unknown, malformed or revoked tokens.
+pub async fn verify(pool: &PgPool, token: &str) -> Result<Option<Bot>, sqlx::Error> {
+    if !well_formed(token) {
+        return Ok(None);
+    }
+    let row: Option<(i64, String, Vec<String>)> = sqlx::query_as(
+        "UPDATE api_tokens SET last_used_at = now()
+         WHERE token_hash = $1 AND revoked_at IS NULL
+         RETURNING id, name, scopes",
+    )
+    .bind(hash(token))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(token_id, name, scopes)| Bot {
+        token_id,
+        name,
+        scopes: scopes.iter().filter_map(|s| Scope::parse(s)).collect(),
+    }))
+}
+
+/// Revoke the active token of bot `name`. Returns false if it had none.
+pub async fn revoke(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    let revoked = sqlx::query(
+        "UPDATE api_tokens SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL",
+    )
+    .bind(name.trim())
+    .execute(pool)
+    .await?;
+    Ok(revoked.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -101,12 +159,8 @@ mod tests {
         let a = generate();
         let b = generate();
         assert_ne!(a, b);
-        let body = a.strip_prefix("mc_").expect("prefix");
-        assert_eq!(body.len(), 64);
-        assert!(
-            body.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        );
+        assert!(well_formed(&a), "{a}");
+        assert_eq!(a.len(), 3 + 64);
     }
 
     #[test]
@@ -118,5 +172,28 @@ mod tests {
         let token = generate();
         assert_eq!(hash(&token), hash(&token));
         assert_ne!(hash(&token), token);
+    }
+
+    #[test]
+    fn malformed_tokens_are_rejected_before_lookup() {
+        let good = generate();
+        for bad in [
+            "",
+            "mc_",
+            &good[3..],
+            &good.to_uppercase(),
+            &format!("{good}0"),
+            &good.replace("mc_", "xx_"),
+        ] {
+            assert!(!well_formed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn scopes_round_trip() {
+        for scope in [Scope::Read, Scope::Write] {
+            assert_eq!(Scope::parse(scope.as_str()), Some(scope));
+        }
+        assert_eq!(Scope::parse("admin"), None);
     }
 }

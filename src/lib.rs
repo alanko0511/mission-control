@@ -6,6 +6,7 @@ pub mod db;
 pub mod digest;
 pub mod extract;
 pub mod http;
+pub mod originals;
 pub mod search;
 pub mod telemetry;
 pub mod tokens;

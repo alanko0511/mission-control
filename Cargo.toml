@@ -11,6 +11,7 @@ publish = false
 anyhow = "1"
 anydoc = "0.2.5"
 axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 getrandom = "0.4"
 hayro = "0.9"
@@ -23,7 +24,7 @@ oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 tracing = "0.1"
