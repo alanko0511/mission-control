@@ -61,6 +61,7 @@ Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}
 |---|---|
 | `source`, `external_id` | **UNIQUE together**. Producers (bots/importers) choose a stable `external_id` within their `source`, which makes `add_records` an idempotent upsert (`ON CONFLICT (source, external_id) DO UPDATE`). The same `external_id` under a different `source` is a different record. |
 | `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
+| `period_start`, `period_end` | optional period the record covers (billing or usage period). A `CHECK` keeps `period_start <= period_end`; either may be NULL. |
 | `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). |
 | `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). |
 | `counterparty`, `description` | merchant/payee and free text, both searchable. |
@@ -89,11 +90,9 @@ when failed), `attempts`, timing columns and an optional `document_id`.
   `query` MCP tool covers ad-hoc SQL.
 - **Soft deletes**: not needed yet.
 
-## Open questions
+## Decisions
 
-- Should `doc_type` / `correspondent` become lookup tables once the
-  vocabulary settles (better filters in the UI), or stay free text?
-- Should a document be allowed several owners (join table) instead of one
-  `owner_id`?
-- Do records need a `period_start`/`period_end` pair (bills, usage) instead
-  of only `occurred_on`? For now they go in `data`.
+- `doc_type` and `correspondent` stay free text (no lookup tables).
+- A document has a single owner (`owner_id`); no multi-owner join table.
+- Records have nullable `period_start` / `period_end` columns
+  (migration `20261213000006_records_period.sql`).

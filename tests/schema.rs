@@ -156,3 +156,27 @@ async fn updated_at_moves_on_update(pool: PgPool) {
     assert!(!created);
     assert!(updated);
 }
+
+#[sqlx::test]
+async fn record_periods_are_optional_and_ordered(pool: PgPool) {
+    let insert = |start: &'static str, end: &'static str, id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO records (kind, source, external_id, occurred_on, period_start, period_end)
+                 VALUES ('usage', 'utility-bot', $3, DATE '2026-03-01', $1::date, $2::date)",
+            )
+            .bind(start)
+            .bind(end)
+            .bind(id)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("2026-02-01", "2026-02-28", "feb").await.unwrap();
+    insert("2026-03-01", "2026-03-01", "one-day").await.unwrap();
+    assert_eq!(
+        violated(insert("2026-03-31", "2026-03-01", "backwards").await),
+        "records_period_order"
+    );
+}
