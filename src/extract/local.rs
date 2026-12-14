@@ -4,7 +4,7 @@ use anydoc::{ConvertError, Format};
 
 use super::ocr::{Ocr, OcrError};
 use super::pdf::{self, RenderError};
-use super::{ExtractError, Extracted, Extractor, FileKind, ImageKind, Method};
+use super::{ExtractError, Extracted, Extractor, FileKind, ImageKind, Method, email};
 
 /// anydoc (local only: the Rust crate has no network or hosted-OCR code)
 /// for files with a text layer. PDFs without usable text (scans) are
@@ -68,6 +68,10 @@ impl Extractor for LocalExtractor {
     fn extract(&self, bytes: &[u8], kind: FileKind) -> Result<Extracted, ExtractError> {
         match kind {
             FileKind::Image(image) => self.ocr_image(bytes, image),
+            FileKind::Email => Ok(Extracted {
+                markdown: email::to_markdown(bytes)?,
+                method: Method::Email,
+            }),
             FileKind::Unknown => Err(ExtractError::Unsupported(
                 "not a recognized document or image format".into(),
             )),
@@ -214,5 +218,143 @@ mod tests {
             extract(&extractor, b"\x89PNG\r\n\x1a\nbroken", "x.png"),
             Err(ExtractError::Failed(message)) if message.starts_with("cannot decode image")
         ));
+    }
+
+    const INVOICE_EML: &str = "From: \"Alex Example\" <alex@example.com>\r\n\
+        To: Sam Example <sam@example.com>, billing@example.com\r\n\
+        Cc: carol@example.com\r\n\
+        Subject: Your invoice\r\n\
+        Date: Sat, 31 Jan 2026 10:00:00 +0000\r\n\
+        Message-ID: <1@example.com>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n\
+        Your total is 42.50 CAD.\r\n\
+        Thanks!\r\n";
+
+    #[test]
+    fn email_headers_and_text_body_become_markdown() {
+        let out = extract(
+            &LocalExtractor::new(NoOcr),
+            INVOICE_EML.as_bytes(),
+            "invoice.eml",
+        )
+        .unwrap();
+        assert_eq!(out.method, Method::Email);
+        assert_eq!(
+            out.markdown,
+            "# Your invoice\n\n\
+             - From: Alex Example <alex@example.com>\n\
+             - To: Sam Example <sam@example.com>, billing@example.com\n\
+             - Cc: carol@example.com\n\
+             - Date: Sat, 31 Jan 2026 10:00:00 +0000\n\n\
+             Your total is 42.50 CAD.\n\
+             Thanks!\n"
+        );
+    }
+
+    #[test]
+    fn email_encodings_are_decoded() {
+        let eml = "From: =?UTF-8?B?w4lsaXNlIEV4YW1wbGU=?= <elise@example.com>\r\n\
+            To: sam@example.com\r\n\
+            Subject: =?ISO-8859-1?Q?Re=E7u_de_paiement?=\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: multipart/alternative; boundary=\"b1\"\r\n\
+            \r\n\
+            --b1\r\n\
+            Content-Type: text/plain; charset=ISO-8859-1\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\
+            \r\n\
+            Montant d=FB : 12,50 =80\r\n\
+            --b1\r\n\
+            Content-Type: text/html; charset=UTF-8\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            PHA+SFRNTCB2ZXJzaW9uPC9wPg==\r\n\
+            --b1--\r\n";
+        let out = extract(&LocalExtractor::new(NoOcr), eml.as_bytes(), "x.eml").unwrap();
+        assert_eq!(
+            out.markdown,
+            "# Re\u{e7}u de paiement\n\n\
+             - From: \u{c9}lise Example <elise@example.com>\n\
+             - To: sam@example.com\n\n\
+             Montant d\u{fb} : 12,50 \u{20ac}\n"
+        );
+    }
+
+    #[test]
+    fn html_only_email_is_stripped_to_text() {
+        let eml = "From: shop@example.com\r\n\
+            Subject: Order shipped\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: text/html; charset=utf-8\r\n\
+            \r\n\
+            <html><head><title>t</title><style>p { color: red }</style></head>\
+            <body><script>alert('x')</script><p>Order&nbsp;#1234 &amp; co</p>\
+            <p>Total: 9.99&euro;</p></body></html>\r\n";
+        let out = extract(&LocalExtractor::new(NoOcr), eml.as_bytes(), "x.eml").unwrap();
+        let body = out.markdown.split_once("\n\n").unwrap().1;
+        let body = body.split_once("\n\n").unwrap().1;
+        assert!(body.contains("Order\u{a0}#1234 & co"), "{body:?}");
+        assert!(body.contains("Total: 9.99\u{20ac}"), "{body:?}");
+        for dropped in ["<", "color", "alert"] {
+            assert!(!body.contains(dropped), "{dropped}: {body:?}");
+        }
+    }
+
+    #[test]
+    fn email_attachments_are_listed_by_name_not_extracted() {
+        let eml = "From: alex@example.com\r\n\
+            Subject: Statement\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"b1\"\r\n\
+            \r\n\
+            --b1\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            See attached.\r\n\
+            --b1\r\n\
+            Content-Type: application/pdf; name=\"=?UTF-8?Q?statement_janvier.pdf?=\"\r\n\
+            Content-Disposition: attachment\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            JVBERi0xLjQ=\r\n\
+            --b1\r\n\
+            Content-Type: text/plain\r\n\
+            Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+            \r\n\
+            secret attachment text\r\n\
+            --b1\r\n\
+            Content-Type: image/png\r\n\
+            Content-Disposition: attachment\r\n\
+            \r\n\
+            x\r\n\
+            --b1--\r\n";
+        let out = extract(&LocalExtractor::new(NoOcr), eml.as_bytes(), "x.eml").unwrap();
+        assert!(
+            out.markdown.ends_with(
+                "See attached.\n\n\
+                 ## Attachments\n\n\
+                 - statement janvier.pdf\n\
+                 - notes.txt\n\
+                 - (unnamed image/png)\n"
+            ),
+            "{}",
+            out.markdown
+        );
+        assert!(!out.markdown.contains("secret"), "{}", out.markdown);
+    }
+
+    #[test]
+    fn a_non_email_named_eml_fails_clearly() {
+        assert_eq!(
+            extract(
+                &LocalExtractor::new(NoOcr),
+                b"just some text\nno headers",
+                "x.eml"
+            ),
+            Err(ExtractError::Failed(
+                "not an email: no header fields".into()
+            ))
+        );
     }
 }
