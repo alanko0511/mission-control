@@ -1,10 +1,11 @@
-//! Reading documents back out of Postgres.
+//! Reading documents back out of Postgres, and editing their description.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
-use crate::search::DocumentHit;
+use crate::description::Description;
+use crate::search::{self, DocumentHit, SearchIndex};
 
 /// A document with its metadata and extracted text.
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, sqlx::FromRow)]
@@ -92,4 +93,30 @@ pub async fn list(
     .bind(offset)
     .fetch_all(pool)
     .await
+}
+
+/// Replace a document's description and re-index it. Returns `false` if
+/// there is no document `id`. An index failure is only logged: Postgres
+/// has the new value and `reindex` repairs the index.
+pub async fn set_description(
+    pool: &PgPool,
+    index: &dyn SearchIndex,
+    id: i64,
+    description: &Description,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query("UPDATE documents SET description = $2 WHERE id = $1")
+        .bind(id)
+        .bind(description.as_str())
+        .execute(pool)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if let Err(e) = search::index_document(pool, index, id).await {
+        tracing::warn!(
+            document_id = id,
+            "description saved but not indexed (run reindex): {e}"
+        );
+    }
+    Ok(true)
 }

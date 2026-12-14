@@ -130,6 +130,7 @@ async fn initialize_and_list_tools_with_a_token(db: PgPool) {
             "get_document",
             "query",
             "search",
+            "set_description",
             "upload_document"
         ]
     );
@@ -629,4 +630,113 @@ async fn search_matches_description_words_and_returns_the_description(db: PgPool
         documents[0]["description"],
         "Quarterly property tax notice from the municipality."
     );
+}
+
+#[sqlx::test]
+async fn set_description_updates_the_document_and_the_index(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let bot = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
+    let created = mcp
+        .call(
+            &bot,
+            "upload_document",
+            json!({"filename": "scan.pdf", "content_base64": base64(b"%PDF-1.4 scan"),
+                   "description": "Some letter."}),
+        )
+        .await;
+    let id = created["structuredContent"]["document_id"]
+        .as_i64()
+        .unwrap();
+
+    let set = mcp
+        .call(
+            &bot,
+            "set_description",
+            json!({"document_id": id, "description": "  Letter from the school about the field trip. "}),
+        )
+        .await;
+    assert_eq!(set["isError"], false, "{set}");
+    assert_eq!(
+        set["structuredContent"],
+        json!({
+            "document_id": id,
+            "description": "Letter from the school about the field trip.",
+            "url": format!("https://records.example.com/documents/{id}")
+        })
+    );
+
+    let document = mcp.call(&bot, "get_document", json!({"id": id})).await;
+    assert_eq!(
+        document["structuredContent"]["description"],
+        "Letter from the school about the field trip."
+    );
+    let found = mcp
+        .call(
+            &bot,
+            "search",
+            json!({"query": "field trip", "target": "documents"}),
+        )
+        .await;
+    assert_eq!(
+        found["structuredContent"]["documents"][0]["id"], id,
+        "{found}"
+    );
+}
+
+#[sqlx::test]
+async fn set_description_rejects_bad_calls(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let writer = mcp.token("home-bot", &[Scope::Write]).await;
+    let reader = mcp.token("reader", &[Scope::Read]).await;
+    let created = mcp
+        .call(
+            &writer,
+            "upload_document",
+            json!({"filename": "a.pdf", "content_base64": base64(b"%PDF-1.4 a"),
+                   "description": "Original summary."}),
+        )
+        .await;
+    let id = created["structuredContent"]["document_id"]
+        .as_i64()
+        .unwrap();
+
+    let cases = [
+        (
+            &reader,
+            json!({"document_id": id, "description": "New summary."}),
+            "this token lacks the write scope".to_owned(),
+        ),
+        (
+            &writer,
+            json!({"document_id": 999_999, "description": "New summary."}),
+            "document 999999 not found".to_owned(),
+        ),
+        (
+            &writer,
+            json!({"document_id": id}),
+            "description is required: a short plain-text summary of the file".to_owned(),
+        ),
+        (
+            &writer,
+            json!({"document_id": id, "description": "\t \n"}),
+            "description must not be blank".to_owned(),
+        ),
+        (
+            &writer,
+            json!({"document_id": id, "description": "é".repeat(2001)}),
+            "description is 2001 characters long; the maximum is 2000".to_owned(),
+        ),
+    ];
+    for (token, arguments, expected) in cases {
+        let result = mcp.call(token, "set_description", arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(text(&result), expected);
+    }
+
+    let stored: String = sqlx::query_scalar("SELECT description FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored, "Original summary.");
 }

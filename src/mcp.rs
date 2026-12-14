@@ -205,6 +205,27 @@ pub struct UploadResult {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SetDescriptionParams {
+    /// Document id (from search results or upload_document).
+    pub document_id: i64,
+    /// The new summary: plain text, 1 to 2000 characters after trimming.
+    /// Replaces the current description.
+    // `Option` for the same reason as in `UploadParams`.
+    #[schemars(required, with = "String", length(min = 1, max = MAX_DESCRIPTION_CHARS))]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetDescriptionResult {
+    pub document_id: i64,
+    /// The description as stored (trimmed).
+    pub description: String,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddRecordsParams {
     /// Up to 1000 records. Each is upserted by (source, external_id).
     pub records: Vec<NewRecord>,
@@ -406,6 +427,35 @@ impl Tools {
             extraction_status: document.extraction_status,
             extraction_error: document.extraction_error,
             url: document_url(state, document.id),
+        }))
+    }
+
+    #[tool(
+        description = "Set or replace the description of an existing document: a short \
+                       plain-text summary of what the file is about (1 to 2000 characters). \
+                       Use it for documents that have none (description null) or to correct \
+                       one. The document is re-indexed for search. Requires the write scope."
+    )]
+    async fn set_description(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<SetDescriptionParams>,
+    ) -> Result<Json<SetDescriptionResult>, String> {
+        authorize(&parts, Scope::Write)?;
+        let description =
+            Description::required(params.description.as_deref()).map_err(|e| e.to_string())?;
+        let state = &self.state;
+        let id = params.document_id;
+        let found = documents::set_description(&state.db, state.search.as_ref(), id, &description)
+            .await
+            .map_err(internal)?;
+        if !found {
+            return Err(format!("document {id} not found"));
+        }
+        Ok(Json(SetDescriptionResult {
+            document_id: id,
+            description: description.to_string(),
+            url: document_url(state, id),
         }))
     }
 }
