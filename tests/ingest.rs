@@ -83,7 +83,7 @@ async fn ingest_stores_extracts_inserts_and_indexes(db: PgPool) {
         correspondent: Some(" Example Utility ".into()),
         doc_type: Some("bill".into()),
         doc_date: NaiveDate::from_ymd_opt(2026, 3, 31),
-        owner: Some("Alex Example".into()),
+        owner: Some("Owner A".into()),
         amounts: vec![Amount {
             label: Some("total".into()),
             amount: "84.20".into(),
@@ -106,7 +106,7 @@ async fn ingest_stores_extracts_inserts_and_indexes(db: PgPool) {
     assert_eq!(row.size_bytes, pdf.len() as i64);
     assert_eq!(row.correspondent.as_deref(), Some("Example Utility"));
     assert_eq!(row.doc_date, NaiveDate::from_ymd_opt(2026, 3, 31));
-    assert_eq!(row.owner.as_deref(), Some("Alex Example"));
+    assert_eq!(row.owner.as_deref(), Some("Owner A"));
     assert_eq!(
         row.amounts,
         serde_json::json!([{"label": "total", "amount": "84.20", "currency": "CAD"}])
@@ -133,7 +133,7 @@ async fn ingest_stores_extracts_inserts_and_indexes(db: PgPool) {
     let indexed = harness.index.documents();
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].id, ingested.document_id);
-    assert_eq!(indexed[0].owner.as_deref(), Some("Alex Example"));
+    assert_eq!(indexed[0].owner.as_deref(), Some("Owner A"));
     assert_eq!(indexed[0].doc_date.as_deref(), Some("2026-03-31"));
     assert_eq!(indexed[0].doc_date_ts, Some(1_774_915_200));
     assert_eq!(indexed[0].markdown, row.markdown);

@@ -155,7 +155,7 @@ async fn upload_with_metadata_then_duplicate(db: PgPool) {
             ("correspondent", "Example Bank"),
             ("doc_type", "statement"),
             ("doc_date", "2026-02-28"),
-            ("owner", "Alex Example"),
+            ("owner", "Owner A"),
             (
                 "amounts",
                 r#"[{"label": "closing", "amount": "1200.00", "currency": "CAD"}]"#,
@@ -174,7 +174,7 @@ async fn upload_with_metadata_then_duplicate(db: PgPool) {
     assert_eq!(document["correspondent"], "Example Bank");
     assert_eq!(document["doc_type"], "statement");
     assert_eq!(document["doc_date"], "2026-02-28");
-    assert_eq!(document["owner"], "Alex Example");
+    assert_eq!(document["owner"], "Owner A");
     assert_eq!(
         document["tags"],
         serde_json::json!(["bank", "monthly", "2026"])
