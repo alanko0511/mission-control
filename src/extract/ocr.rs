@@ -220,4 +220,27 @@ mod tests {
             other => panic!("expected Unavailable, got {other:?}"),
         }
     }
+
+    /// The OCR assets the Docker image bundles, for real: run with
+    /// `OCR_MODELS_DIR=... ORT_DYLIB_PATH=... cargo test --lib -- --ignored real_ocr`.
+    #[test]
+    #[ignore = "needs ONNX Runtime and the OCR models (OCR_MODELS_DIR, ORT_DYLIB_PATH)"]
+    fn real_ocr_reads_a_rendered_page() {
+        let ocr = OarOcr::new(OcrConfig {
+            models_dir: std::env::var_os("OCR_MODELS_DIR").map(PathBuf::from),
+            language: OcrLanguage::English,
+            ort_dylib: std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        });
+        let pdf = crate::extract::test_pdf::with_pages(&[crate::extract::test_pdf::Page::Text(
+            "Invoice total 42.50",
+        )]);
+        let mut text = String::new();
+        crate::extract::pdf::for_each_page(&pdf, |_, page| {
+            text = ocr.recognize(page)?;
+            Ok::<_, OcrError>(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(text.contains("Invoice total 42.50"), "{text:?}");
+    }
 }
