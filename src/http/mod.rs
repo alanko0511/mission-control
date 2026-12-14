@@ -3,6 +3,7 @@
 pub mod auth;
 mod documents;
 pub mod error;
+pub mod original;
 
 use std::sync::Arc;
 use std::time::Duration;

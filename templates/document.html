@@ -11,8 +11,19 @@
   {% if !doc.amounts.is_empty() %}<dt>Amounts</dt><dd>{% for a in doc.amounts %}<span class="amount">{{ a }}</span> {% endfor %}</dd>{% endif %}
   {% if !doc.tags.is_empty() %}<dt>Tags</dt><dd>{% for t in doc.tags %}<span class="tag">{{ t }}</span> {% endfor %}</dd>{% endif %}
 </dl>
+<div class="document">
+<section class="original">
+  <h2>Original</h2>
+  {% match doc.viewer %}
+  {% when Viewer::Pdf %}<iframe src="/documents/{{ doc.id }}/file" title="Original document"></iframe>
+  {% when Viewer::Image %}<img src="/documents/{{ doc.id }}/file" alt="Original document">
+  {% when Viewer::Download %}<p>No preview for this file type.</p>
+  {% endmatch %}
+  <p><a href="/documents/{{ doc.id }}/file">Download {{ doc.original_filename }}</a></p>
+</section>
 <section class="text">
   <h2>Extracted text</h2>
   {% if let Some(html) = doc.markdown_html %}<article class="markdown">{{ html|safe }}</article>{% else %}<p>No text extracted.</p>{% endif %}
 </section>
+</div>
 {% endblock %}

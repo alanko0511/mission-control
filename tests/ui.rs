@@ -219,3 +219,92 @@ async fn document_page_escapes_html_in_markdown_and_metadata(db: PgPool) {
             .contains(r#"<a href="https://example.com/a">site</a>"#)
     );
 }
+
+impl Page {
+    fn header(&self, name: header::HeaderName) -> &str {
+        self.headers
+            .get(&name)
+            .unwrap_or_else(|| panic!("no {name} header"))
+            .to_str()
+            .unwrap()
+    }
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR fake image";
+
+#[sqlx::test]
+async fn pdfs_and_images_are_shown_inline_from_the_file_route(db: PgPool) {
+    let ui = Ui::new(db);
+    let pdf = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+    let png = ui.add("receipt.png", PNG, Metadata::default()).await;
+
+    let page = ui.get(&format!("/documents/{pdf}")).await;
+    assert!(
+        page.body
+            .contains(&format!(r#"<iframe src="/documents/{pdf}/file""#)),
+        "{}",
+        page.body
+    );
+    let file = ui.get(&format!("/documents/{pdf}/file")).await;
+    assert_eq!(file.status, StatusCode::OK);
+    assert_eq!(file.body, "%PDF-1.4 bill");
+    assert_eq!(file.header(header::CONTENT_TYPE), "application/pdf");
+    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert!(
+        file.header(header::CONTENT_DISPOSITION)
+            .starts_with("inline; filename=\"bill.pdf\"")
+    );
+
+    let page = ui.get(&format!("/documents/{png}")).await;
+    assert!(
+        page.body
+            .contains(&format!(r#"<img src="/documents/{png}/file""#))
+    );
+    let file = ui.get(&format!("/documents/{png}/file")).await;
+    assert_eq!(file.header(header::CONTENT_TYPE), "image/png");
+}
+
+#[sqlx::test]
+async fn other_files_are_offered_as_downloads_only(db: PgPool) {
+    let ui = Ui::new(db);
+    let csv = ui
+        .add(
+            "export.csv",
+            b"date,amount\n2026-01-01,5\n",
+            Metadata::default(),
+        )
+        .await;
+
+    let page = ui.get(&format!("/documents/{csv}")).await;
+    assert!(!page.body.contains("<iframe"));
+    assert!(
+        page.body
+            .contains(&format!(r#"href="/documents/{csv}/file""#))
+    );
+
+    let file = ui.get(&format!("/documents/{csv}/file")).await;
+    assert_eq!(file.status, StatusCode::OK);
+    assert_eq!(
+        file.header(header::CONTENT_TYPE),
+        "application/octet-stream"
+    );
+    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert!(
+        file.header(header::CONTENT_DISPOSITION)
+            .starts_with("attachment; filename=\"export.csv\"")
+    );
+}
+
+#[sqlx::test]
+async fn unknown_documents_are_404(db: PgPool) {
+    let ui = Ui::new(db);
+    assert_eq!(ui.get("/documents/999").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        ui.get("/documents/999/file").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        ui.get("/documents/abc").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}

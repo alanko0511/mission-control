@@ -12,9 +12,12 @@ use axum::routing::get;
 
 use crate::documents::{self, Document};
 use crate::http::AppState;
+use crate::http::original::{self, Disposition};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/documents/{id}", get(document_page))
+    Router::new()
+        .route("/documents/{id}", get(document_page))
+        .route("/documents/{id}/file", get(document_file))
 }
 
 /// An error page with a status.
@@ -53,8 +56,29 @@ fn render(template: &impl Template) -> Result<Html<String>, UiError> {
         .map_err(|e| UiError::Internal(format!("template: {e}")))
 }
 
+/// How the document page shows the original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Viewer {
+    Pdf,
+    Image,
+    /// Anything the browser should not render itself: a download link.
+    Download,
+}
+
+impl Viewer {
+    fn for_mime(mime: &str) -> Self {
+        match mime {
+            "application/pdf" => Viewer::Pdf,
+            "image/png" | "image/jpeg" => Viewer::Image,
+            _ => Viewer::Download,
+        }
+    }
+}
+
 /// A document prepared for display.
 struct DocumentView {
+    id: i64,
+    viewer: Viewer,
     heading: String,
     original_filename: String,
     correspondent: Option<String>,
@@ -83,6 +107,8 @@ impl From<Document> for DocumentView {
             })
             .collect();
         Self {
+            id: d.id,
+            viewer: Viewer::for_mime(&d.mime),
             heading: d
                 .title
                 .clone()
@@ -116,4 +142,24 @@ async fn document_page(
     render(&DocumentPage {
         doc: document.into(),
     })
+}
+
+/// `GET /documents/{id}/file`: the original for the page's viewer. Only
+/// PDFs and PNG/JPEG images are served inline with their type; anything
+/// else is a download as `application/octet-stream`, so no stored file can
+/// ever be rendered as HTML, SVG or script on this origin.
+async fn document_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, UiError> {
+    let document = documents::get(&state.db, id)
+        .await?
+        .ok_or(UiError::NotFound)?;
+    let (content_type, disposition) = match Viewer::for_mime(&document.mime) {
+        Viewer::Pdf | Viewer::Image => (document.mime.as_str(), Disposition::Inline),
+        Viewer::Download => ("application/octet-stream", Disposition::Attachment),
+    };
+    original::respond(state.ingestor.store(), &document, content_type, disposition)
+        .await
+        .map_err(UiError::Internal)
 }

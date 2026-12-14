@@ -1,17 +1,16 @@
 //! Bot API for documents: upload, metadata and the original file.
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
 use chrono::NaiveDate;
 use serde::Serialize;
-use tokio_util::io::ReaderStream;
 
 use super::AppState;
 use super::auth::{Authorized, ReadAccess, WriteAccess};
 use super::error::ApiError;
+use super::original::{self, Disposition};
 use crate::documents::{self, Document};
 use crate::ingest::{Amount, Metadata, Upload};
 
@@ -129,31 +128,14 @@ pub async fn original(
     let document = documents::get(&state.db, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let path = state
-        .ingestor
-        .store()
-        .path(&document.file_ref)
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| ApiError::Internal(format!("original {}: {e}", path.display())))?;
-
-    let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
-    let headers = response.headers_mut();
-    let mime = HeaderValue::from_str(&document.mime)
-        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
-    headers.insert(header::CONTENT_TYPE, mime);
-    headers.insert(header::CONTENT_LENGTH, document.size_bytes.into());
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Ok(disposition) =
-        HeaderValue::from_str(&content_disposition(&document.original_filename))
-    {
-        headers.insert(header::CONTENT_DISPOSITION, disposition);
-    }
-    Ok(response)
+    original::respond(
+        state.ingestor.store(),
+        &document,
+        &document.mime,
+        Disposition::Inline,
+    )
+    .await
+    .map_err(ApiError::Internal)
 }
 
 fn multipart_error(e: axum::extract::multipart::MultipartError) -> ApiError {
@@ -181,46 +163,9 @@ fn parse_amounts(value: &str) -> Result<Vec<Amount>, ApiError> {
     })
 }
 
-/// `inline` with an ASCII fallback name and the exact UTF-8 name (RFC 6266).
-fn content_disposition(filename: &str) -> String {
-    let ascii: String = filename
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let encoded: String = filename
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn content_disposition_escapes_names() {
-        assert_eq!(
-            content_disposition("bill.pdf"),
-            "inline; filename=\"bill.pdf\"; filename*=UTF-8''bill.pdf"
-        );
-        assert_eq!(
-            content_disposition("Relevé \"mars\".pdf"),
-            "inline; filename=\"Relev_ _mars_.pdf\"; filename*=UTF-8''Relev%C3%A9%20%22mars%22.pdf"
-        );
-    }
 
     #[test]
     fn dates_and_amounts() {
