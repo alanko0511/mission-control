@@ -1,0 +1,99 @@
+# Data model (PROPOSAL)
+
+> Status: **proposal**. This is the initial schema shipped in `migrations/`.
+> It is expected to evolve as ingestion, MCP tools and the UI are built;
+> changes always land as new migrations, never by editing applied ones.
+
+Postgres is the source of truth. Meilisearch holds a derived index that
+`mission-control reindex` can rebuild at any time from these tables.
+
+## Conventions
+
+- Primary keys are `bigint GENERATED ALWAYS AS IDENTITY`: compact, ordered,
+  readable in URLs (`/documents/42`). The UI and MCP endpoint are private, so
+  id enumeration is not a concern; idempotency for external producers comes
+  from natural keys (`sha256`, `source + external_id`), not from ids.
+- Every table has `created_at`; mutable tables also have `updated_at`, kept
+  current by the `set_updated_at()` trigger.
+- Open-ended attributes go into a `jsonb` column (`extra` / `data`) that must
+  be a JSON object (or array for `documents.amounts`). Promote a field to a
+  real column once it is queried or filtered on regularly.
+- Enumerations are `text` with a `CHECK (... IN (...))` constraint rather
+  than Postgres enum types: adding a value is a one-line migration and sqlx
+  decodes them as plain strings.
+- Money is `numeric(19,4)` plus an ISO 4217 `currency` code (`^[A-Z]{3}$`).
+  Inside jsonb, amounts are decimal **strings** (`"123.45"`) to avoid float
+  rounding.
+
+## Tables
+
+### `people`
+Household members that documents, accounts and records can belong to.
+`name` is unique.
+
+### `accounts`
+Bank, card, brokerage, utility or shop accounts. Unique per
+`(institution, name)`. Optional `owner_id → people`, `kind`
+(free text such as `checking`, `credit_card`, `utility`) and default
+`currency`.
+
+### `documents`
+One row per distinct original file.
+
+| column | notes |
+|---|---|
+| `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
+| `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. |
+| `mime`, `original_filename`, `size_bytes` | as uploaded / detected. |
+| `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
+| `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
+| `tags` | `text[]` with a GIN index. |
+| `markdown` | extracted text (NULL until extraction succeeds). |
+| `extraction_method` | `anydoc`, `ocr` or `none`. |
+| `extraction_status` | `pending`, `succeeded`, `failed`, `unsupported`; `extraction_error` holds the reason. |
+| `source` | who supplied it: bot token name, `ui` or `inbox`. |
+| `extra` | jsonb object for anything else. |
+
+### `records`
+Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}`.
+
+| column | notes |
+|---|---|
+| `source`, `external_id` | **UNIQUE together**. Producers (bots/importers) choose a stable `external_id` within their `source`, which makes `add_records` an idempotent upsert (`ON CONFLICT (source, external_id) DO UPDATE`). The same `external_id` under a different `source` is a different record. |
+| `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
+| `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). |
+| `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). |
+| `counterparty`, `description` | merchant/payee and free text, both searchable. |
+| `data` | jsonb object with kind-specific fields. |
+
+### `api_tokens`
+Per-bot bearer tokens. Only `token_hash` (hex SHA-256 of the token) is
+stored; the plaintext is printed once by `mission-control create-token`.
+Tokens are 256-bit random values, so a fast hash is sufficient (no password
+hashing needed). `scopes ⊆ {read, write}`, non-empty. At most one
+**active** (non-revoked) token per `name`; revoked rows are kept for audit.
+`last_used_at` is updated on use.
+
+### `ingestion_jobs`
+One row per ingestion attempt (HTTP upload, MCP `upload_document`, inbox
+file): `status ∈ {queued, running, succeeded, failed}`, `error` (required
+when failed), `attempts`, timing columns and an optional `document_id`.
+
+## Deliberately not (yet) included
+
+- **`sources` table**: `source` is plain text on `documents`, `records` and
+  `ingestion_jobs`. A lookup table would force bots to register a source
+  before writing and adds a join for no current benefit. Revisit if per-source
+  settings are needed.
+- **Full-text search columns** (`tsvector`): search is Meilisearch's job; the
+  `query` MCP tool covers ad-hoc SQL.
+- **Soft deletes**: not needed yet.
+
+## Open questions
+
+- Should `doc_type` / `correspondent` become lookup tables once the
+  vocabulary settles (better filters in the UI), or stay free text?
+- Should a document be allowed several owners (join table) instead of one
+  `owner_id`?
+- Do records need a `period_start`/`period_end` pair (bills, usage) instead
+  of only `occurred_on`? For now they go in `data`.
