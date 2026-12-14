@@ -1,0 +1,240 @@
+//! Runtime configuration, read from environment variables.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+const DEFAULT_MEILI_URL: &str = "http://127.0.0.1:7700";
+const DEFAULT_ORIGINALS_DIR: &str = "./data/originals";
+const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Postgres connection string (`DATABASE_URL`, required).
+    pub database_url: String,
+    /// Meilisearch base URL (`MEILI_URL`).
+    pub meili_url: String,
+    /// Meilisearch API key (`MEILI_MASTER_KEY`); unset for a keyless dev instance.
+    pub meili_master_key: Option<String>,
+    /// Root of the originals store (`ORIGINALS_DIR`).
+    pub originals_dir: PathBuf,
+    /// Optional watched inbox directory (`INBOX_DIR`).
+    pub inbox_dir: Option<PathBuf>,
+    /// HTTP listen address (`BIND_ADDR`).
+    pub bind_addr: SocketAddr,
+    /// Maximum accepted upload size in bytes (`MAX_UPLOAD_BYTES`).
+    pub max_upload_bytes: usize,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("{0} is required but not set")]
+    Missing(&'static str),
+    #[error("{key} is invalid: {reason}")]
+    Invalid { key: &'static str, reason: String },
+}
+
+impl Config {
+    /// Read the configuration from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Read the configuration through `lookup`. Empty values count as unset,
+    /// so `KEY=` in an env file falls back to the default.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let get = |key: &str| lookup(key).filter(|value| !value.trim().is_empty());
+
+        let database_url = get("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
+        if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
+            return Err(invalid("DATABASE_URL", "must start with postgres://"));
+        }
+
+        let meili_url = get("MEILI_URL").unwrap_or_else(|| DEFAULT_MEILI_URL.to_owned());
+        if !meili_url.starts_with("http://") && !meili_url.starts_with("https://") {
+            return Err(invalid("MEILI_URL", "must start with http:// or https://"));
+        }
+        let meili_url = meili_url.trim_end_matches('/').to_owned();
+
+        let bind_addr = get("BIND_ADDR")
+            .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_owned())
+            .parse()
+            .map_err(|_| invalid("BIND_ADDR", "expected an address like 127.0.0.1:8080"))?;
+
+        let max_upload_bytes = match get("MAX_UPLOAD_BYTES") {
+            None => DEFAULT_MAX_UPLOAD_BYTES,
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(bytes) if bytes > 0 => bytes,
+                _ => return Err(invalid("MAX_UPLOAD_BYTES", "expected a positive integer")),
+            },
+        };
+
+        Ok(Self {
+            database_url,
+            meili_url,
+            meili_master_key: get("MEILI_MASTER_KEY"),
+            originals_dir: get("ORIGINALS_DIR")
+                .unwrap_or_else(|| DEFAULT_ORIGINALS_DIR.to_owned())
+                .into(),
+            inbox_dir: get("INBOX_DIR").map(PathBuf::from),
+            bind_addr,
+            max_upload_bytes,
+        })
+    }
+}
+
+fn invalid(key: &'static str, reason: &str) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Secrets are redacted so the config can be logged safely.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &redact_url_password(&self.database_url))
+            .field("meili_url", &self.meili_url)
+            .field(
+                "meili_master_key",
+                &self.meili_master_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("originals_dir", &self.originals_dir)
+            .field("inbox_dir", &self.inbox_dir)
+            .field("bind_addr", &self.bind_addr)
+            .field("max_upload_bytes", &self.max_upload_bytes)
+            .finish()
+    }
+}
+
+/// Replace the password in `scheme://user:password@host/...` with `<redacted>`.
+fn redact_url_password(url: &str) -> String {
+    let Some(scheme_end) = url.find("://").map(|i| i + 3) else {
+        return url.to_owned();
+    };
+    let authority_end = url[scheme_end..]
+        .find(['/', '?'])
+        .map_or(url.len(), |i| scheme_end + i);
+    let Some(at) = url[scheme_end..authority_end]
+        .rfind('@')
+        .map(|i| scheme_end + i)
+    else {
+        return url.to_owned();
+    };
+    match url[scheme_end..at].find(':').map(|i| scheme_end + i) {
+        Some(colon) => format!("{}<redacted>{}", &url[..=colon], &url[at..]),
+        None => url.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const DB: &str = "postgres://app:s3cret@db.example.com:5432/app";
+
+    fn config(vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|key| vars.get(key).cloned())
+    }
+
+    #[test]
+    fn database_url_is_required() {
+        assert_eq!(config(&[]), Err(ConfigError::Missing("DATABASE_URL")));
+        assert_eq!(
+            config(&[("DATABASE_URL", "  ")]),
+            Err(ConfigError::Missing("DATABASE_URL"))
+        );
+    }
+
+    #[test]
+    fn defaults_apply_when_only_database_url_is_set() {
+        let config = config(&[("DATABASE_URL", DB)]).unwrap();
+        assert_eq!(config.database_url, DB);
+        assert_eq!(config.meili_url, "http://127.0.0.1:7700");
+        assert_eq!(config.meili_master_key, None);
+        assert_eq!(config.originals_dir, PathBuf::from("./data/originals"));
+        assert_eq!(config.inbox_dir, None);
+        assert_eq!(config.bind_addr, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(config.max_upload_bytes, 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn every_variable_is_read() {
+        let config = config(&[
+            ("DATABASE_URL", DB),
+            ("MEILI_URL", "https://search.example.com/"),
+            ("MEILI_MASTER_KEY", "key"),
+            ("ORIGINALS_DIR", "/srv/originals"),
+            ("INBOX_DIR", "/srv/inbox"),
+            ("BIND_ADDR", "0.0.0.0:9000"),
+            ("MAX_UPLOAD_BYTES", "1024"),
+        ])
+        .unwrap();
+        assert_eq!(config.meili_url, "https://search.example.com");
+        assert_eq!(config.meili_master_key.as_deref(), Some("key"));
+        assert_eq!(config.originals_dir, PathBuf::from("/srv/originals"));
+        assert_eq!(config.inbox_dir, Some(PathBuf::from("/srv/inbox")));
+        assert_eq!(config.bind_addr, "0.0.0.0:9000".parse().unwrap());
+        assert_eq!(config.max_upload_bytes, 1024);
+    }
+
+    #[test]
+    fn empty_optional_values_count_as_unset() {
+        let config = config(&[
+            ("DATABASE_URL", DB),
+            ("MEILI_MASTER_KEY", ""),
+            ("INBOX_DIR", ""),
+        ])
+        .unwrap();
+        assert_eq!(config.meili_master_key, None);
+        assert_eq!(config.inbox_dir, None);
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        let cases = [
+            ("DATABASE_URL", "mysql://x"),
+            ("MEILI_URL", "localhost:7700"),
+            ("BIND_ADDR", "localhost"),
+            ("MAX_UPLOAD_BYTES", "0"),
+            ("MAX_UPLOAD_BYTES", "-5"),
+            ("MAX_UPLOAD_BYTES", "lots"),
+        ];
+        for (key, value) in cases {
+            let mut vars = vec![("DATABASE_URL", DB)];
+            vars.push((key, value));
+            match config(&vars) {
+                Err(ConfigError::Invalid { key: k, .. }) => assert_eq!(k, key, "{key}={value}"),
+                other => panic!("{key}={value}: expected Invalid, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let config = config(&[("DATABASE_URL", DB), ("MEILI_MASTER_KEY", "topsecret")]).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(!debug.contains("topsecret"), "{debug}");
+        assert!(debug.contains("postgres://app:<redacted>@db.example.com:5432/app"));
+    }
+
+    #[test]
+    fn redaction_leaves_urls_without_password_alone() {
+        for url in [
+            "postgres://db.example.com/app",
+            "postgres://app@db.example.com/app",
+            "postgres://db.example.com/app?user=a@b",
+            "not a url",
+        ] {
+            assert_eq!(redact_url_password(url), url);
+        }
+    }
+}
