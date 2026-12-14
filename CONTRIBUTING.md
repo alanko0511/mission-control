@@ -32,7 +32,8 @@ extractors in `tests/common`); tests needing a real Meilisearch or real
 OCR models are `#[ignore]`d, see the README. `scripts/check-config.sh`
 uses Python 3 with PyYAML, bash and git, and also runs `docker compose
 config`, actionlint and shellcheck when they are installed (CI requires
-all of them).
+all of them, at the versions pinned in `.github/workflows/ci.yml`; use
+the same versions locally so findings match).
 
 ## Conventions
 

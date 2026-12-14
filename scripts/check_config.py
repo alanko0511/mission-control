@@ -196,6 +196,38 @@ def no_secrets_in_scripts(path, workflow):
             )
 
 
+def tool_is_pinned(job, tool):
+    """The config job downloads <tool> at a pinned version and checks its
+    SHA-256 (both in the job's env:), instead of taking the runner's or
+    apt's version."""
+    prefix = tool.upper()
+    env = job.get("env") or {}
+    version = str(env.get(f"{prefix}_VERSION", ""))
+    digest = str(env.get(f"{prefix}_SHA256", ""))
+    check(
+        re.fullmatch(r"\d+\.\d+\.\d+", version) is not None,
+        f"ci.yml config job pins {prefix}_VERSION (x.y.z)",
+    )
+    check(
+        re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+        f"ci.yml config job pins {prefix}_SHA256 (64 hex characters)",
+    )
+    runs = [str(s.get("run", "")) for s in job.get("steps") or []]
+    check(
+        any(
+            f"${{{prefix}_VERSION}}" in r
+            and f"${{{prefix}_SHA256}}" in r
+            and "sha256sum -c" in r
+            for r in runs
+        ),
+        f"ci.yml config job downloads {tool} ${{{prefix}_VERSION}} and verifies ${{{prefix}_SHA256}}",
+    )
+    check(
+        not any(re.search(rf"apt(-get)? install[^\n]*\b{tool}\b", r) for r in runs),
+        f"ci.yml config job does not install {tool} from apt",
+    )
+
+
 def check_ci():
     ci = load(".github/workflows/ci.yml")
     if ci is None:
@@ -219,6 +251,9 @@ def check_ci():
     ):
         check(needle in raw, rule)
     check("on" in ci and "workflow_call" in triggers, "ci.yml can be called by deploy.yml")
+    config = (ci.get("jobs") or {}).get("config") or {}
+    for tool in ("actionlint", "shellcheck"):
+        tool_is_pinned(config, tool)
     uses_are_pinned("ci.yml", ci)
     no_secrets_in_scripts("ci.yml", ci)
 
