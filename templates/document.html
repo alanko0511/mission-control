@@ -26,4 +26,25 @@
   {% if let Some(html) = doc.markdown_html %}<article class="markdown">{{ html|safe }}</article>{% else %}<p>No text extracted.</p>{% endif %}
 </section>
 </div>
+<section class="records">
+  <h2>Linked records</h2>
+  {% if records.is_empty() %}<p>No records link to this document.</p>{% else %}
+  <table>
+    <thead><tr><th>Date</th><th>Kind</th><th class="num">Amount</th><th>Counterparty</th><th>Description</th><th>Account</th><th>Source</th></tr></thead>
+    <tbody>
+    {% for r in records %}
+      <tr>
+        <td>{{ r.occurred_on }}</td>
+        <td>{{ r.kind }}</td>
+        <td class="num">{% if let Some(v) = r.amount %}{{ v }}{% endif %}</td>
+        <td>{% if let Some(v) = r.counterparty %}{{ v }}{% endif %}</td>
+        <td>{% if let Some(v) = r.description %}{{ v }}{% endif %}</td>
+        <td>{% if let Some(v) = r.account %}{{ v }}{% endif %}</td>
+        <td>{{ r.source }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
 {% endblock %}

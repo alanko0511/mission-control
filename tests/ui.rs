@@ -308,3 +308,44 @@ async fn unknown_documents_are_404(db: PgPool) {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[sqlx::test]
+async fn document_page_lists_linked_records(db: PgPool) {
+    let ui = Ui::new(db.clone());
+    let id = ui.add("statement.pdf", b"%PDF-1.4 statement", bill()).await;
+    let records: Vec<mission_control::records::NewRecord> =
+        serde_json::from_value(serde_json::json!([
+            {"kind": "transaction", "external_id": "t-1", "occurred_on": "2026-03-02",
+             "amount": "-12.50", "currency": "CAD", "counterparty": "Example Grocer <b>",
+             "description": "weekly shop", "document_id": id},
+            {"kind": "usage", "external_id": "u-1", "occurred_on": "2026-03-31",
+             "amount": "0.1234", "currency": "CAD", "document_id": id},
+            {"kind": "transaction", "external_id": "other", "occurred_on": "2026-03-03",
+             "counterparty": "Unlinked Shop"}
+        ]))
+        .unwrap();
+    mission_control::records::upsert(&db, ui.harness.index.as_ref(), "bank-bot", records)
+        .await
+        .unwrap();
+
+    let page = ui.get(&format!("/documents/{id}")).await;
+
+    let text = unescape(&page.body);
+    for expected in [
+        "2026-03-02",
+        "transaction",
+        "-12.50 CAD",
+        "Example Grocer <b>",
+        "weekly shop",
+        "usage",
+        "0.1234 CAD",
+    ] {
+        assert!(
+            text.contains(expected),
+            "{expected:?} missing:\n{}",
+            page.body
+        );
+    }
+    assert!(!page.body.contains("Example Grocer <b>"), "escaped");
+    assert!(!text.contains("Unlinked Shop"));
+}

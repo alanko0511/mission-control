@@ -13,6 +13,8 @@ use axum::routing::get;
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::http::original::{self, Disposition};
+use crate::records;
+use crate::search::RecordEntry;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -125,10 +127,52 @@ impl From<Document> for DocumentView {
     }
 }
 
+/// A record linked to the document, prepared for display.
+struct RecordRow {
+    occurred_on: String,
+    kind: String,
+    amount: Option<String>,
+    counterparty: Option<String>,
+    description: Option<String>,
+    account: Option<String>,
+    source: String,
+}
+
+impl From<RecordEntry> for RecordRow {
+    fn from(r: RecordEntry) -> Self {
+        Self {
+            occurred_on: r.occurred_on,
+            kind: r.kind,
+            amount: r.amount.map(|amount| {
+                format!(
+                    "{} {}",
+                    money(amount),
+                    r.currency.as_deref().unwrap_or_default()
+                )
+            }),
+            counterparty: r.counterparty,
+            description: r.description,
+            account: r.account,
+            source: r.source,
+        }
+    }
+}
+
+/// At least two decimals, up to the four Postgres stores: `-12.50`, `0.1234`.
+fn money(amount: f64) -> String {
+    let full = format!("{amount:.4}");
+    let trimmed = full.trim_end_matches('0');
+    match trimmed.split_once('.') {
+        Some((_, fraction)) if fraction.len() < 2 => format!("{amount:.2}"),
+        _ => trimmed.to_owned(),
+    }
+}
+
 #[derive(Template)]
 #[template(path = "document.html")]
 struct DocumentPage {
     doc: DocumentView,
+    records: Vec<RecordRow>,
 }
 
 /// `GET /documents/{id}`
@@ -139,8 +183,10 @@ async fn document_page(
     let document = documents::get(&state.db, id)
         .await?
         .ok_or(UiError::NotFound)?;
+    let records = records::for_document(&state.db, id).await?;
     render(&DocumentPage {
         doc: document.into(),
+        records: records.into_iter().map(RecordRow::from).collect(),
     })
 }
 
