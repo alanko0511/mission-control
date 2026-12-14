@@ -151,8 +151,9 @@ the configuration needs a restart. ort 2.0.0-rc.15 needs **ONNX Runtime
 ### Models and language
 
 Files expected in `OCR_MODELS_DIR`, named as in oar-ocr's model registry so
-they can be fetched under these names (the Docker image will bundle them in
-the packaging phase):
+they can be fetched under these names. The Docker image bundles both sets
+(see [deployment.md](deployment.md#the-image) for the pinned sources and
+checksums):
 
 | `OCR_LANGUAGE` | detection | recognition | dictionary |
 |---|---|---|---|
@@ -191,9 +192,12 @@ scans with JBIG2/JPEG2000 images (hayro has decoders for both).
 1. Multi-page TIFFs: the `image` crate decodes only the first page.
 2. No per-page merging: a PDF with one scanned page is OCR'd entirely,
    also the pages that had a good text layer.
-3. OCR has not run against real models on this build box (no ONNX
-   Runtime or model files here); the OCR path is covered with a fake
-   `Ocr` and by the error-path tests above.
+3. The regular tests cover the OCR path with a fake `Ocr` and the error
+   paths above. Real OCR is the ignored test `real_ocr_reads_a_rendered_page`
+   (`OCR_MODELS_DIR=... ORT_DYLIB_PATH=... cargo test --lib -- --ignored
+   real_ocr`); it passes on x86_64 Linux with ONNX Runtime 1.31.1 and the
+   models the image bundles, for both `en` and `latin`. The arm64 image
+   uses the same versions but has not been run here.
 4. Extraction runs inside the upload request; long OCR jobs make the
    request slow. A background queue (the `ingestion_jobs.queued` state)
    can come later.
@@ -283,6 +287,8 @@ scans with JBIG2/JPEG2000 images (hayro has decoders for both).
 - Partly scanned PDFs: OCR the whole document. Image uploads (JPEG, PNG,
   TIFF) are accepted and OCR'd. English models, with `OCR_LANGUAGE=latin`
   as a cheap alternative. hayro is used for rendering.
-- Open: which ONNX Runtime build and model download the Docker image
-  bundles (packaging phase); whether PP-OCRv6 or larger models are worth
-  their CPU cost on the app host.
+- The Docker image bundles the official ONNX Runtime 1.31.1 CPU build
+  (the version `ort` 2.0.0-rc.15 targets) and the PP-OCRv5 mobile models
+  (`en` and `latin`) from oar-ocr's `v0.3.0` release, all checksum-verified.
+- Open: whether PP-OCRv6 or larger models are worth their CPU cost on the
+  app host.

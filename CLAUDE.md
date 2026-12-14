@@ -8,7 +8,9 @@ watch it go red, make it green with the minimal change, then refactor.
 Work in vertical slices (one test, one implementation). A bug fix starts
 with a test that reproduces it. Code without tests gets tests backfilled
 before new work builds on it; a backfilled test is checked by briefly
-breaking the code and watching it go red.
+breaking the code and watching it go red. For deployment files the test is
+a rule in `scripts/check_config.py` or a case in `scripts/test-deploy.sh`,
+written before the change.
 
 ## Public repo: keep it generic
 
@@ -18,13 +20,16 @@ fixtures, commit messages) describes a generic deployment: "storage host
 placeholder values (`example.com`, `100.x.y.z`, `mc_...` tokens). The
 only personal name is the copyright line in `LICENSE`. Real hostnames,
 IPs, usernames, bot names and secrets live outside the repo; only
-`.env.example` is committed.
+`.env.example` is committed. The one exception is the default image path
+`ghcr.io/alanko0511/mission-control` in `compose.yaml` and the docs;
+workflows use `ghcr.io/${{ github.repository }}`.
 
 ## Checks
 
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres  # role that can CREATE DATABASE
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh; CI runs it with CHECK_CONFIG_STRICT=1
 ```
 
 Integration tests use `#[sqlx::test]` (a throwaway database per test),
@@ -50,3 +55,14 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
   attributes (the CSP forbids them). htmx requests get fragments
   (`HX-Request`), plain requests full pages. Test the UI through the
   router in `tests/ui.rs`.
+
+## Deployment files
+
+`Dockerfile`, `compose.yaml` (production, run with `-f compose.yaml`),
+`compose.override.yaml` (local dev only), `.github/workflows/`,
+`deploy/deploy.sh` (example host command). Their contract (who may deploy,
+what CI may run on the host, ports, secrets, permissions) is in
+`docs/deployment.md` and enforced by `scripts/check_config.py`: change the
+check together with the contract. Keep ports on `${BIND_IP:-127.0.0.1}`,
+secrets as `${VAR:?...}`, `packages: write` on the build job only, and
+host-side actions inside the forced `deploy` command.

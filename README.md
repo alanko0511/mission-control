@@ -11,8 +11,25 @@ them to AI bots through an MCP server and to people through a small web UI.
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
 > (HTTP upload API, web UI, MCP and an optional inbox directory) with local
 > text extraction and OCR, the originals store, search indexing with
-> `reindex`, the MCP server with its five tools and the browsing web UI.
-> Docker packaging is coming next.
+> `reindex`, the MCP server with its five tools, the browsing web UI, and
+> a Docker image, compose stack and CI/CD pipeline.
+
+## Architecture
+
+```
+            private network only (loopback or BIND_IP)
+ people ──► web UI ─┐
+ bots ────► /mcp ───┼─► mission-control (one Rust binary, uid 1000)
+ bots ────► /api ───┘     │  ingest ─► extraction (anydoc, local OCR: ONNX Runtime + PP-OCRv5)
+ inbox dir ───────────────┤
+                          ├─► Postgres 17   source of truth: documents, records, tokens
+                          ├─► Meilisearch   search index, rebuilt from Postgres by `reindex`
+                          └─► documents share on the storage host / NAS (SMB volume)
+                                ├─ originals/   content-addressed original files
+                                └─ db-dumps/    nightly pg_dump (compose `dump` service)
+
+ GitHub: push to main ─► CI ─► image on GHCR ─► ssh "deploy <sha>" ─► app host pulls and restarts
+```
 
 ## How ingestion works
 
@@ -102,6 +119,15 @@ Hardening of the UI:
   pass the original `Host` header through. Requests without these headers
   (curl, scripts) are not browser form posts and are accepted.
 
+Deployment hardening: the containers publish nothing on `0.0.0.0`
+(only the app, on `BIND_IP`; Postgres and Meilisearch not at all), the
+app runs as uid 1000 with a read-only root filesystem, no capabilities
+and `no-new-privileges`, and compose refuses to start without its
+secrets. CI deploys only from `main`, through the `production`
+environment's secrets, and its SSH key can only run the deploy command,
+which refuses any commit not on `origin/main`. See
+[docs/deployment.md](docs/deployment.md).
+
 The bot API (`/api/...`) and the MCP endpoint (`/mcp`) require a per-bot
 bearer token with the right scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
 Extraction and OCR run locally: document contents are never sent to an
@@ -111,6 +137,23 @@ never connect the app as a Postgres superuser (see
 [docs/mcp.md](docs/mcp.md#query-read)).
 
 ## Quick start (development)
+
+### With Docker
+
+```sh
+cp .env.example .env     # placeholders are fine locally; .env is git-ignored
+mkdir -p data/share      # stands in for the documents share; writable by uid 1000
+docker compose up --build
+```
+
+`docker compose` loads `compose.override.yaml` automatically: it builds the
+image from the checkout, uses `./data/share` instead of the SMB volume and
+publishes the app on `127.0.0.1:8080` (Meilisearch on `127.0.0.1:7700`).
+OCR works out of the box: the image bundles ONNX Runtime and the models.
+Run commands inside the container, for example
+`docker compose exec app mission-control create-token --name example-bot --scope read`.
+
+### With cargo
 
 Requirements: Rust (stable, 1.95+), Postgres 15+ and Meilisearch. OCR is
 optional: ONNX Runtime 1.17+ as a shared library plus the model files (see
@@ -136,6 +179,7 @@ curl -H "Authorization: Bearer $TOKEN" -F file=@statement.pdf \
 | `reindex` | apply index settings and rebuild the search indexes from Postgres |
 | `create-token --name N [--scope read\|write]...` | print a new bot token once; only its SHA-256 is stored |
 | `revoke-token --name N` | revoke the bot's active token |
+| `healthcheck` | exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200 (the container health check; needs no other settings) |
 
 ## Bot API
 
@@ -183,7 +227,11 @@ the error "OCR models not configured". To enable it:
 2. Put the model files in `OCR_MODELS_DIR`: `pp-ocrv5_mobile_det.onnx`,
    `en_pp-ocrv5_mobile_rec.onnx` and `ppocrv5_en_dict.txt` (for
    `OCR_LANGUAGE=latin`: `latin_pp-ocrv5_mobile_rec.onnx` and
-   `ppocrv5_latin_dict.txt`). The Docker image will bundle these.
+   `ppocrv5_latin_dict.txt`).
+
+The Docker image bundles ONNX Runtime 1.31.1 and both model sets
+(checksum-verified at build time) and sets `OCR_MODELS_DIR` and
+`ORT_DYLIB_PATH`, so OCR needs no setup there.
 
 ## Configuration
 
@@ -210,6 +258,45 @@ the error "OCR models not configured". To enable it:
 | `ORT_DYLIB_PATH` | `libonnxruntime.so` on the library path | ONNX Runtime shared library |
 | `RUST_LOG` | `info` | log filter |
 
+Docker Compose settings (`compose.yaml`; in the host env file passed with
+`--env-file`, or `.env` locally). In the container, compose sets
+`DATABASE_URL`, `MEILI_URL` and `ORIGINALS_DIR=/data/share/originals`
+itself and passes the app settings above through.
+
+| variable | default | notes |
+|---|---|---|
+| `POSTGRES_PASSWORD` | (required) | password of the `mission_control` Postgres role; URL-safe characters |
+| `MEILI_MASTER_KEY` | (required) | also given to Meilisearch, at least 16 bytes |
+| `MC_SMB_HOST` | (required) | storage host / NAS, e.g. `nas.example.com` |
+| `MC_SMB_SHARE` | (required) | documents share, e.g. `documents` |
+| `MC_SMB_USER`, `MC_SMB_PASS` | (required) | SMB account for the share |
+| `BIND_IP` | `127.0.0.1` | address the app port is published on (the host's private address, e.g. `100.x.y.z`); never `0.0.0.0` |
+| `MC_PORT` | `8080` | published app port |
+| `MC_IMAGE` | `ghcr.io/alanko0511/mission-control` | image to run |
+| `MC_IMAGE_TAG` | `main` | image tag; the deploy command sets it to the commit sha |
+| `MC_DUMP_KEEP_DAYS` | `14` | days of dumps kept in `db-dumps/` |
+
+## Deployment
+
+CI (`.github/workflows/ci.yml`) checks formatting, clippy, build, tests
+and the deployment files on every push and pull request. On `main`,
+`.github/workflows/deploy.yml` builds the arm64 image, pushes
+`ghcr.io/<owner>/<repo>:<sha>` and `:main`, joins the private network
+with Tailscale and runs `ssh <deploy user>@<app host> "deploy <sha>"`.
+On the app host that key may only run a forced command
+([`deploy/deploy.sh`](deploy/deploy.sh), an example), which accepts:
+
+| command | what it does |
+|---|---|
+| `deploy <sha>` | the full 40-character commit sha, which must be on `origin/main`: check out that commit's `compose.yaml`, pull its image, restart, wait for the health check, roll back to the previous commit if it fails |
+| `status` | the deployed commit and `docker compose ps` |
+| `logs` | the last 200 lines of the app's logs |
+
+so `ssh deploy@app-host.example.com status` and `... logs` work for the
+operator too. Migrations run when the app starts. The host only pulls
+images and never builds. Setup of the host, GitHub, GHCR and Tailscale,
+the secrets, backups and rollback: [docs/deployment.md](docs/deployment.md).
+
 ## Tests
 
 The integration tests need a Postgres role that can create databases. Each
@@ -228,11 +315,27 @@ afterwards) and is ignored by default:
 MEILI_URL=http://127.0.0.1:7700 cargo test --test meili -- --ignored
 ```
 
+Real OCR (ONNX Runtime plus the models, as bundled in the image) is
+another ignored test:
+
+```sh
+OCR_MODELS_DIR=/path/to/models ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+  cargo test --lib -- --ignored real_ocr
+```
+
+The deployment files have their own checks: `scripts/check-config.sh`
+runs policy checks on the compose files, workflows and Dockerfile,
+`docker compose config`, actionlint and shellcheck (each skipped with a
+notice if not installed; CI installs them and runs it strictly) and the
+`deploy/deploy.sh` tests (`scripts/test-deploy.sh`, needs bash and git).
+
 ## Documentation
 
 - [docs/data-model.md](docs/data-model.md): database schema (proposal)
 - [docs/extraction.md](docs/extraction.md): extraction pipeline and library research
 - [docs/mcp.md](docs/mcp.md): MCP endpoint, tools and their schemas, client setup
+- [docs/deployment.md](docs/deployment.md): image, compose, CI/CD, app host setup, backups, rollback
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to work on the code (test-first)
 
 ## License
 
