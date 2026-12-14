@@ -75,14 +75,16 @@ checked_out() { git -C "$WORK/case/checkout" rev-parse HEAD; }
 
 # --- assertions ----------------------------------------------------------------
 
+# Each test runs in its own subshell (test_case), so a failed assertion ends
+# the test there: a later passing assertion cannot hide it.
 fail() {
   echo "  FAIL: $*"
   echo "  --- output:"; sed 's/^/  | /' "$WORK/case/out" 2>/dev/null || true
   echo "  --- docker calls:"; calls | sed 's/^/  | /'
-  return 1
+  exit 1
 }
-expect_status() { # expected actual
-  [[ $2 == "$1" ]] || fail "exit status $2, expected $1"
+expect_status() { # expected actual [context]
+  [[ $2 == "$1" ]] || fail "exit status $2, expected $1${3:+ $3}"
 }
 expect_contains() { # haystack needle
   [[ $1 == *"$2"* ]] || fail "expected to find: $2"
@@ -113,7 +115,7 @@ rejects_anything_but_the_three_commands() {
   local cmd status
   for cmd in "${bad[@]}"; do
     status=0; run SSH_ORIGINAL_COMMAND="$cmd" "$DEPLOY" || status=$?
-    expect_status 2 "$status" || { echo "  for: ${cmd@Q}"; return 1; }
+    expect_status 2 "$status" "for: ${cmd@Q}"
   done
   [[ -z $(calls) ]] || fail "docker must not run for a rejected command"
 }
