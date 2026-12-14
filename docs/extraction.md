@@ -7,31 +7,51 @@ phases. Re-check this file when bumping versions.
 
 | crate | version checked | licence | MSRV | used now |
 |---|---|---|---|---|
-| `anydoc` | 0.2.5 | MIT | 1.88 | no (extraction phase) |
-| `oar-ocr` | 0.11.2 | Apache-2.0 | **1.95** | no (extraction phase) |
+| `anydoc` | 0.2.5 | MIT | 1.88 | yes (extraction) |
+| `oar-ocr` | 0.11.2 | Apache-2.0 | **1.95** | yes (OCR) |
+| `ort` | 2.0.0-rc.15 | MIT OR Apache-2.0 | | yes (pinned by oar-ocr; features only) |
+| `hayro` | 0.9.0 | MIT OR Apache-2.0 | 1.92 | yes (PDF rendering for OCR) |
 | `rmcp` | 3.13.0 | Apache-2.0 | 1.88 | no (MCP phase) |
 | `axum` | 0.8.9 | MIT | 1.80 | yes |
-| `sqlx` | 0.9.1 | MIT OR Apache-2.0 | **1.94** | yes |
-| `meilisearch-sdk` | 0.33.0 | MIT | not declared | yes (health check only) |
+| `sqlx` | 0.9.1 | MIT OR Apache-2.0 | 1.94 | yes |
+| `meilisearch-sdk` | 0.33.0 | MIT | not declared | yes |
 | `askama` | 0.16.1 | MIT OR Apache-2.0 | 1.88 | no (UI phase) |
 
-The crate's `rust-version` is currently 1.94 (sqlx). It goes up to 1.95 when
-`oar-ocr` is added.
+The crate's `rust-version` is 1.95, set by `oar-ocr`.
 
-## Extraction pipeline (planned)
+## Extraction pipeline
+
+Code: `src/extract/` (`Extractor` trait, `LocalExtractor`, `ocr.rs`,
+`pdf.rs`). Called by `src/ingest.rs` inside `spawn_blocking`, at most two
+extractions at a time.
 
 ```
-upload bytes ──► anydoc::to_markdown_bytes ──► Ok(markdown)          → method = anydoc
-                         │
-                         ├─ Err(NeedsOcr { pages, page_count })      → rasterize PDF pages
-                         │                                             → oar-ocr → method = ocr
-                         ├─ Err(Unsupported) for image uploads       → oar-ocr directly (open question)
-                         └─ Err(other)                               → status = failed / unsupported
+bytes + filename ──► FileKind::detect (magic bytes, then extension)
+   │
+   ├─ Image (JPEG/PNG/TIFF) ───────────────► OCR the image            → method = ocr
+   ├─ Document(format) ─► anydoc::to_markdown_bytes
+   │       ├─ Ok(markdown)                                             → method = anydoc
+   │       ├─ PDF + Err(NeedsOcr | Unsupported "no extractable text")
+   │       │        └─► hayro renders every page ─► OCR page by page   → method = ocr
+   │       ├─ Err(Unsupported)                                         → status = unsupported
+   │       └─ Err(Encrypted | Malformed | ...)                         → status = failed
+   └─ Unknown ─────────────────────────────────────────────────────────► status = unsupported
 ```
 
-Extraction sits behind an `Extractor` trait, so tests can use a fake and a
-gap in either crate stays in one module. Both crates are synchronous and
-CPU-bound, so they run in `tokio::task::spawn_blocking`.
+- **Whole-document OCR.** When a PDF returns `NeedsOcr` (even for one page)
+  every page is OCR'd (owner decision: keep it simple). OCR output is one
+  section per page, each starting with `<!-- page N -->`.
+- **PDFs with no text layer at all** come back from anydoc as
+  `Unsupported("PDF has no extractable text ...")` rather than `NeedsOcr`
+  (seen with an image-only page whose classification is `ImageBased`), so
+  that case also goes to OCR.
+- Failures never fail the upload: the document is stored with
+  `extraction_status` `failed` or `unsupported` and the reason in
+  `extraction_error`.
+- Tests: `tests/common/pdf.rs` builds tiny PDFs in code (a Helvetica text
+  page, a vector box, an image-only "scan"), so no real documents are
+  committed. anydoc runs for real in unit tests and in
+  `tests/ingest.rs::anydoc_end_to_end`; OCR is faked.
 
 ## anydoc 0.2.5 (firecrawl/anydoc)
 
@@ -62,11 +82,10 @@ pub enum ConvertError {
 impl ConvertError { pub fn code(&self) -> &'static str } // "needsOcr", "encrypted", ...
 ```
 
-We will call it like this: `Format::from_bytes(&bytes).or_else(|| Format::from_extension(ext))`,
-then `to_markdown_bytes(&bytes, format)`. The extension fallback is needed for CSV.
-`ConvertError` is `#[non_exhaustive]`, so matches need a catch-all arm.
-anydoc logs recoveries through the `log` facade; `tracing-subscriber`'s
-`tracing-log` bridge picks them up.
+Used as `Format::from_bytes(&bytes).or_else(|| Format::from_extension(ext))`,
+then `to_markdown_bytes(&bytes, format)`. `Format` is exhaustive;
+`ConvertError` is `#[non_exhaustive]`, hence a catch-all arm. anydoc logs
+recoveries through the `log` facade.
 
 ### How we guarantee anydoc stays local
 
@@ -75,70 +94,109 @@ anydoc logs recoveries through the `log` facade; `tracing-subscriber`'s
   calls." The hosted Firecrawl Parse OCR (`--ocr hosted`, `ocr: 'hosted'`,
   `FIRECRAWL_API_KEY`) exists only in the CLI, Node and Python bindings,
   which this project does not use.
-- Its dependency tree has no network code. Running
-  `cargo tree -e normal` on a crate that depends only on `anydoc 0.2.5`
-  turns up no `reqwest`, `hyper`, `ureq`, `curl` or other HTTP or TLS crate.
-  The direct dependencies are `cfb`, `csv`, `encoding_rs`, `flate2`, `log`,
-  `pdf-inspector` (default features empty; its only optional feature is
-  `pyo3`), `quick-xml` and `zip`.
-- Planned CI guard for when anydoc is added: fail the build if
-  `cargo tree -p anydoc -e normal` ever shows an HTTP client.
-
-### Gaps
-
-1. **`NeedsOcr` returns nothing for the document.** It lists the affected
-   pages, but you get no Markdown for the pages that did have a text layer.
-   Simplest fix: OCR every page of a PDF that returns `NeedsOcr`. Better
-   (open question): take text pages from `pdf-inspector` (anydoc's own
-   dependency) and OCR only the listed pages.
-2. **No image formats.** A JPEG or PNG scan returns `Unsupported`, so image
-   uploads have to go straight to OCR.
+- Its dependency tree has no network code (direct dependencies: `cfb`,
+  `csv`, `encoding_rs`, `flate2`, `log`, `pdf-inspector` without features,
+  `quick-xml`, `zip`).
+- The whole build has no `ureq` at all (`cargo tree -e normal,build -i ureq`
+  finds nothing); the only HTTP client is `reqwest`, used by
+  `meilisearch-sdk`. A CI guard for this is planned with the CI phase.
 
 ## oar-ocr 0.11.2 (PaddleOCR models through ONNX Runtime)
 
-API (`src/lib.rs`, `src/oarocr/ocr.rs`, `src/oarocr/result.rs`):
+API used (`src/oarocr/ocr.rs`, `src/oarocr/result.rs`):
 
 ```rust
-use oar_ocr::oarocr::{OAROCRBuilder, OAROCR, OAROCRResult};
-use oar_ocr::utils::load_image;
+use oar_ocr::oarocr::{OAROCRBuilder, OAROCR};
 
-let ocr: OAROCR = OAROCRBuilder::new(det_model, rec_model, dict_path) // impl Into<ModelSource> (path or bytes), impl Into<PathBuf>
-    .with_document_image_orientation_classification(doc_orient_model)  // optional
-    .with_text_line_orientation_classification(line_orient_model)      // optional
+let ocr: OAROCR = OAROCRBuilder::new(det_model, rec_model, dict_path) // impl Into<ModelSource>, impl Into<ModelSource>, impl Into<PathBuf>
     .build()?;                                                         // Result<OAROCR, OCRError>
-// Preset alternative: OAROCRBuilder::pp_ocrv6(PpOcrV6Size::Small); without
-// `auto-download` the model names resolve as local paths.
-
-let pages: Vec<OAROCRResult> = ocr.predict(vec![image::RgbImage, ...])?;
-// Or predict_with_rows(images) -> Vec<OAROCRPageWithRows { page, row_ids }>;
-// then page.text_by_rows(&row_ids) gives text joined in reading order
-// (spaces within a row, newlines between rows). That is what we will store.
-// OAROCRResult { text_regions: Vec<TextRegion>, orientation_angle, .. }; all_text(), concatenated_text(sep)
+let pages = ocr.predict_with_rows(vec![image::RgbImage])?;            // Vec<OAROCRPageWithRows { page, row_ids }>
+let text = pages[0].page.text_by_rows(&pages[0].row_ids)?;            // spaces within a row, newlines between rows
 ```
 
-Cargo features (oar-ocr forwards them to `oar-ocr-core`):
+### Cargo features: no download at build time or run time
 
-| feature | default | effect | our choice |
+```toml
+oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+```
+
+- oar-ocr's default `download-binaries` makes the `ort-sys` **build
+  script** download an ONNX Runtime build. It is off, so `cargo build`
+  needs nothing but crates.io.
+- `ort` is a direct dependency only to turn on **`load-dynamic`** (Cargo
+  unifies features with oar-ocr's own `ort` dependency): ONNX Runtime is
+  a shared library loaded at run time. The binary starts without it.
+- `auto-download` (runtime model download from ModelScope) is never
+  enabled. Model files come from `OCR_MODELS_DIR`.
+- Execution providers (`cuda`, `coreml`, ...) are off: CPU only.
+
+### Lazy initialization and errors
+
+`OarOcr` (`src/extract/ocr.rs`) loads nothing at startup. The first page
+that needs OCR:
+
+1. no `OCR_MODELS_DIR` → `OCR models not configured (set OCR_MODELS_DIR)`;
+2. any model file missing → `OCR is unavailable: model files not found: ...`;
+3. `ort::init_from(ORT_DYLIB_PATH or "libonnxruntime.so")` loads the
+   library explicitly. Without this call, `ort` loads it lazily and
+   **panics** if it is missing; with it, a missing or too old library is
+   an error (`cannot load ONNX Runtime (set ORT_DYLIB_PATH)`).
+4. `OAROCRBuilder::new(...).build()`.
+
+The result (engine or error) is cached for the life of the process: fixing
+the configuration needs a restart. ort 2.0.0-rc.15 needs **ONNX Runtime
+1.17 or newer** (`ORT_API_VERSION` 17; it rejects older libraries at load).
+
+### Models and language
+
+Files expected in `OCR_MODELS_DIR`, named as in oar-ocr's model registry so
+they can be fetched under these names (the Docker image will bundle them in
+the packaging phase):
+
+| `OCR_LANGUAGE` | detection | recognition | dictionary |
 |---|---|---|---|
-| `download-binaries` | yes | the `ort-sys` **build script** downloads an ONNX Runtime build (`ureq` is a build-dependency). No network at runtime. | keep for local dev; the Docker build may use `ORT_LIB_LOCATION` with `default-features = false` instead (decide in the packaging phase) |
-| `simd` | yes | SIMD preprocessing | keep |
-| `auto-download` | no | **runtime** model download from ModelScope (`ureq`, `dirs`) | **never enable**: documents stay local and model files come from a configured directory |
-| `cuda`, `coreml`, `directml`, `openvino`, `tensorrt`, `webgpu` | no | execution providers | off (CPU) |
+| `en` (default) | `pp-ocrv5_mobile_det.onnx` | `en_pp-ocrv5_mobile_rec.onnx` | `ppocrv5_en_dict.txt` |
+| `latin` | `pp-ocrv5_mobile_det.onnx` | `latin_pp-ocrv5_mobile_rec.onnx` | `ppocrv5_latin_dict.txt` |
+
+Orientation and rectification models are not used yet.
+
+## hayro 0.9.0 (PDF rendering for OCR)
+
+Pure Rust, MIT OR Apache-2.0, default features `embed-fonts` and
+`embed-cmaps` (the 14 standard fonts and CMaps are compiled in, so
+unembedded Helvetica renders). It is what oar-ocr's own examples use.
+
+```rust
+let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes.to_vec()))?;  // Err(LoadPdfError::{Decryption, Invalid})
+let cache = hayro::RenderCache::new();
+for page in pdf.pages().iter() {
+    let pixmap = hayro::render(page, &cache, &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings { x_scale: 2.0, y_scale: 2.0, bg_color: WHITE });
+    // pixmap.data_as_u8_slice() is RGBA8; width()/height() are u16
+}
+```
+
+Evaluation: in `src/extract/pdf.rs` tests it renders vector fills, images
+and text at the expected size (200 x 100 pt at 2x is 400 x 200 px) with an
+opaque white background (the default background is transparent, which
+OCR would see as black). Pages are rendered at 144 dpi, scaled down so no
+side exceeds 8000 px (hayro sizes pixmaps with `u16`), one page at a
+time to bound memory. Not yet checked: rendering quality on real-world
+scans with JBIG2/JPEG2000 images (hayro has decoders for both).
 
 ### Gaps
 
-1. **oar-ocr reads images, not PDFs.** Scanned PDF pages need rasterizing
-   first. oar-ocr's own examples use `hayro`, a pure-Rust PDF renderer that
-   is one of its dev-dependencies. We have not evaluated it yet; check its
-   version, licence and output quality before adopting it.
-2. **Models are not bundled.** You need a detection model, a recognition
-   model and a character dictionary, plus optional orientation models.
-   Planned: an `OCR_MODEL_DIR` setting. The Dockerfile either copies the
-   models in at build time or mounts them as a volume, and the image build
-   must still succeed if the models cannot be downloaded (packaging phase).
-3. If the models are missing at startup, OCR is marked unavailable and
-   documents that need it are saved with `extraction_status = 'failed'` and
-   a clear error, instead of crashing the server.
+1. Multi-page TIFFs: the `image` crate decodes only the first page.
+2. No per-page merging: a PDF with one scanned page is OCR'd entirely,
+   also the pages that had a good text layer.
+3. OCR has not run against real models on this build box (no ONNX
+   Runtime or model files here); the OCR path is covered with a fake
+   `Ocr` and by the error-path tests above.
+4. Extraction runs inside the upload request; long OCR jobs make the
+   request slow. A background queue (the `ingestion_jobs.queued` state)
+   can come later.
 
 ## rmcp 3.13.0 (official MCP Rust SDK)
 
@@ -171,8 +229,9 @@ Cargo features (oar-ocr forwards them to `oar-ocr-core`):
 ## sqlx 0.9.1
 
 - Features used: `default-features = false`, `runtime-tokio`,
-  `tls-rustls-ring-webpki`, `postgres`, `macros`, `migrate`. Later phases add
-  `json`, `chrono` (or `time`) and a decimal type for `numeric` amounts.
+  `tls-rustls-ring-webpki`, `postgres`, `macros`, `migrate`, `json`,
+  `chrono`. `numeric` amounts are read as `float8` for the search index
+  only; a decimal type comes with `add_records`.
 - `static MIGRATOR: Migrator = sqlx::migrate!();` embeds `./migrations`.
   `MIGRATOR.run(&pool)` takes an advisory lock, so concurrent runs are safe.
   `build.rs` tells cargo to rebuild when migrations change.
@@ -192,14 +251,20 @@ Cargo features (oar-ocr forwards them to `oar-ocr-core`):
   `tls` is reqwest with rustls. The default `jwt_aws_lc_rs` would build
   aws-lc (C/cmake), so we use the pure-Rust JWT backend.
   `jsonwebtoken` is always a dependency (tenant tokens).
-- Used now: `Client::new(url, Option<key>) -> Result<Client, Error>` and
-  `client.is_healthy().await` (for `/readyz`).
-- Later: `client.index(uid)`; `add_or_replace(&docs, Some("id"))`;
-  `delete_document(id)`; `set_filterable_attributes` and
-  `set_sortable_attributes`; `index.search().with_query(q).with_filter(f).with_limit(n).execute::<T>()`;
-  `task.wait_for_completion(&client, None, timeout)`. **The default timeout
-  is 5 s**, so a reindex has to pass a longer one, and a failed task still
-  returns `Ok(Task::Failed)`.
+- Used (`src/search/meili.rs`): `Client::new(url, Option<key>)`,
+  `client.is_healthy()`, `client.create_index(uid, Some("id"))`,
+  `index.set_settings(&Settings::new().with_searchable_attributes(..)
+  .with_filterable_attributes(..).with_sortable_attributes(..))`,
+  `index.add_or_replace(&entries, Some("id"))`,
+  `index.delete_all_documents()`, and
+  `task_info.wait_for_completion(&client, Some(interval), Some(timeout))`.
+  **The default timeout is 5 s**, so we pass 300 s, and a failed task still
+  returns `Ok(Task::Failed)`, which we turn into an error.
+- Meilisearch range filters and sorting need numbers, so dates are
+  indexed twice: `doc_date` (`YYYY-MM-DD`, display) and `doc_date_ts`
+  (Unix seconds, filter/sort); likewise `occurred_on_ts`.
+- Later (MCP `search`): `index.search().with_query(q).with_filter(f).with_limit(n).execute::<T>()`
+  (used in the ignored `tests/meili.rs`).
 
 ## askama 0.16.1 and axum 0.8.9
 
@@ -213,12 +278,11 @@ Cargo features (oar-ocr forwards them to `oar-ocr-core`):
   `Multipart` needs the `multipart` feature.
   `axum::serve(listener, router).with_graceful_shutdown(signal)`.
 
-## Open questions
+## Decisions (from the owner) and open questions
 
-- Should partial-`NeedsOcr` PDFs get per-page merging (pdf-inspector text
-  plus OCR pages), or is OCRing the whole document good enough?
-- Should image uploads (JPEG/PNG/TIFF scans) be accepted and OCR'd?
-- Which OCR models (PP-OCRv5 or v6, which size), and which scripts or
-  languages need recognition dictionaries?
-- Is `hayro` good enough for rasterizing scans, or do we need another
-  renderer (pdfium bindings are a C dependency)?
+- Partly scanned PDFs: OCR the whole document. Image uploads (JPEG, PNG,
+  TIFF) are accepted and OCR'd. English models, with `OCR_LANGUAGE=latin`
+  as a cheap alternative. hayro is used for rendering.
+- Open: which ONNX Runtime build and model download the Docker image
+  bundles (packaging phase); whether PP-OCRv6 or larger models are worth
+  their CPU cost on the app host.

@@ -8,8 +8,21 @@ usage, orders, ...) in Postgres, indexes them into Meilisearch, and exposes
 them to AI bots through an MCP server and to people through a small web UI.
 
 > **Status: early development.** What works today: configuration, database
-> migrations, `/healthz` and `/readyz`, and bot token creation. Ingestion,
-> extraction, search, the MCP tools and the web UI are coming next.
+> migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
+> (HTTP upload API and an optional inbox directory) with local text
+> extraction and OCR, the originals store, and search indexing with
+> `reindex`. The MCP tools and the web UI are coming next.
+
+## How ingestion works
+
+```
+HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>.<ext>)
+inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, OCR fallback (local only)
+(MCP, later)─┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
+                                                 └─► Meilisearch index (rebuildable with `reindex`)
+```
+
+Extraction details, crate versions and known gaps: [docs/extraction.md](docs/extraction.md).
 
 ## Security
 
@@ -17,17 +30,26 @@ The web UI has **no login**. Only expose it on a private network, or put it
 behind a reverse proxy that handles authentication. The default bind address
 is loopback (`127.0.0.1:8080`).
 
+The bot API (`/api/...`) requires a per-bot bearer token with the right
+scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
+Extraction and OCR run locally: document contents are never sent to an
+outside service.
+
 ## Quick start (development)
 
-Requirements: Rust (stable, 1.94+), Postgres 15+, and Meilisearch (needed only
-for `/readyz` today).
+Requirements: Rust (stable, 1.95+), Postgres 15+ and Meilisearch. OCR is
+optional: ONNX Runtime 1.17+ as a shared library plus the model files (see
+[OCR](#ocr)). Building downloads nothing beyond crates.
 
 ```sh
 cp .env.example .env               # adjust values; .env is git-ignored
 set -a; . ./.env; set +a
 cargo run -- migrate               # apply database migrations
 cargo run -- serve                 # also migrates on startup
-cargo run -- create-token --name example-bot --scope read --scope write
+TOKEN=$(cargo run -q -- create-token --name example-bot --scope read --scope write)
+curl -H "Authorization: Bearer $TOKEN" -F file=@statement.pdf \
+     -F correspondent="Example Bank" -F doc_type=statement -F doc_date=2026-01-31 \
+     http://127.0.0.1:8080/api/documents
 ```
 
 ## Commands
@@ -36,8 +58,57 @@ cargo run -- create-token --name example-bot --scope read --scope write
 |---|---|
 | `serve` | apply migrations, then serve HTTP on `BIND_ADDR` |
 | `migrate` | apply pending migrations and exit |
-| `reindex` | rebuild the search index from Postgres (not implemented yet) |
+| `reindex` | apply index settings and rebuild the search indexes from Postgres |
 | `create-token --name N [--scope read\|write]...` | print a new bot token once; only its SHA-256 is stored |
+| `revoke-token --name N` | revoke the bot's active token |
+
+## Bot API
+
+Every `/api` request needs `Authorization: Bearer <token>`. A missing,
+unknown or revoked token gets 401; a token without the needed scope 403.
+Errors are JSON: `{"error": "..."}`.
+
+| method and path | scope | what it does |
+|---|---|---|
+| `POST /api/documents` | write | multipart upload, see below. 201 with `{document, duplicate: false, job_id}`; 200 with `duplicate: true` if the same bytes were already stored (existing document returned, new metadata ignored) |
+| `GET /api/documents/{id}` | read | metadata, extraction status and Markdown |
+| `GET /api/documents/{id}/original` | read | the original file |
+
+Upload fields: `file` (required, one per request), and optional `title`,
+`correspondent`, `doc_type`, `doc_date` (`YYYY-MM-DD`), `owner` (person
+name; created if new), `amounts` (JSON array of
+`{"label": "total", "amount": "42.50", "currency": "CAD"}`, amounts as
+decimal strings), `tags` (repeat the field or separate with commas) and
+`source_bot` (stored as the document's `source`; defaults to the token's
+bot name, which is always kept as `extra.uploaded_by`). Unknown fields are
+rejected. Files up to `MAX_UPLOAD_BYTES`; larger requests get 413.
+
+Extraction runs during the request. If it fails (unsupported type, OCR not
+configured, ...) the document is still stored, with `extraction_status`
+`failed` or `unsupported` and the reason in `extraction_error`.
+
+## Inbox directory
+
+With `INBOX_DIR` set, `serve` scans it every `INBOX_POLL_SECS`. A file is
+ingested once its size and modification time are unchanged between two
+scans (so files still being copied are left alone), then moved to
+`processed/` (also duplicates), or to `failed/` with a `<name>.error.txt`
+explaining why. Hidden files and subdirectories are ignored. Inbox
+documents have `source = inbox` and no metadata.
+
+## OCR
+
+Scanned PDFs and JPEG/PNG/TIFF images are OCR'd locally with oar-ocr
+(PaddleOCR models on ONNX Runtime). Nothing is loaded at startup; without
+OCR the server runs normally and documents that need it are stored with
+the error "OCR models not configured". To enable it:
+
+1. Install ONNX Runtime 1.17+ (`libonnxruntime.so`) and point
+   `ORT_DYLIB_PATH` at it (or put it on the library path).
+2. Put the model files in `OCR_MODELS_DIR`: `pp-ocrv5_mobile_det.onnx`,
+   `en_pp-ocrv5_mobile_rec.onnx` and `ppocrv5_en_dict.txt` (for
+   `OCR_LANGUAGE=latin`: `latin_pp-ocrv5_mobile_rec.onnx` and
+   `ppocrv5_latin_dict.txt`). The Docker image will bundle these.
 
 ## Configuration
 
@@ -48,8 +119,12 @@ cargo run -- create-token --name example-bot --scope read --scope write
 | `MEILI_MASTER_KEY` | unset | |
 | `ORIGINALS_DIR` | `./data/originals` | where the original files are stored |
 | `INBOX_DIR` | unset | optional watched inbox |
+| `INBOX_POLL_SECS` | `30` | inbox scan interval |
 | `BIND_ADDR` | `127.0.0.1:8080` | |
-| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | |
+| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | uploads and inbox files |
+| `OCR_MODELS_DIR` | unset | OCR model directory; unset disables OCR |
+| `OCR_LANGUAGE` | `en` | `en` or `latin` |
+| `ORT_DYLIB_PATH` | `libonnxruntime.so` on the library path | ONNX Runtime shared library |
 | `RUST_LOG` | `info` | log filter |
 
 ## Tests
@@ -60,6 +135,14 @@ test gets its own throwaway database.
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Search and OCR are faked in the tests, and test PDFs are generated in code.
+One test runs against a real Meilisearch (random index prefix, removed
+afterwards) and is ignored by default:
+
+```sh
+MEILI_URL=http://127.0.0.1:7700 cargo test --test meili -- --ignored
 ```
 
 ## Documentation

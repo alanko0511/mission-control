@@ -51,8 +51,16 @@ One row per distinct original file.
 | `markdown` | extracted text (NULL until extraction succeeds). |
 | `extraction_method` | `anydoc`, `ocr` or `none`. |
 | `extraction_status` | `pending`, `succeeded`, `failed`, `unsupported`; `extraction_error` holds the reason. |
-| `source` | who supplied it: bot token name, `ui` or `inbox`. |
-| `extra` | jsonb object for anything else. |
+| `source` | who supplied it: the bot token name (or the upload's `source_bot` field), `ui` or `inbox`. |
+| `extra` | jsonb object for anything else. HTTP uploads record the authenticated token name as `uploaded_by`. |
+
+Ingestion notes:
+
+- Uploading bytes that already exist returns the existing document; the
+  new metadata is ignored (no merge).
+- `owner` is given as a person name and created in `people` when it does
+  not exist yet.
+- `title` is only set when supplied; nothing is guessed from the content.
 
 ### `records`
 Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}`.
@@ -79,6 +87,28 @@ hashing needed). `scopes ⊆ {read, write}`, non-empty. At most one
 One row per ingestion attempt (HTTP upload, MCP `upload_document`, inbox
 file): `status ∈ {queued, running, succeeded, failed}`, `error` (required
 when failed), `attempts`, timing columns and an optional `document_id`.
+
+Lifecycle today: ingestion runs inline, so a job is inserted as `running`
+(`started_at`, `attempts = 1`) after the metadata validates, then becomes
+`succeeded` with the `document_id` (also for duplicates, pointing at the
+existing document) or `failed` with the error (storage or database
+failures). A failed *extraction* still counts as a succeeded job: the
+document exists, and its `extraction_status` says what went wrong.
+`queued` is reserved for a future background queue. Requests rejected
+during validation (empty file, bad amounts) create no job.
+
+## Search index (Meilisearch)
+
+Derived from Postgres by `src/search/` and rebuilt by `reindex`.
+
+| index | searchable | filterable | sortable |
+|---|---|---|---|
+| `documents` | title, correspondent, doc_type, tags, original_filename, markdown | doc_type, correspondent, owner, tags, source, mime, extraction_status, doc_date_ts, created_at_ts | doc_date_ts, created_at_ts |
+| `records` | description, counterparty, account, kind, source, external_id | kind, source, currency, account_id, document_id, occurred_on_ts, amount | occurred_on_ts, amount |
+
+Dates are indexed as `YYYY-MM-DD` strings and as Unix-second `*_ts`
+numbers (Meilisearch filters ranges and sorts only on numbers). Record
+amounts are floats in the index; Postgres keeps the exact decimal.
 
 ## Deliberately not (yet) included
 
