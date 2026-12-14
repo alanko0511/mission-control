@@ -123,6 +123,13 @@ async fn initialize_and_list_tools_with_a_token(db: PgPool) {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
+    // Deleting and re-extracting documents are host-only CLI commands.
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.contains("delete") || name.contains("extract")),
+        "{names:?}"
+    );
     assert_eq!(
         names,
         [
