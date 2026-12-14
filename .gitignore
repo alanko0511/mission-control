@@ -1,0 +1,23 @@
+# Build output
+/target/
+
+# Local secrets and environment: only .env.example is committed
+.env
+.env.*
+!.env.example
+
+# Local data: originals store, inbox, database/search volumes, OCR models
+/data/
+/originals/
+/inbox/
+/models/
+/meili_data/
+/pgdata/
+*.dump
+*.sql.gz
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
