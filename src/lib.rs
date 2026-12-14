@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod digest;
+pub mod documents;
 pub mod extract;
 pub mod http;
 pub mod inbox;

@@ -1,11 +1,15 @@
 //! HTTP server: routes, shared state and lifecycle.
 
+pub mod auth;
+mod documents;
+pub mod error;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -13,6 +17,9 @@ use tokio::net::TcpListener;
 
 use crate::ingest::Ingestor;
 use crate::search::SearchIndex;
+
+/// Room for multipart boundaries and metadata fields on top of the file.
+const MULTIPART_OVERHEAD: usize = 64 * 1024;
 
 /// How long a readiness probe waits for each dependency.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,9 +34,16 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    let upload_limit = state.max_upload_bytes.saturating_add(MULTIPART_OVERHEAD);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route(
+            "/api/documents",
+            post(documents::upload).layer(DefaultBodyLimit::max(upload_limit)),
+        )
+        .route("/api/documents/{id}", get(documents::get))
+        .route("/api/documents/{id}/original", get(documents::original))
         .with_state(state)
 }
 
