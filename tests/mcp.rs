@@ -595,7 +595,10 @@ async fn search_matches_description_words_and_returns_the_description(db: PgPool
     let mcp = Mcp::new(db);
     let bot = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
     for (name, description) in [
-        ("scan-0001.pdf", "Quarterly property tax notice from the municipality."),
+        (
+            "scan-0001.pdf",
+            "Quarterly property tax notice from the municipality.",
+        ),
         ("scan-0002.pdf", "Warranty card for the dishwasher."),
     ] {
         let created = mcp
