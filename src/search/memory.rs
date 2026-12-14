@@ -86,7 +86,7 @@ impl SearchIndex for MemoryIndex {
             words.iter().all(|word| text.contains(word.as_str()))
         };
         let mut results = SearchResults::default();
-        if request.target.documents() {
+        if request.searches_documents() {
             results.documents = self
                 .documents()
                 .into_iter()
@@ -100,6 +100,8 @@ impl SearchIndex for MemoryIndex {
                         d.markdown.clone(),
                     ];
                     matches(text.into_iter().flatten().collect::<Vec<_>>().join(" "))
+                        && equal(&request.correspondent, d.correspondent.as_deref())
+                        && equal(&request.owner, d.owner.as_deref())
                         && passes(
                             request,
                             d.doc_type.as_deref(),
@@ -112,7 +114,7 @@ impl SearchIndex for MemoryIndex {
                 .map(|d| DocumentHit::from_entry(d, None))
                 .collect();
         }
-        if request.target.records() {
+        if request.searches_records() {
             results.records = self
                 .records()
                 .into_iter()
@@ -156,9 +158,6 @@ fn passes(
     amounts: &[f64],
 ) -> bool {
     let date: Option<NaiveDate> = date.and_then(|d| d.parse().ok());
-    let equal = |wanted: &Option<String>, actual: Option<&str>| {
-        wanted.as_deref().is_none_or(|w| actual == Some(w))
-    };
     let in_dates = |bound: Option<NaiveDate>, ok: fn(NaiveDate, NaiveDate) -> bool| {
         bound.is_none_or(|b| date.is_some_and(|d| ok(d, b)))
     };
@@ -171,4 +170,9 @@ fn passes(
         && in_dates(request.date_from, |d, b| d >= b)
         && in_dates(request.date_to, |d, b| d <= b)
         && in_amounts
+}
+
+/// An unset filter matches everything.
+fn equal(wanted: &Option<String>, actual: Option<&str>) -> bool {
+    wanted.as_deref().is_none_or(|w| actual == Some(w))
 }

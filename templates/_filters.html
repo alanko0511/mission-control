@@ -1,0 +1,8 @@
+<label>Type <input name="doc_type" list="doc-types" value="{{ filters.doc_type }}"></label>
+<label>Correspondent <input name="correspondent" list="correspondents" value="{{ filters.correspondent }}"></label>
+<label>Owner <input name="owner" list="owners" value="{{ filters.owner }}"></label>
+<label>From <input type="date" name="date_from" value="{{ filters.date_from }}"></label>
+<label>To <input type="date" name="date_to" value="{{ filters.date_to }}"></label>
+<datalist id="doc-types">{% for v in facets.doc_types %}<option value="{{ v }}">{% endfor %}</datalist>
+<datalist id="correspondents">{% for v in facets.correspondents %}<option value="{{ v }}">{% endfor %}</datalist>
+<datalist id="owners">{% for v in facets.owners %}<option value="{{ v }}">{% endfor %}</datalist>

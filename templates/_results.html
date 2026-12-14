@@ -1,0 +1,17 @@
+{% if hits.is_empty() %}<p class="empty">No documents found.</p>{% else %}
+<ul class="hits">
+{% for hit in hits %}
+  <li>
+    <a href="/documents/{{ hit.id }}">{% if let Some(t) = hit.title %}{{ t }}{% else %}{{ hit.original_filename }}{% endif %}</a>
+    <span class="facts">
+      {% if let Some(v) = hit.doc_date %}<span>{{ v }}</span>{% endif %}
+      {% if let Some(v) = hit.doc_type %}<span>{{ v }}</span>{% endif %}
+      {% if let Some(v) = hit.correspondent %}<span>{{ v }}</span>{% endif %}
+      {% if let Some(v) = hit.owner %}<span>{{ v }}</span>{% endif %}
+      {% for t in hit.tags %}<span class="tag">{{ t }}</span>{% endfor %}
+    </span>
+    {% if let Some(s) = hit.snippet %}<p class="snippet">{{ s }}</p>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}

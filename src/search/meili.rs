@@ -155,6 +155,13 @@ fn filter(request: &SearchRequest, fields: &Fields) -> Option<String> {
     if let Some(value) = &request.source {
         parts.push(format!("source = {}", quote(value)));
     }
+    // Documents only; records are not searched when these are set.
+    if let Some(value) = &request.correspondent {
+        parts.push(format!("correspondent = {}", quote(value)));
+    }
+    if let Some(value) = &request.owner {
+        parts.push(format!("owner = {}", quote(value)));
+    }
     if let Some(date) = request.date_from {
         parts.push(format!("{} >= {}", fields.date, timestamp(date)));
     }
@@ -224,7 +231,7 @@ impl SearchIndex for Meili {
 
     async fn search(&self, request: &SearchRequest) -> Result<SearchResults, SearchError> {
         let mut results = SearchResults::default();
-        if request.target.documents() {
+        if request.searches_documents() {
             let filter = document_filter(request);
             let index = self.client.index(&self.documents);
             let mut query = index.search();
@@ -251,7 +258,7 @@ impl SearchIndex for Meili {
                 })
                 .collect();
         }
-        if request.target.records() {
+        if request.searches_records() {
             let filter = record_filter(request);
             let index = self.client.index(&self.records);
             let mut query = index.search();
@@ -312,6 +319,19 @@ mod tests {
             record_filter(&request).unwrap(),
             "kind = \"bill\" AND source = \"home-bot\" AND occurred_on_ts >= 1767225600 \
              AND occurred_on_ts <= 1769817600 AND amount >= 10 AND amount <= 99.5"
+        );
+    }
+
+    #[test]
+    fn correspondent_and_owner_filter_documents() {
+        let request = SearchRequest {
+            correspondent: Some("Example Utility".into()),
+            owner: Some("Sam Example".into()),
+            ..SearchRequest::new("")
+        };
+        assert_eq!(
+            document_filter(&request).unwrap(),
+            "correspondent = \"Example Utility\" AND owner = \"Sam Example\""
         );
     }
 

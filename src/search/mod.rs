@@ -63,13 +63,16 @@ impl Target {
 
 /// A search. Filters are ANDed; `type` is the document type or record kind,
 /// dates are the document date or record date, amounts match any amount
-/// on a document or the record amount.
+/// on a document or the record amount. `correspondent` and `owner` only
+/// exist on documents: setting either leaves records out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchRequest {
     pub query: String,
     pub target: Target,
     pub r#type: Option<String>,
     pub source: Option<String>,
+    pub correspondent: Option<String>,
+    pub owner: Option<String>,
     pub date_from: Option<NaiveDate>,
     pub date_to: Option<NaiveDate>,
     pub amount_min: Option<f64>,
@@ -87,12 +90,22 @@ impl SearchRequest {
             target: Target::All,
             r#type: None,
             source: None,
+            correspondent: None,
+            owner: None,
             date_from: None,
             date_to: None,
             amount_min: None,
             amount_max: None,
             limit: Self::DEFAULT_LIMIT,
         }
+    }
+
+    pub fn searches_documents(&self) -> bool {
+        self.target.documents()
+    }
+
+    pub fn searches_records(&self) -> bool {
+        self.target.records() && self.correspondent.is_none() && self.owner.is_none()
     }
 }
 
@@ -291,4 +304,33 @@ pub async fn reindex(pool: &PgPool, index: &dyn SearchIndex) -> Result<ReindexSt
         stats.records += batch.len();
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_only_filters_leave_records_out() {
+        let all = SearchRequest::new("x");
+        assert!(all.searches_documents() && all.searches_records());
+        for request in [
+            SearchRequest {
+                correspondent: Some("Example Utility".into()),
+                ..all.clone()
+            },
+            SearchRequest {
+                owner: Some("Sam Example".into()),
+                ..all.clone()
+            },
+        ] {
+            assert!(request.searches_documents());
+            assert!(!request.searches_records());
+        }
+        let records = SearchRequest {
+            target: Target::Records,
+            ..all
+        };
+        assert!(!records.searches_documents() && records.searches_records());
+    }
 }

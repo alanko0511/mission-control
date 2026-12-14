@@ -349,3 +349,137 @@ async fn document_page_lists_linked_records(db: PgPool) {
     assert!(!page.body.contains("Example Grocer <b>"), "escaped");
     assert!(!text.contains("Unlinked Shop"));
 }
+
+/// Three documents: two utility bills for different owners and a bank
+/// statement.
+async fn library(ui: &Ui) -> [i64; 3] {
+    let march = ui.add("hydro-march.pdf", b"%PDF-1.4 march", bill()).await;
+    let april = ui
+        .add(
+            "hydro-april.pdf",
+            b"%PDF-1.4 april",
+            Metadata {
+                title: Some("Hydro bill April".into()),
+                doc_date: NaiveDate::from_ymd_opt(2026, 4, 30),
+                owner: Some("Alex Example".into()),
+                ..bill()
+            },
+        )
+        .await;
+    let statement = ui
+        .add(
+            "statement.pdf",
+            b"%PDF-1.4 statement",
+            Metadata {
+                title: Some("Chequing statement".into()),
+                correspondent: Some("Example Bank".into()),
+                doc_type: Some("statement".into()),
+                doc_date: NaiveDate::from_ymd_opt(2026, 4, 1),
+                ..Metadata::default()
+            },
+        )
+        .await;
+    [march, april, statement]
+}
+
+/// Ids of the documents a results list links to, in order.
+fn linked_ids(html: &str) -> Vec<i64> {
+    html.split("href=\"/documents/")
+        .skip(1)
+        .filter_map(|rest| {
+            let id = rest.split('"').next()?;
+            id.parse().ok()
+        })
+        .collect()
+}
+
+#[sqlx::test]
+async fn search_page_finds_documents_by_text_and_filters(db: PgPool) {
+    let ui = Ui::new(db);
+    let [march, april, statement] = library(&ui).await;
+
+    let cases: [(&str, Vec<i64>); 8] = [
+        ("/", vec![march, april, statement]),
+        ("/?q=hydro", vec![march, april]),
+        ("/?q=chequing", vec![statement]),
+        ("/?q=&doc_type=statement", vec![statement]),
+        (
+            "/?q=hydro&correspondent=Example+Utility&owner=Alex+Example",
+            vec![april],
+        ),
+        ("/?date_from=2026-04-01&date_to=2026-04-15", vec![statement]),
+        (
+            "/?q=hydro&doc_type=&correspondent=&owner=&date_from=&date_to=",
+            vec![march, april],
+        ),
+        ("/?q=nothing-matches", vec![]),
+    ];
+    for (path, expected) in cases {
+        let page = ui.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(
+            page.body.starts_with("<!doctype html>"),
+            "{path}: a full page"
+        );
+        assert_eq!(linked_ids(&page.body), expected, "{path}");
+    }
+}
+
+#[sqlx::test]
+async fn search_page_keeps_the_query_in_the_form(db: PgPool) {
+    let ui = Ui::new(db);
+    let page = ui.get("/?q=%22%3E%3Cscript%3E&doc_type=bill").await;
+    assert!(!page.body.contains("\"><script>"));
+    assert!(
+        unescape(&page.body).contains(r#"value=""><script>""#),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains(r#"value="bill""#));
+}
+
+#[sqlx::test]
+async fn htmx_search_requests_get_only_the_results(db: PgPool) {
+    let ui = Ui::new(db);
+    let [march, april, _] = library(&ui).await;
+
+    let request = Request::get("/?q=hydro")
+        .header("HX-Request", "true")
+        .body(Body::empty())
+        .unwrap();
+    let page = ui.send(request).await;
+
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("<html"), "a fragment:\n{}", page.body);
+    assert_eq!(linked_ids(&page.body), [march, april]);
+    assert_eq!(page.header(header::VARY), "HX-Request");
+}
+
+#[sqlx::test]
+async fn search_page_rejects_bad_dates(db: PgPool) {
+    let ui = Ui::new(db);
+    let page = ui.get("/?date_from=31/03/2026").await;
+    assert_eq!(page.status, StatusCode::BAD_REQUEST);
+    assert!(page.body.contains("date_from"), "{}", page.body);
+}
+
+#[sqlx::test]
+async fn filters_suggest_known_types_correspondents_and_owners(db: PgPool) {
+    let ui = Ui::new(db);
+    library(&ui).await;
+    let page = ui.get("/").await;
+    for option in [
+        "bill",
+        "statement",
+        "Example Utility",
+        "Example Bank",
+        "Sam Example",
+        "Alex Example",
+    ] {
+        assert!(
+            page.body.contains(&format!(r#"<option value="{option}">"#)),
+            "{option:?} not suggested:\n{}",
+            page.body
+        );
+    }
+}

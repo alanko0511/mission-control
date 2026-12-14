@@ -5,19 +5,23 @@ mod markdown;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use chrono::NaiveDate;
+use serde::Deserialize;
+use sqlx::PgPool;
 
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::http::original::{self, Disposition};
 use crate::records;
-use crate::search::RecordEntry;
+use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/", get(search_page))
         .route("/documents/{id}", get(document_page))
         .route("/documents/{id}/file", get(document_file))
 }
@@ -25,6 +29,7 @@ pub fn routes() -> Router<AppState> {
 /// An error page with a status.
 #[derive(Debug)]
 pub enum UiError {
+    BadRequest(String),
     NotFound,
     Internal(String),
 }
@@ -32,6 +37,7 @@ pub enum UiError {
 impl IntoResponse for UiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            UiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             UiError::NotFound => (StatusCode::NOT_FOUND, "Not found.".to_owned()),
             UiError::Internal(detail) => {
                 tracing::error!("UI request failed: {detail}");
@@ -42,6 +48,12 @@ impl IntoResponse for UiError {
             }
         };
         (status, message).into_response()
+    }
+}
+
+impl From<SearchError> for UiError {
+    fn from(e: SearchError) -> Self {
+        UiError::Internal(e.to_string())
     }
 }
 
@@ -208,4 +220,124 @@ async fn document_file(
     original::respond(state.ingestor.store(), &document, content_type, disposition)
         .await
         .map_err(UiError::Internal)
+}
+
+/// Search and list filters as typed in the form (blank means unset).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Filters {
+    q: String,
+    doc_type: String,
+    correspondent: String,
+    owner: String,
+    date_from: String,
+    date_to: String,
+}
+
+impl Filters {
+    fn text(value: &str) -> Option<String> {
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    fn date(name: &str, value: &str) -> Result<Option<NaiveDate>, UiError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| UiError::BadRequest(format!("{name} must be a date like 2026-03-31")))
+    }
+
+    fn search_request(&self) -> Result<SearchRequest, UiError> {
+        Ok(SearchRequest {
+            target: Target::Documents,
+            r#type: Self::text(&self.doc_type),
+            correspondent: Self::text(&self.correspondent),
+            owner: Self::text(&self.owner),
+            date_from: Self::date("date_from", &self.date_from)?,
+            date_to: Self::date("date_to", &self.date_to)?,
+            limit: SEARCH_LIMIT,
+            ..SearchRequest::new(self.q.trim())
+        })
+    }
+}
+
+/// Hits shown on the search page.
+const SEARCH_LIMIT: usize = 50;
+
+/// Known values offered as suggestions in the filter inputs.
+#[derive(Debug, Default, sqlx::FromRow)]
+struct Facets {
+    doc_types: Vec<String>,
+    correspondents: Vec<String>,
+    owners: Vec<String>,
+}
+
+impl Facets {
+    async fn load(db: &PgPool) -> Result<Self, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT
+                 ARRAY(SELECT DISTINCT doc_type FROM documents
+                       WHERE doc_type IS NOT NULL ORDER BY 1) AS doc_types,
+                 ARRAY(SELECT DISTINCT correspondent FROM documents
+                       WHERE correspondent IS NOT NULL ORDER BY 1) AS correspondents,
+                 ARRAY(SELECT name FROM people ORDER BY 1) AS owners",
+        )
+        .fetch_one(db)
+        .await
+    }
+}
+
+/// True for an htmx request that swaps part of the page. History restores
+/// (`HX-History-Restore-Request`) need the full page.
+fn is_partial(headers: &HeaderMap) -> bool {
+    headers.get("HX-Request").is_some_and(|v| v == "true")
+        && !headers.contains_key("HX-History-Restore-Request")
+}
+
+/// Mark a response that depends on `HX-Request` (page or fragment) so
+/// caches keep the two apart.
+fn varies_on_htmx(html: Html<String>) -> Response {
+    let mut response = html.into_response();
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("HX-Request"));
+    response
+}
+
+#[derive(Template)]
+#[template(path = "search.html")]
+struct SearchPage {
+    filters: Filters,
+    facets: Facets,
+    hits: Vec<DocumentHit>,
+}
+
+#[derive(Template)]
+#[template(path = "_results.html")]
+struct SearchResultsFragment {
+    hits: Vec<DocumentHit>,
+}
+
+/// `GET /`: full-text search over documents with filters.
+async fn search_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(filters): Query<Filters>,
+) -> Result<Response, UiError> {
+    let request = filters.search_request()?;
+    let hits = state.search.search(&request).await?.documents;
+    let html = if is_partial(&headers) {
+        render(&SearchResultsFragment { hits })?
+    } else {
+        let facets = Facets::load(&state.db).await?;
+        render(&SearchPage {
+            filters,
+            facets,
+            hits,
+        })?
+    };
+    Ok(varies_on_htmx(html))
 }

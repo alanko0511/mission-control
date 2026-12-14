@@ -234,6 +234,8 @@ impl Tools {
             target: params.target,
             r#type: params.r#type,
             source: params.source,
+            correspondent: None,
+            owner: None,
             date_from: params.date_from,
             date_to: params.date_to,
             amount_min: params.amount_min,
