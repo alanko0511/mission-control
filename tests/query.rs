@@ -2,14 +2,15 @@
 
 use std::time::Duration;
 
-use mission_control::query::{self, Limits, QueryError};
+use mission_control::query::{self, QueryError, Sandbox};
 use serde_json::json;
 use sqlx::PgPool;
 
-const LIMITS: Limits = Limits {
+const LIMITS: Sandbox = Sandbox {
     timeout: Duration::from_secs(5),
     max_rows: 3,
     max_bytes: 64 * 1024,
+    role: None,
 };
 
 #[sqlx::test]
@@ -128,7 +129,7 @@ async fn rejections_explain_themselves(db: PgPool) {
 
 #[sqlx::test]
 async fn slow_statements_time_out(db: PgPool) {
-    let limits = Limits {
+    let limits = Sandbox {
         timeout: Duration::from_millis(200),
         ..LIMITS
     };
@@ -228,7 +229,7 @@ async fn monthly_totals_and_latest_balances(db: PgPool) {
 
 #[sqlx::test]
 async fn large_results_are_cut_by_size(db: PgPool) {
-    let limits = Limits {
+    let limits = Sandbox {
         max_rows: 100,
         max_bytes: 1000,
         ..LIMITS
@@ -245,4 +246,34 @@ async fn large_results_are_cut_by_size(db: PgPool) {
         "three ~312-byte rows fit in 1000 bytes"
     );
     assert!(result.truncated);
+}
+
+#[sqlx::test]
+async fn queries_can_run_as_a_restricted_role(db: PgPool) {
+    let role = format!("mc_query_test_{}", std::process::id());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role} NOLOGIN; GRANT SELECT ON records TO {role};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    let sandbox = Sandbox {
+        role: Some(role.clone()),
+        ..LIMITS
+    };
+
+    let who = query::run(&db, "SELECT current_user AS who", &sandbox).await;
+    let tokens = query::run(&db, "SELECT * FROM api_tokens", &sandbox).await;
+    let records = query::run(&db, "SELECT count(*) AS n FROM records", &sandbox).await;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP OWNED BY {role}; DROP ROLE {role};"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(json!(who.unwrap().rows), json!([{ "who": role }]));
+    let message = rejected(tokens);
+    assert!(message.contains("permission denied"), "{message}");
+    assert_eq!(json!(records.unwrap().rows), json!([{"n": 0}]));
 }

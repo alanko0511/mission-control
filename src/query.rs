@@ -14,12 +14,16 @@ use sqlx::PgPool;
 
 type Row = serde_json::Map<String, serde_json::Value>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
+/// Limits and privileges for bot queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sandbox {
     pub timeout: Duration,
     pub max_rows: usize,
     /// Rows stop once their JSON would exceed this many bytes.
     pub max_bytes: usize,
+    /// Postgres role to run as (`SET LOCAL ROLE`), e.g. one with only
+    /// SELECT grants. The connecting role must be a member of it.
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -50,9 +54,9 @@ impl From<sqlx::Error> for QueryError {
 }
 
 /// Run one read-only statement.
-pub async fn run(pool: &PgPool, sql: &str, limits: &Limits) -> Result<QueryResult, QueryError> {
+pub async fn run(pool: &PgPool, sql: &str, sandbox: &Sandbox) -> Result<QueryResult, QueryError> {
     let sql = single_statement(sql)?;
-    execute(pool, sql, &[], limits).await
+    execute(pool, sql, &[], sandbox).await
 }
 
 /// A named, parameterized query. Amounts come back as exact decimal strings.
@@ -94,7 +98,7 @@ fn money(expr: &str) -> String {
 pub async fn preset(
     pool: &PgPool,
     preset: &Preset,
-    limits: &Limits,
+    sandbox: &Sandbox,
 ) -> Result<QueryResult, QueryError> {
     let date = |d: &NaiveDate| Some(d.to_string());
     let (sql, binds) = match preset {
@@ -140,7 +144,7 @@ pub async fn preset(
             vec![as_of.as_ref().and_then(date)],
         ),
     };
-    execute(pool, &sql, &binds, limits).await
+    execute(pool, &sql, &binds, sandbox).await
 }
 
 /// Run `sql` (one statement) read-only with text `binds` for `$1..`.
@@ -148,20 +152,26 @@ async fn execute(
     pool: &PgPool,
     sql: &str,
     binds: &[Option<String>],
-    limits: &Limits,
+    sandbox: &Sandbox,
 ) -> Result<QueryResult, QueryError> {
     // The newline keeps a trailing `-- comment` from swallowing the wrapper.
     let wrapped = format!(
         "SELECT row_to_json(q)::text FROM (\n{sql}\n) AS q LIMIT {}",
-        limits.max_rows + 1
+        sandbox.max_rows + 1
     );
     let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL statement_timeout = {}",
-        limits.timeout.as_millis()
+        sandbox.timeout.as_millis()
     )))
     .execute(&mut *tx)
     .await?;
+    if let Some(role) = &sandbox.role {
+        let quoted = role.replace('"', "\"\"");
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE \"{quoted}\"")))
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut statement = sqlx::query_scalar(sqlx::AssertSqlSafe(wrapped)).persistent(false);
     for bind in binds {
         statement = statement.bind(bind);
@@ -169,12 +179,12 @@ async fn execute(
     let texts: Vec<String> = statement.fetch_all(&mut *tx).await?;
     tx.rollback().await?;
 
-    let mut truncated = texts.len() > limits.max_rows;
+    let mut truncated = texts.len() > sandbox.max_rows;
     let mut rows = Vec::new();
     let mut bytes = 0;
-    for text in texts.iter().take(limits.max_rows) {
+    for text in texts.iter().take(sandbox.max_rows) {
         bytes += text.len();
-        if bytes > limits.max_bytes {
+        if bytes > sandbox.max_bytes {
             truncated = true;
             break;
         }
