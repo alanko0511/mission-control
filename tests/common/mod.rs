@@ -5,11 +5,14 @@
 pub mod pdf;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
 use mission_control::http::AppState;
 use mission_control::ingest::Ingestor;
+use mission_control::mcp::McpSettings;
 use mission_control::originals::OriginalsStore;
+use mission_control::query::Sandbox;
 use mission_control::search::{MemoryIndex, SearchIndex};
 use sqlx::PgPool;
 use tempfile::TempDir;
@@ -65,6 +68,17 @@ impl Harness {
             search: self.index.clone(),
             ingestor: self.ingestor.clone(),
             max_upload_bytes,
+            public_base_url: "https://records.example.com".into(),
+            sandbox: Sandbox {
+                timeout: Duration::from_secs(5),
+                max_rows: 100,
+                max_bytes: 1024 * 1024,
+                role: None,
+            },
+            mcp: McpSettings {
+                allowed_hosts: vec!["localhost".into()],
+                max_body_bytes: 64 * 1024,
+            },
         }
     }
 }

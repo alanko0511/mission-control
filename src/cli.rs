@@ -11,10 +11,15 @@ use crate::extract::LocalExtractor;
 use crate::extract::ocr::OarOcr;
 use crate::inbox::Inbox;
 use crate::ingest::Ingestor;
+use crate::mcp::McpSettings;
 use crate::originals::OriginalsStore;
+use crate::query::Sandbox;
 use crate::search::{self, Meili, SearchIndex};
 use crate::tokens::{self, Scope};
 use crate::{db, http};
+
+/// Cap on the JSON size of one `query` result.
+const QUERY_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(name = "mission-control", version, about)]
@@ -82,6 +87,17 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 search,
                 ingestor,
                 max_upload_bytes: config.max_upload_bytes,
+                public_base_url: config.public_base_url.clone(),
+                sandbox: Sandbox {
+                    timeout: config.query_timeout,
+                    max_rows: config.query_max_rows,
+                    max_bytes: QUERY_MAX_BYTES,
+                    role: config.query_role.clone(),
+                },
+                mcp: McpSettings {
+                    allowed_hosts: config.mcp_allowed_hosts.clone(),
+                    max_body_bytes: config.mcp_max_body_bytes,
+                },
             };
             http::serve(listener, state).await?;
         }

@@ -1,0 +1,220 @@
+//! The MCP endpoint (`/mcp`, streamable HTTP, JSON-RPC) through the axum
+//! router: bearer-token auth, scopes, and every tool against a real
+//! Postgres with an in-memory search index and a fake extractor.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::Harness;
+use http_body_util::BodyExt;
+use mission_control::http::router;
+use mission_control::tokens::{self, Scope};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+const PROTOCOL: &str = "2025-06-18";
+
+struct Mcp {
+    db: PgPool,
+    harness: Harness,
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Value,
+}
+
+impl Mcp {
+    fn new(db: PgPool) -> Self {
+        let harness = Harness::basic(&db);
+        Self { db, harness }
+    }
+
+    async fn token(&self, name: &str, scopes: &[Scope]) -> String {
+        tokens::create(&self.db, name, scopes).await.unwrap()
+    }
+
+    /// POST one JSON-RPC message to `/mcp` with `Host: localhost`.
+    async fn post(&self, token: Option<&str>, message: Value) -> Reply {
+        self.post_to_host("localhost", token, message).await
+    }
+
+    async fn post_to_host(&self, host: &str, token: Option<&str>, message: Value) -> Reply {
+        let mut request = Request::post("/mcp")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", PROTOCOL);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request.body(Body::from(message.to_string())).unwrap();
+        let response = router(self.harness.state(&self.db, 4096))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn initialize(&self, token: &str) -> Reply {
+        self.post(
+            Some(token),
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL,
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1.0"}
+                }
+            }),
+        )
+        .await
+    }
+
+    /// `tools/call`; returns the JSON-RPC `result`.
+    async fn call(&self, token: &str, tool: &str, arguments: Value) -> Value {
+        let reply = self
+            .post(
+                Some(token),
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": tool, "arguments": arguments}
+                }),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        reply.body["result"].clone()
+    }
+}
+
+#[sqlx::test]
+async fn initialize_and_list_tools_with_a_token(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let token = mcp.token("reader", &[Scope::Read]).await;
+
+    let init = mcp.initialize(&token).await;
+    assert_eq!(init.status, StatusCode::OK, "{}", init.body);
+    assert_eq!(init.body["result"]["serverInfo"]["name"], "mission-control");
+    assert!(init.body["result"]["capabilities"]["tools"].is_object());
+
+    let list = mcp
+        .post(
+            Some(&token),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let mut names: Vec<&str> = list.body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "add_records",
+            "get_document",
+            "query",
+            "search",
+            "upload_document"
+        ]
+    );
+}
+
+#[sqlx::test]
+async fn a_missing_or_bad_token_is_rejected(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+
+    let missing = mcp.post(None, ping.clone()).await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing.headers[header::WWW_AUTHENTICATE], "Bearer");
+
+    let unknown = mcp.post(Some(&tokens::generate()), ping.clone()).await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+
+    let token = mcp.token("old-bot", &[Scope::Read]).await;
+    tokens::revoke(&db, "old-bot").await.unwrap();
+    let revoked = mcp.post(Some(&token), ping).await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn only_allowed_hosts_are_served(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let token = mcp.token("reader", &[Scope::Read]).await;
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let reply = mcp
+        .post_to_host("attacker.example.com", Some(&token), ping)
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+fn text(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap_or_default()
+}
+
+fn transaction(external_id: &str, amount: &str) -> Value {
+    json!({
+        "kind": "transaction", "external_id": external_id, "occurred_on": "2026-03-02",
+        "amount": amount, "currency": "CAD", "counterparty": "Example Cafe"
+    })
+}
+
+#[sqlx::test]
+async fn add_records_needs_write_and_is_idempotent(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let reader = mcp.token("reader", &[Scope::Read]).await;
+    let writer = mcp.token("bank-bot", &[Scope::Read, Scope::Write]).await;
+    let batch = json!({"records": [transaction("tx-1", "-4.50"), transaction("tx-2", "-3")]});
+
+    let denied = mcp.call(&reader, "add_records", batch.clone()).await;
+    assert_eq!(denied["isError"], true);
+    assert_eq!(text(&denied), "this token lacks the write scope");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let added = mcp.call(&writer, "add_records", batch.clone()).await;
+    assert_eq!(added["isError"], false, "{added}");
+    let saved = &added["structuredContent"]["records"];
+    assert_eq!(saved[0]["status"], "inserted");
+    assert_eq!(saved[0]["source"], "bank-bot", "source defaults to the bot");
+    assert_eq!(saved[1]["external_id"], "tx-2");
+    assert_eq!(mcp.harness.index.records().len(), 2);
+
+    let again = mcp.call(&writer, "add_records", batch).await;
+    assert_eq!(
+        again["structuredContent"]["records"][0]["status"],
+        "unchanged"
+    );
+
+    let invalid = mcp
+        .call(
+            &writer,
+            "add_records",
+            json!({"records": [transaction("tx-3", "1,5")]}),
+        )
+        .await;
+    assert_eq!(invalid["isError"], true);
+    assert!(
+        text(&invalid).starts_with("records[0]: amount"),
+        "{invalid}"
+    );
+}

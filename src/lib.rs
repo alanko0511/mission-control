@@ -9,6 +9,7 @@ pub mod extract;
 pub mod http;
 pub mod inbox;
 pub mod ingest;
+pub mod mcp;
 pub mod originals;
 pub mod query;
 pub mod records;
