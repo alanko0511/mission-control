@@ -35,6 +35,8 @@ pub trait SearchIndex: Send + Sync {
     async fn configure(&self) -> Result<(), SearchError>;
     async fn upsert_documents(&self, entries: &[DocumentEntry]) -> Result<(), SearchError>;
     async fn upsert_records(&self, entries: &[RecordEntry]) -> Result<(), SearchError>;
+    /// Remove one document's entry; a missing entry is not an error.
+    async fn delete_document(&self, id: i64) -> Result<(), SearchError>;
     /// Remove every entry from both indexes (settings are kept).
     async fn clear(&self) -> Result<(), SearchError>;
     /// Full-text search with filters across documents and/or records.

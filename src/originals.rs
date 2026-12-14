@@ -74,6 +74,16 @@ impl OriginalsStore {
         }
         Ok(self.root.join(relative))
     }
+
+    /// Remove a stored original. Returns `false` if it was already gone.
+    /// Refs that could escape the store are rejected like in [`Self::path`].
+    pub async fn remove(&self, file_ref: &str) -> io::Result<bool> {
+        match tokio::fs::remove_file(self.path(file_ref)?).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// `<aa>/<sha256>` for a valid lowercase hex SHA-256.
