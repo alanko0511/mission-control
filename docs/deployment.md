@@ -146,13 +146,12 @@ Meilisearch is not backed up: it is derived from Postgres and rebuilt with
 `reindex`. That is also the simplest way to upgrade it: change the image
 tag, remove the `mission-control_meili` volume, start, run `reindex`.
 
-<<<<<<< HEAD
 Index settings (searchable, filterable and sortable attributes) are
 re-applied every time `serve` starts, so a release that changes them (for
 example the document `description` attribute) needs no manual step. If
 Meilisearch was unreachable when the app started, the log says so; run
 `reindex` once it is up.
-=======
+
 ### Admin commands
 
 Some maintenance is for the operator on the host only: these commands
@@ -202,7 +201,6 @@ Exit codes of the admin commands:
 | 2 | invalid arguments (from the argument parser) |
 | 3 | refused (`delete-document`): records link to the document; check them, then use `--force` |
 | 4 | done in Postgres, but the search index or file cleanup failed; run `reindex` |
->>>>>>> 4ffad88 (docs: delete-document, admin exit codes and what happens to linked rows)
 
 ### Local development
 
