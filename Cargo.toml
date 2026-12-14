@@ -12,19 +12,23 @@ anyhow = "1"
 anydoc = "0.2.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 getrandom = "0.4"
 hayro = "0.9"
 image = "0.25.10"
 meilisearch-sdk = { version = "0.33", default-features = false, features = ["reqwest", "tls", "jwt_rust_crypto"] }
+# MCP server over streamable HTTP; no default features (no stdio, no chrono feature needed).
+rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = { version = "1", features = ["chrono04"] }
 # No default features: they would download ONNX Runtime in a build script.
 oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }
 # The version oar-ocr pins. `load-dynamic` loads ONNX Runtime at run time
 # (ORT_DYLIB_PATH), so builds stay offline and the server runs without it.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "json", "chrono"] }
 thiserror = "2"

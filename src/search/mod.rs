@@ -116,6 +116,25 @@ pub async fn index_document(
     Ok(())
 }
 
+/// Load records from Postgres and (re)index them.
+pub async fn index_records(
+    pool: &PgPool,
+    index: &dyn SearchIndex,
+    ids: &[i64],
+) -> Result<(), ReindexError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<RecordEntry> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{RECORD_SELECT} WHERE r.id = ANY($1) ORDER BY r.id"
+    )))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    index.upsert_records(&entries).await?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReindexError {
     #[error(transparent)]

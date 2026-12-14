@@ -362,7 +362,7 @@ fn normalize(metadata: Metadata) -> Result<Metadata, IngestError> {
 }
 
 /// `-?digits(.digits)?`
-fn is_decimal(value: &str) -> bool {
+pub(crate) fn is_decimal(value: &str) -> bool {
     let unsigned = value.strip_prefix('-').unwrap_or(value);
     let (whole, fraction) = match unsigned.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),

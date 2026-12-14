@@ -1,0 +1,342 @@
+//! Structured records (transactions, balances, bills, usage, orders, tax
+//! room): idempotent batch upsert keyed by `source + external_id`, used by
+//! the MCP `add_records` tool.
+//!
+//! A batch is all-or-nothing: every record is validated first, then all are
+//! written in one transaction, then indexed. Re-sending a record with the
+//! same values changes nothing (`unchanged`); different values update it in
+//! place (`updated`).
+
+use chrono::NaiveDate;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+use crate::ingest::is_decimal;
+use crate::search::{self, SearchIndex};
+
+/// Most records accepted in one call.
+pub const MAX_BATCH: usize = 1000;
+
+pub const KINDS: [&str; 6] = [
+    "transaction",
+    "balance",
+    "bill",
+    "usage",
+    "order",
+    "tax_room",
+];
+
+/// One record as supplied by a bot.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewRecord {
+    /// transaction, balance, bill, usage, order or tax_room.
+    pub kind: String,
+    /// Producer of the record; defaults to the calling bot's name.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Stable id within `source`; re-sending it updates the record.
+    pub external_id: String,
+    /// The date the record is about (YYYY-MM-DD).
+    pub occurred_on: NaiveDate,
+    /// Optional period covered (billing or usage period), YYYY-MM-DD.
+    #[serde(default)]
+    pub period_start: Option<NaiveDate>,
+    #[serde(default)]
+    pub period_end: Option<NaiveDate>,
+    /// Decimal amount as a string ("-12.50") or number; negative is money out.
+    #[serde(default)]
+    pub amount: Option<Decimal>,
+    /// ISO 4217 code, required with `amount`.
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub counterparty: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The account this record belongs to; created on first use.
+    #[serde(default)]
+    pub account: Option<AccountRef>,
+    /// Id of a stored document this record comes from (e.g. the statement).
+    #[serde(default)]
+    pub document_id: Option<i64>,
+    /// Anything else, as a JSON object (e.g. `{"kwh": "412.5"}`).
+    #[serde(default)]
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An account, identified by institution and account name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRef {
+    /// Bank, card issuer, utility or shop, e.g. "Example Bank".
+    pub institution: String,
+    /// The account's name at that institution, e.g. "Chequing".
+    pub name: String,
+}
+
+/// A decimal given as a JSON string or number.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Decimal {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl Decimal {
+    fn as_string(&self) -> String {
+        match self {
+            Decimal::Text(text) => text.trim().to_owned(),
+            Decimal::Number(number) => number.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Inserted,
+    Updated,
+    /// Already stored with identical values.
+    Unchanged,
+}
+
+/// The outcome for one submitted record, in submission order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Upserted {
+    pub id: i64,
+    pub source: String,
+    pub external_id: String,
+    pub status: Status,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordsError {
+    /// A record is unusable; the message starts with `records[<index>]`.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// A record after validation and normalization.
+struct Valid {
+    kind: String,
+    source: String,
+    external_id: String,
+    occurred_on: NaiveDate,
+    period_start: Option<NaiveDate>,
+    period_end: Option<NaiveDate>,
+    amount: Option<String>,
+    currency: Option<String>,
+    counterparty: Option<String>,
+    description: Option<String>,
+    account: Option<AccountRef>,
+    document_id: Option<i64>,
+    data: serde_json::Map<String, serde_json::Value>,
+}
+
+fn validate(record: NewRecord, default_source: &str) -> Result<Valid, String> {
+    let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let kind = record.kind.trim().to_owned();
+    if !KINDS.contains(&kind.as_str()) {
+        return Err(format!("kind {kind:?} is not one of {}", KINDS.join(", ")));
+    }
+    let source = match record.source {
+        None => default_source.trim().to_owned(),
+        Some(source) => source.trim().to_owned(),
+    };
+    if source.is_empty() {
+        return Err("source must not be empty".into());
+    }
+    let external_id = record.external_id.trim().to_owned();
+    if external_id.is_empty() {
+        return Err("external_id must not be empty".into());
+    }
+    let amount = record.amount.as_ref().map(Decimal::as_string);
+    if let Some(amount) = &amount
+        && !is_decimal(amount)
+    {
+        return Err(format!(
+            "amount {amount:?} is not a decimal number like \"-12.50\""
+        ));
+    }
+    let currency = text(record.currency).map(|c| c.to_ascii_uppercase());
+    if let Some(currency) = &currency
+        && (currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()))
+    {
+        return Err(format!(
+            "currency {currency:?} is not an ISO 4217 code like \"CAD\""
+        ));
+    }
+    if amount.is_some() && currency.is_none() {
+        return Err("currency is required when amount is set".into());
+    }
+    if let (Some(start), Some(end)) = (record.period_start, record.period_end)
+        && start > end
+    {
+        return Err("period_start is after period_end".into());
+    }
+    let account = match record.account {
+        None => None,
+        Some(account) => {
+            let (institution, name) = (account.institution.trim(), account.name.trim());
+            if institution.is_empty() || name.is_empty() {
+                return Err("account needs a non-empty institution and name".into());
+            }
+            Some(AccountRef {
+                institution: institution.to_owned(),
+                name: name.to_owned(),
+            })
+        }
+    };
+    Ok(Valid {
+        kind,
+        source,
+        external_id,
+        occurred_on: record.occurred_on,
+        period_start: record.period_start,
+        period_end: record.period_end,
+        amount,
+        currency,
+        counterparty: text(record.counterparty),
+        description: text(record.description),
+        account,
+        document_id: record.document_id,
+        data: record.data,
+    })
+}
+
+/// Upsert `records`; `default_source` applies where a record has none.
+/// Indexing failures are logged only (`reindex` repairs the index).
+pub async fn upsert(
+    pool: &PgPool,
+    index: &dyn SearchIndex,
+    default_source: &str,
+    records: Vec<NewRecord>,
+) -> Result<Vec<Upserted>, RecordsError> {
+    if records.len() > MAX_BATCH {
+        return Err(RecordsError::Invalid(format!(
+            "send at most {MAX_BATCH} records per call (got {})",
+            records.len()
+        )));
+    }
+    let valid = records
+        .into_iter()
+        .enumerate()
+        .map(|(i, record)| {
+            validate(record, default_source)
+                .map_err(|reason| RecordsError::Invalid(format!("records[{i}]: {reason}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut tx = pool.begin().await?;
+    for (i, record) in valid.iter().enumerate() {
+        if let Some(id) = record.document_id {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !exists {
+                return Err(RecordsError::Invalid(format!(
+                    "records[{i}]: document {id} does not exist"
+                )));
+            }
+        }
+    }
+    let mut saved = Vec::with_capacity(valid.len());
+    for record in valid {
+        let account_id = match &record.account {
+            Some(account) => Some(account_id(&mut tx, account).await?),
+            None => None,
+        };
+        // Only rows whose values differ are updated, so re-sending a batch
+        // leaves `updated_at` alone. `xmax = 0` marks a freshly inserted row.
+        let written: Option<(i64, bool)> = sqlx::query_as(
+            "INSERT INTO records AS r (kind, source, external_id, occurred_on, period_start,
+                                       period_end, amount, currency, counterparty, description,
+                                       account_id, document_id, data)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (source, external_id) DO UPDATE
+             SET kind = EXCLUDED.kind, occurred_on = EXCLUDED.occurred_on,
+                 period_start = EXCLUDED.period_start, period_end = EXCLUDED.period_end,
+                 amount = EXCLUDED.amount, currency = EXCLUDED.currency,
+                 counterparty = EXCLUDED.counterparty, description = EXCLUDED.description,
+                 account_id = EXCLUDED.account_id, document_id = EXCLUDED.document_id,
+                 data = EXCLUDED.data
+             WHERE (r.kind, r.occurred_on, r.period_start, r.period_end, r.amount, r.currency,
+                    r.counterparty, r.description, r.account_id, r.document_id, r.data)
+                   IS DISTINCT FROM
+                   (EXCLUDED.kind, EXCLUDED.occurred_on, EXCLUDED.period_start,
+                    EXCLUDED.period_end, EXCLUDED.amount, EXCLUDED.currency,
+                    EXCLUDED.counterparty, EXCLUDED.description, EXCLUDED.account_id,
+                    EXCLUDED.document_id, EXCLUDED.data)
+             RETURNING id, (xmax = 0) AS inserted",
+        )
+        .bind(&record.kind)
+        .bind(&record.source)
+        .bind(&record.external_id)
+        .bind(record.occurred_on)
+        .bind(record.period_start)
+        .bind(record.period_end)
+        .bind(&record.amount)
+        .bind(&record.currency)
+        .bind(&record.counterparty)
+        .bind(&record.description)
+        .bind(account_id)
+        .bind(record.document_id)
+        .bind(sqlx::types::Json(&record.data))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (id, status) = match written {
+            Some((id, true)) => (id, Status::Inserted),
+            Some((id, false)) => (id, Status::Updated),
+            None => {
+                let id = sqlx::query_scalar(
+                    "SELECT id FROM records WHERE source = $1 AND external_id = $2",
+                )
+                .bind(&record.source)
+                .bind(&record.external_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                (id, Status::Unchanged)
+            }
+        };
+        saved.push(Upserted {
+            id,
+            source: record.source,
+            external_id: record.external_id,
+            status,
+        });
+    }
+    tx.commit().await?;
+
+    let ids: Vec<i64> = saved.iter().map(|s| s.id).collect();
+    if let Err(e) = search::index_records(pool, index, &ids).await {
+        tracing::warn!("records stored but not indexed (run reindex): {e}");
+    }
+    Ok(saved)
+}
+
+/// Id of the account, created if it does not exist yet.
+async fn account_id(
+    tx: &mut sqlx::PgTransaction<'_>,
+    account: &AccountRef,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH created AS (
+             INSERT INTO accounts (institution, name) VALUES ($1, $2)
+             ON CONFLICT (institution, name) DO NOTHING
+             RETURNING id)
+         SELECT id FROM created
+         UNION ALL
+         SELECT id FROM accounts WHERE institution = $1 AND name = $2
+         LIMIT 1",
+    )
+    .bind(&account.institution)
+    .bind(&account.name)
+    .fetch_one(&mut **tx)
+    .await
+}
