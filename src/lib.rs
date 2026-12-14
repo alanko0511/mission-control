@@ -10,6 +10,7 @@ pub mod http;
 pub mod inbox;
 pub mod ingest;
 pub mod originals;
+pub mod query;
 pub mod records;
 pub mod search;
 pub mod telemetry;
