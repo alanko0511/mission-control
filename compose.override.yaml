@@ -1,0 +1,26 @@
+# Local development: `docker compose up --build` loads this file
+# automatically on top of compose.yaml. The production host runs
+# `docker compose -f compose.yaml ...`, which skips it.
+#
+# Differences from production: the app image is built from this checkout,
+# the documents share is a plain ./data/share directory (git-ignored)
+# instead of the SMB volume, and the ports are on loopback.
+# compose.yaml still requires the MC_SMB_* variables to be set (the
+# placeholders from .env.example are fine; nothing mounts them here).
+
+services:
+  app:
+    build: .
+    image: mission-control:dev
+    volumes:
+      - ./data/share:/data/share
+    ports: !override
+      - "127.0.0.1:8080:8080"
+
+  meilisearch:
+    ports:
+      - "127.0.0.1:7700:7700"
+
+  dump:
+    volumes:
+      - ./data/share:/data/share

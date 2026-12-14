@@ -1,0 +1,145 @@
+# mission-control: app, Postgres and Meilisearch.
+#
+# Production (the app host pulls images built by CI, never builds):
+#   docker compose -f compose.yaml --env-file /path/to/host.env pull app
+#   docker compose -f compose.yaml --env-file /path/to/host.env up -d
+# Passing -f compose.yaml explicitly keeps compose.override.yaml (local
+# development) from being loaded. See docs/deployment.md.
+#
+# Every value comes from the env file; .env.example lists them with
+# placeholders. Secrets have no defaults: compose refuses to start without them.
+
+name: mission-control
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  app:
+    image: ${MC_IMAGE:-ghcr.io/alanko0511/mission-control}:${MC_IMAGE_TAG:-main}
+    restart: unless-stopped
+    <<: *hardening
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://mission_control:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD (URL-safe characters only)}@postgres:5432/mission_control
+      MEILI_URL: http://meilisearch:7700
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY (at least 16 bytes)}
+      # The share is mounted at /data/share; originals live in its
+      # originals/ subdirectory (created on startup), dumps in db-dumps/.
+      ORIGINALS_DIR: /data/share/originals
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_MAX_BODY_BYTES: ${MCP_MAX_BODY_BYTES:-}
+      QUERY_TIMEOUT_SECS: ${QUERY_TIMEOUT_SECS:-}
+      QUERY_MAX_ROWS: ${QUERY_MAX_ROWS:-}
+      QUERY_ROLE: ${QUERY_ROLE:-}
+      UI_BASIC_AUTH_USER: ${UI_BASIC_AUTH_USER:-}
+      UI_BASIC_AUTH_PASSWORD: ${UI_BASIC_AUTH_PASSWORD:-}
+      OCR_LANGUAGE: ${OCR_LANGUAGE:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - originals:/data/share
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${MC_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "mission-control", "healthcheck"]
+      interval: 15s
+      timeout: 6s
+      start_period: 30s
+      retries: 3
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    <<: *hardening
+    environment:
+      POSTGRES_USER: mission_control
+      POSTGRES_DB: mission_control
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Not published: only the app (and the dump job) reach it on the
+    # compose network. For local access use `docker compose exec postgres psql`.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mission_control", "-d", "mission_control"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.60.1
+    restart: unless-stopped
+    <<: *hardening
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - meili:/meili_data
+    # Not published; the index is rebuilt from Postgres with
+    # `docker compose exec app mission-control reindex`.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7700/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  # Nightly database dump to the share's db-dumps/ directory, run by a host
+  # timer: docker compose -f compose.yaml --env-file ... --profile dump run --rm dump
+  dump:
+    image: postgres:17
+    profiles: [dump]
+    <<: *hardening
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: mission_control
+      PGDATABASE: mission_control
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      KEEP_DAYS: ${MC_DUMP_KEEP_DAYS:-14}
+    volumes:
+      - originals:/data/share
+    entrypoint:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        dir=/data/share/db-dumps
+        mkdir -p "$$dir"
+        file="$$dir/mission_control-$$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+        pg_dump --no-owner | gzip > "$$file.partial"
+        mv "$$file.partial" "$$file"
+        find "$$dir" -name 'mission_control-*.sql.gz' -mtime +"$$KEEP_DAYS" -delete
+        echo "wrote $$file"
+
+volumes:
+  pgdata:
+  meili:
+  # The documents share on the storage host / NAS, mounted over SMB 3 by
+  # Docker. Files on it belong to uid/gid 1000 (the app user).
+  originals:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//${MC_SMB_HOST:?set MC_SMB_HOST}/${MC_SMB_SHARE:?set MC_SMB_SHARE}"
+      o: "addr=${MC_SMB_HOST:?set MC_SMB_HOST},username=${MC_SMB_USER:?set MC_SMB_USER},password=${MC_SMB_PASS:?set MC_SMB_PASS},uid=1000,gid=1000,file_mode=0660,dir_mode=0770,vers=3.0"
