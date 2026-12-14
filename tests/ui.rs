@@ -704,3 +704,37 @@ async fn htmx_uploads_get_only_the_result(db: PgPool) {
     assert!(!page.body.contains("<form"), "{}", page.body);
     assert_eq!(linked_ids(&page.body).len(), 1);
 }
+
+#[sqlx::test]
+async fn pages_load_the_embedded_htmx_and_stylesheet(db: PgPool) {
+    let ui = Ui::new(db);
+    let page = ui.get("/").await;
+
+    for (asset, content_type) in [
+        (
+            "/static/htmx-2.0.4.min.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/static/app.css", "text/css; charset=utf-8"),
+    ] {
+        assert!(
+            page.body.contains(&format!("\"{asset}\"")),
+            "{asset} not referenced"
+        );
+        let file = ui.get(asset).await;
+        assert_eq!(file.status, StatusCode::OK, "{asset}");
+        assert_eq!(file.header(header::CONTENT_TYPE), content_type);
+        assert!(!file.body.is_empty());
+        assert!(file.header(header::CACHE_CONTROL).contains("max-age"));
+    }
+    assert!(
+        ui.get("/static/htmx-2.0.4.min.js")
+            .await
+            .body
+            .contains("htmx")
+    );
+    assert_eq!(
+        ui.get("/static/other.js").await.status,
+        StatusCode::NOT_FOUND
+    );
+}

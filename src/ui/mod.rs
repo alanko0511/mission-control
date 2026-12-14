@@ -26,6 +26,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/", get(search_page))
         .route("/documents", get(list_page))
+        .route("/static/{name}", get(asset))
         .route("/documents/{id}", get(document_page))
         .route("/documents/{id}/file", get(document_file))
         .route(
@@ -555,4 +556,25 @@ async fn ingest_form(
     } else {
         (StatusCode::CREATED, UploadOutcome::Stored { id, name })
     })
+}
+
+/// Vendored htmx (BSD Zero Clause License); see `static/README.md`.
+const HTMX: &str = include_str!("../../static/htmx-2.0.4.min.js");
+const CSS: &str = include_str!("../../static/app.css");
+
+/// `GET /static/{name}`: assets embedded in the binary.
+async fn asset(Path(name): Path<String>) -> Response {
+    let (content_type, body) = match name.as_str() {
+        "htmx-2.0.4.min.js" => ("text/javascript; charset=utf-8", HTMX),
+        "app.css" => ("text/css; charset=utf-8", CSS),
+        _ => return UiError::NotFound.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
 }
