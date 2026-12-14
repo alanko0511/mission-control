@@ -41,7 +41,9 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
 - Seams are traits: `Extractor` (text extraction), `SearchIndex`
   (Meilisearch); tests fake them, never Postgres.
 - All ingestion (HTTP upload, inbox, MCP `upload_document`) goes through
-  `ingest::Ingestor`. MCP tools (`src/mcp.rs`) stay thin adapters over the
+  `ingest::Ingestor`. Document descriptions are validated only by
+  `description::Description` (trim, non-blank, `MAX_DESCRIPTION_CHARS`);
+  every entry point parses through it. MCP tools (`src/mcp.rs`) stay thin adapters over the
   services (`records`, `query`, `search`, `ingest`); test them through
   `/mcp` in `tests/mcp.rs`. Postgres is the source of truth; the search index is
   derived and rebuilt by `reindex`.
