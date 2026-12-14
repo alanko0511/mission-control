@@ -93,6 +93,7 @@ impl SearchIndex for MemoryIndex {
                 .filter(|d| {
                     let text = [
                         d.title.clone(),
+                        d.description.clone(),
                         d.correspondent.clone(),
                         d.doc_type.clone(),
                         Some(d.tags.join(" ")),

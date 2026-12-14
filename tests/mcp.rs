@@ -589,3 +589,41 @@ async fn get_document_returns_the_trimmed_description(db: PgPool) {
         "Water bill for May, paid by card."
     );
 }
+
+#[sqlx::test]
+async fn search_matches_description_words_and_returns_the_description(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let bot = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
+    for (name, description) in [
+        ("scan-0001.pdf", "Quarterly property tax notice from the municipality."),
+        ("scan-0002.pdf", "Warranty card for the dishwasher."),
+    ] {
+        let created = mcp
+            .call(
+                &bot,
+                "upload_document",
+                json!({"filename": name, "content_base64": base64(name.as_bytes()),
+                       "description": description}),
+            )
+            .await;
+        assert_eq!(created["isError"], false, "{created}");
+    }
+
+    // "municipality" appears only in the first description: not in a file
+    // name, the metadata or the extracted text.
+    let found = mcp
+        .call(
+            &bot,
+            "search",
+            json!({"query": "municipality", "target": "documents"}),
+        )
+        .await;
+    assert_eq!(found["isError"], false, "{found}");
+    let documents = found["structuredContent"]["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1, "{found}");
+    assert_eq!(documents[0]["original_filename"], "scan-0001.pdf");
+    assert_eq!(
+        documents[0]["description"],
+        "Quarterly property tax notice from the municipality."
+    );
+}

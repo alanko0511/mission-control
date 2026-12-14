@@ -70,7 +70,8 @@ pub async fn list(
     offset: i64,
 ) -> Result<Vec<DocumentHit>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.id, d.title, d.original_filename, d.correspondent, d.doc_type,
+        "SELECT d.id, d.title, d.description, d.original_filename, d.correspondent,
+                d.doc_type,
                 to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date, p.name AS owner, d.tags,
                 d.source, NULL::text AS snippet
          FROM documents d LEFT JOIN people p ON p.id = d.owner_id

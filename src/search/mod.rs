@@ -114,6 +114,8 @@ impl SearchRequest {
 pub struct DocumentHit {
     pub id: i64,
     pub title: Option<String>,
+    /// The uploader's short summary; `null` if the document has none.
+    pub description: Option<String>,
     pub original_filename: String,
     pub correspondent: Option<String>,
     pub doc_type: Option<String>,
@@ -130,6 +132,7 @@ impl DocumentHit {
         Self {
             id: entry.id,
             title: entry.title,
+            description: entry.description,
             original_filename: entry.original_filename,
             correspondent: entry.correspondent,
             doc_type: entry.doc_type,
@@ -155,6 +158,7 @@ pub struct SearchResults {
 pub struct DocumentEntry {
     pub id: i64,
     pub title: Option<String>,
+    pub description: Option<String>,
     pub original_filename: String,
     pub mime: String,
     pub correspondent: Option<String>,
@@ -195,7 +199,8 @@ pub struct RecordEntry {
 }
 
 const DOCUMENT_SELECT: &str = "
-    SELECT d.id, d.title, d.original_filename, d.mime, d.correspondent, d.doc_type,
+    SELECT d.id, d.title, d.description, d.original_filename, d.mime, d.correspondent,
+           d.doc_type,
            to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date,
            extract(epoch FROM d.doc_date)::bigint AS doc_date_ts,
            p.name AS owner, d.tags, d.amounts,
