@@ -13,9 +13,9 @@ Use your own.
 
 ```
 push to main
-  └─► deploy.yml
-        test             (ci.yml: fmt, clippy, build, tests, config checks)
-        build-and-push   (native arm64 runner → ghcr.io/<owner>/<repo>:<sha> and :main)
+  └─► pipeline.yml       (each stage only after the previous ones passed)
+        rust, config     (CI: fmt, clippy, build, tests; config checks)
+        build            (native arm64 runner → ghcr.io/<owner>/<repo>:<sha> and :main)
         deploy           (environment "production")
           ├─ join the private network (Tailscale OAuth client, tag:ci)
           └─ ssh deploy@app-host "deploy <sha>"
@@ -164,26 +164,64 @@ never used there (`deploy/deploy.sh` does this).
 
 ## Workflows
 
-- **`.github/workflows/ci.yml`** (pull requests, pushes to `main`, and called by
-  deploy): `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo build --locked`, `cargo test --locked` against a
-  Postgres 17 service container, with `Swatinem/rust-cache`; and
-  `scripts/check-config.sh` in strict mode (policy checks, `docker compose
-  config`, actionlint, shellcheck, deploy script tests). `permissions:
-  contents: read`. actionlint and shellcheck are release downloads pinned
+Everything runs in one workflow, **`.github/workflows/pipeline.yml`**
+(`name: Pipeline`), triggered by `pull_request` and by `push` to `main`
+only: no pushes on other branches, no `workflow_call`, no
+`workflow_dispatch`, no `pull_request_target`, so nothing runs twice for
+one trigger. Top-level `permissions: contents: read`. Stages, each only
+after the previous ones passed (`needs:`):
+
+| job | needs | pull request | push to `main` |
+|---|---|---|---|
+| `rust`, `config` | | yes | yes |
+| `build` | `rust`, `config` | dry run: build, no login, no push | build and push to GHCR |
+| `deploy` | `build` | skipped | yes |
+
+The jobs have no display names, so the status checks are exactly
+`rust`, `config`, `build` (and `deploy`).
+
+- **CI**: `rust` runs `cargo fmt --check`, `cargo clippy --all-targets
+  -- -D warnings`, `cargo build --locked` and `cargo test --locked`
+  against a Postgres 17 service container, with `Swatinem/rust-cache`;
+  `config` runs `scripts/check-config.sh` in strict mode (policy checks,
+  `docker compose config`, actionlint, shellcheck, deploy script tests).
+  actionlint and shellcheck are release downloads pinned
   by version and SHA-256 in the `config` job's `env:` (never the runner's
   or apt's version, whose findings drift); to upgrade one, change both
   values, taking the checksum from the release's asset digest.
-- **`.github/workflows/deploy.yml`** (only `push` to `main`, never pull
-  requests): `test` (calls ci.yml) → `build-and-push` (the only job with
-  `packages: write`) → `deploy` (environment `production`, `contents:
-  read`). The deploy job joins the private network, writes the SSH key and
+- **`build`** (native `ubuntu-24.04-arm` runner): on push it logs in to
+  GHCR with `GITHUB_TOKEN` and pushes `:<sha>` and `:main` with OCI source
+  and revision labels. On a pull request the GHCR login step is skipped
+  (`if: github.event_name == 'push'`) and build-push-action runs with
+  `push: false`, so the image is built and discarded. It is the only job
+  with `packages: write`: `permissions:` takes no expressions (actionlint
+  rejects them), so it cannot depend on the event; pull requests never log
+  in or push, and fork pull requests get a read-only token anyway. Layer
+  cache: GitHub Actions cache, scope `linux-arm64`. Pushes to `main` read
+  and write it (`mode=max`); pull requests only read it. Cache entries
+  written by a pull request are visible only to that pull request, so they
+  could not poison `main` anyway. But they would count against the
+  repository's cache quota and could evict `main`'s layers, which every
+  build reuses.
+- **`deploy`** (only on push to `main`: `if: github.event_name == 'push'
+  && github.ref == 'refs/heads/main'`; environment `production`,
+  `contents: read`). It joins the private network, writes the SSH key and
   known hosts to 0600 files (never echoed), and runs exactly
   `ssh <opts> "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA"` with
   `StrictHostKeyChecking=yes`, `UserKnownHostsFile` and `IdentitiesOnly=yes`.
   It does not run Docker itself: the host checks health and rolls back,
-  and a failed deploy fails the ssh command and so the run. A `concurrency`
-  group keeps deploys in order without cancelling one in progress.
+  and a failed deploy fails the ssh command and so the run.
+
+Concurrency: one group per ref
+(`pipeline-${{ github.workflow }}-${{ github.ref }}`),
+`cancel-in-progress` only for pull requests. A new push to
+a pull request cancels its superseded run. A run on `main`, with its
+deploy, is never cancelled: a newer push to `main` waits until the running
+one has finished. GitHub keeps at most one waiting run per group. If a
+third push arrives while one run is still waiting, the waiting run is
+dropped and the newest one runs instead. The newest commit contains the
+dropped one, so its image is what gets deployed
+(the dropped commit gets no checks of its own).
 
 Third-party actions are pinned by major version tag. For stronger supply
 chain guarantees, pin them to full commit SHAs (with the tag in a comment)
@@ -213,9 +251,10 @@ secrets), so only the deploy job can read them:
   do not allow Actions to create or approve pull requests; require approval
   for workflow runs from fork pull requests (at least for first-time
   contributors, better for all outside collaborators). Fork pull requests
-  never receive secrets, and `deploy.yml` does not run for pull requests.
-- **Branch protection on `main`**: require the CI checks and a review, so
-  only reviewed code reaches the deploy workflow.
+  never receive secrets, and the `deploy` job does not run for pull requests.
+- **Branch protection on `main`**: require the status checks `rust`,
+  `config` and `build` (not `deploy`, which pull requests skip) and a
+  review, so only reviewed code reaches the deploy job.
 - **The package**: after the first push, open the package settings
   (`ghcr.io/<owner>/<repo>`) and set its visibility (private is assumed
   below) and that the repository has write access.
