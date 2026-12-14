@@ -790,3 +790,45 @@ async fn ui_responses_carry_security_headers(db: PgPool) {
     }
     assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"));
 }
+
+#[sqlx::test]
+async fn cross_site_uploads_are_refused(db: PgPool) {
+    let ui = Ui::new(db);
+    let host = ("Host", "records.example.com:8080");
+    let cases: [(&[(&str, &str)], StatusCode); 8] = [
+        (
+            &[host, ("Origin", "https://evil.example.net")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &[host, ("Origin", "http://records.example.com:9999")],
+            StatusCode::FORBIDDEN,
+        ),
+        (&[host, ("Origin", "null")], StatusCode::FORBIDDEN),
+        (
+            &[("Origin", "http://records.example.com:8080")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &[host, ("Sec-Fetch-Site", "cross-site")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &[host, ("Sec-Fetch-Site", "same-site")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &[host, ("Origin", "http://Records.Example.com:8080")],
+            StatusCode::CREATED,
+        ),
+        // Not a browser (curl, scripts): nothing to check.
+        (&[host], StatusCode::OK),
+    ];
+    for (headers, status) in cases {
+        let body = multipart(&[], Some(("x.pdf", b"%PDF-1.4 x")));
+        let page = ui.upload(body, headers).await;
+        assert_eq!(page.status, status, "{headers:?}: {}", page.body);
+    }
+    let listed = linked_ids(&ui.get("/documents").await.body);
+    assert_eq!(listed.len(), 1, "only the same-origin upload is stored");
+}

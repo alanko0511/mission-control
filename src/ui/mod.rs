@@ -534,7 +534,11 @@ async fn upload(
     headers: HeaderMap,
     form: Multipart,
 ) -> Result<Response, UiError> {
-    let (status, outcome) = match ingest_form(&state, form).await {
+    let result = match same_origin(&headers) {
+        Ok(()) => ingest_form(&state, form).await,
+        Err(refused) => Err(refused),
+    };
+    let (status, outcome) = match result {
         Ok(outcome) => outcome,
         Err((status, message)) => (status, UploadOutcome::Failed(message)),
     };
@@ -549,6 +553,37 @@ async fn upload(
         })?
     };
     Ok((status, varies_on_htmx(html)).into_response())
+}
+
+/// CSRF guard for state-changing requests. Browsers send `Origin` (and
+/// `Sec-Fetch-Site`) with a POST; a request from another site, or one whose
+/// origin cannot be compared with `Host`, is refused. Requests with
+/// neither header do not come from a browser page and pass.
+fn same_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let refused = || {
+        Err((
+            StatusCode::FORBIDDEN,
+            "cross-site upload refused (the request did not come from this site)".to_owned(),
+        ))
+    };
+    let header = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+    };
+    if header("sec-fetch-site").is_some_and(|site| site == "cross-site" || site == "same-site") {
+        return refused();
+    }
+    let Some(origin) = header("origin") else {
+        return Ok(());
+    };
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    match (authority, header("host")) {
+        (Some(authority), Some(host)) if authority.eq_ignore_ascii_case(host) => Ok(()),
+        _ => refused(),
+    }
 }
 
 async fn ingest_form(
