@@ -7,7 +7,10 @@ pub mod pdf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
+use mission_control::extract::ocr::{Ocr, OcrError};
+use mission_control::extract::{
+    ExtractError, Extracted, Extractor, FileKind, LocalExtractor, Method,
+};
 use mission_control::http::AppState;
 use mission_control::ingest::Ingestor;
 use mission_control::mcp::McpSettings;
@@ -32,6 +35,25 @@ impl Extractor for FakeExtractor {
 pub fn ok_extractor() -> Arc<dyn Extractor> {
     Arc::new(FakeExtractor(Ok(())))
 }
+
+/// The real local extractor, without OCR models.
+pub fn local_extractor() -> Arc<dyn Extractor> {
+    struct NoOcr;
+    impl Ocr for NoOcr {
+        fn recognize(&self, _: image::RgbImage) -> Result<String, OcrError> {
+            Err(OcrError::NotConfigured)
+        }
+    }
+    Arc::new(LocalExtractor::new(NoOcr))
+}
+
+/// A short email message (`.eml`).
+pub const EML: &str = "From: Example Utility <billing@example.com>\r\n\
+    To: sam@example.com\r\n\
+    Subject: Your March bill\r\n\
+    Date: Tue, 31 Mar 2026 08:00:00 -0400\r\n\
+    \r\n\
+    Amount due: 61.20\r\n";
 
 /// An ingestor over a fresh temp originals dir (kept alive by the returned
 /// `TempDir`) and the given extractor and index.

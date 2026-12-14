@@ -9,6 +9,7 @@ use axum::http::{Request, StatusCode, header};
 use common::{DESCRIPTION, Harness};
 use http_body_util::BodyExt;
 use mission_control::http::router;
+use mission_control::search::MemoryIndex;
 use mission_control::tokens::{self, Scope};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -30,6 +31,11 @@ struct Reply {
 impl Mcp {
     fn new(db: PgPool) -> Self {
         let harness = Harness::basic(&db);
+        Self { db, harness }
+    }
+
+    fn with_real_extraction(db: PgPool) -> Self {
+        let harness = Harness::new(&db, common::local_extractor(), MemoryIndex::default());
         Self { db, harness }
     }
 
@@ -746,4 +752,39 @@ async fn set_description_rejects_bad_calls(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(stored, "Original summary.");
+}
+
+#[sqlx::test]
+async fn upload_document_stores_an_email_with_its_description(db: PgPool) {
+    let mcp = Mcp::with_real_extraction(db);
+    let bot = mcp.token("mail-bot", &[Scope::Read, Scope::Write]).await;
+    let created = mcp
+        .call(
+            &bot,
+            "upload_document",
+            json!({"filename": "bill.eml", "description": "March utility bill sent by email.",
+                   "content_base64": base64(common::EML.as_bytes())}),
+        )
+        .await;
+    assert_eq!(created["isError"], false, "{created}");
+    assert_eq!(
+        created["structuredContent"]["extraction_status"],
+        "succeeded"
+    );
+    let id = created["structuredContent"]["document_id"]
+        .as_i64()
+        .unwrap();
+
+    let result = mcp.call(&bot, "get_document", json!({"id": id})).await;
+    let document = &result["structuredContent"];
+    assert_eq!(document["mime"], "message/rfc822");
+    assert_eq!(document["extraction_method"], "email");
+    assert_eq!(document["description"], "March utility bill sent by email.");
+    assert!(
+        document["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Amount due: 61.20"),
+        "{document}"
+    );
 }

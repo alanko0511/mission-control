@@ -18,6 +18,9 @@ fn upload(filename: &str, bytes: &[u8]) -> Upload {
     Upload {
         filename: filename.into(),
         bytes: bytes.to_vec(),
+        description: Some(
+            mission_control::description::Description::parse("A test document.").unwrap(),
+        ),
         metadata: Metadata::default(),
         source: "test-bot".into(),
         extra: serde_json::Map::new(),
@@ -421,4 +424,37 @@ async fn reextract_reports_an_index_failure(db: PgPool) {
     assert!(done.index_problem.is_some());
     let doc = documents::get(&db, id).await.unwrap().unwrap();
     assert_eq!(doc.extraction_method, "email", "Postgres is updated anyway");
+}
+
+#[sqlx::test]
+async fn reextract_keeps_the_description_in_postgres_and_the_index(db: PgPool) {
+    let harness = real_extraction(&db, MemoryIndex::default());
+    let id = harness
+        .ingestor
+        .ingest(Upload {
+            description: Some(
+                mission_control::description::Description::parse(
+                    "  March utility bill sent by email.  ",
+                )
+                .unwrap(),
+            ),
+            ..upload("bill.eml", EML.as_bytes())
+        })
+        .await
+        .unwrap()
+        .document_id;
+
+    harness.ingestor.reextract(id).await.unwrap();
+
+    let doc = documents::get(&db, id).await.unwrap().unwrap();
+    assert_eq!(
+        doc.description.as_deref(),
+        Some("March utility bill sent by email.")
+    );
+    let indexed = harness.index.documents();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(
+        indexed[0].description.as_deref(),
+        Some("March utility bill sent by email.")
+    );
 }
