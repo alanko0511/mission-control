@@ -73,32 +73,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Err(e) = search.configure().await {
                 tracing::warn!("cannot configure the search indexes yet: {e}");
             }
-            let ingestor = ingestor(&config, &pool, search.clone()).await?;
+            let state = app_state(&config, pool, search).await?;
             if let Some(dir) = &config.inbox_dir {
-                let inbox = Inbox::new(dir, ingestor.clone(), config.max_upload_bytes);
+                let inbox = Inbox::new(dir, state.ingestor.clone(), config.max_upload_bytes);
                 tokio::spawn(inbox.run(config.inbox_poll));
             }
             let listener = tokio::net::TcpListener::bind(config.bind_addr)
                 .await
                 .with_context(|| format!("cannot listen on {}", config.bind_addr))?;
             tracing::info!(addr = %config.bind_addr, "listening");
-            let state = http::AppState {
-                db: pool,
-                search,
-                ingestor,
-                max_upload_bytes: config.max_upload_bytes,
-                public_base_url: config.public_base_url.clone(),
-                sandbox: Sandbox {
-                    timeout: config.query_timeout,
-                    max_rows: config.query_max_rows,
-                    max_bytes: QUERY_MAX_BYTES,
-                    role: config.query_role.clone(),
-                },
-                mcp: McpSettings {
-                    allowed_hosts: config.mcp_allowed_hosts.clone(),
-                    max_body_bytes: config.mcp_max_body_bytes,
-                },
-            };
             http::serve(listener, state).await?;
         }
         Command::Reindex => {
@@ -133,11 +116,13 @@ fn meili(config: &Config) -> anyhow::Result<Arc<dyn SearchIndex>> {
     Ok(Arc::new(meili))
 }
 
-async fn ingestor(
+/// The application `serve` runs: the originals store (its directory is
+/// created if missing), the local extractor and the settings from `config`.
+pub async fn app_state(
     config: &Config,
-    pool: &PgPool,
+    pool: PgPool,
     search: Arc<dyn SearchIndex>,
-) -> anyhow::Result<Arc<Ingestor>> {
+) -> anyhow::Result<http::AppState> {
     let dir = &config.originals_dir;
     if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
         tracing::warn!(dir = %dir.display(), "ORIGINALS_DIR does not exist; creating it");
@@ -146,12 +131,29 @@ async fn ingestor(
         .await
         .with_context(|| format!("cannot create ORIGINALS_DIR {}", dir.display()))?;
     let extractor = LocalExtractor::new(OarOcr::new(config.ocr.clone()));
-    Ok(Arc::new(Ingestor::new(
+    let ingestor = Arc::new(Ingestor::new(
         pool.clone(),
         OriginalsStore::new(dir),
         Arc::new(extractor),
+        search.clone(),
+    ));
+    Ok(http::AppState {
+        db: pool,
         search,
-    )))
+        ingestor,
+        max_upload_bytes: config.max_upload_bytes,
+        public_base_url: config.public_base_url.clone(),
+        sandbox: Sandbox {
+            timeout: config.query_timeout,
+            max_rows: config.query_max_rows,
+            max_bytes: QUERY_MAX_BYTES,
+            role: config.query_role.clone(),
+        },
+        mcp: McpSettings {
+            allowed_hosts: config.mcp_allowed_hosts.clone(),
+            max_body_bytes: config.mcp_max_body_bytes,
+        },
+    })
 }
 
 #[cfg(test)]
