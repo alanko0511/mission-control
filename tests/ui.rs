@@ -483,3 +483,84 @@ async fn filters_suggest_known_types_correspondents_and_owners(db: PgPool) {
         );
     }
 }
+
+#[sqlx::test]
+async fn document_list_filters_newest_first(db: PgPool) {
+    let ui = Ui::new(db);
+    let [march, april, statement] = library(&ui).await;
+    let undated = ui
+        .add("note.pdf", b"%PDF-1.4 note", Metadata::default())
+        .await;
+
+    let cases: [(&str, Vec<i64>); 5] = [
+        ("/documents", vec![april, statement, march, undated]),
+        ("/documents?doc_type=bill", vec![april, march]),
+        ("/documents?correspondent=Example+Bank", vec![statement]),
+        ("/documents?owner=Sam+Example&doc_type=", vec![march]),
+        (
+            "/documents?date_from=2026-04-01&date_to=2026-04-30",
+            vec![april, statement],
+        ),
+    ];
+    for (path, expected) in cases {
+        let page = ui.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert_eq!(linked_ids(&page.body), expected, "{path}");
+    }
+    assert_eq!(
+        ui.get("/documents?date_to=soon").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[sqlx::test]
+async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
+    let ui = Ui::new(db);
+    let mut ids = Vec::new();
+    for n in 1..=27 {
+        let metadata = Metadata {
+            doc_type: Some("receipt".into()),
+            doc_date: NaiveDate::from_ymd_opt(2026, 1, n),
+            ..Metadata::default()
+        };
+        ids.push(
+            ui.add(
+                &format!("r{n}.pdf"),
+                format!("%PDF r{n}").as_bytes(),
+                metadata,
+            )
+            .await,
+        );
+    }
+    ids.reverse(); // newest first
+
+    let first = ui.get("/documents?doc_type=receipt").await;
+    assert_eq!(linked_ids(&first.body), ids[..25]);
+    assert!(
+        unescape(&first.body).contains(r#"href="?doc_type=receipt&page=2""#),
+        "{}",
+        first.body
+    );
+    assert!(!first.body.contains("page=0"));
+
+    let second = ui.get("/documents?doc_type=receipt&page=2").await;
+    assert_eq!(linked_ids(&second.body), ids[25..]);
+    assert!(unescape(&second.body).contains(r#"href="?doc_type=receipt&page=1""#));
+    assert!(!second.body.contains("page=3"));
+
+    let fragment = ui
+        .send(
+            Request::get("/documents?doc_type=receipt&page=2")
+                .header("HX-Request", "true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert!(!fragment.body.contains("<html"));
+    assert_eq!(linked_ids(&fragment.body), ids[25..]);
+
+    assert_eq!(
+        ui.get("/documents?page=0").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}

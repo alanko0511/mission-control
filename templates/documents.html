@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Documents · mission-control{% endblock %}
+{% block content %}
+<h1>Documents</h1>
+<form class="filters" action="/documents" method="get"
+      hx-get="/documents" hx-target="#results" hx-push-url="true" hx-trigger="submit, change">
+  {% include "_filters.html" %}
+  <button type="submit">Filter</button>
+</form>
+<div id="results">
+{% include "_list.html" %}
+</div>
+{% endblock %}

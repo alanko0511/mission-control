@@ -110,7 +110,7 @@ impl SearchRequest {
 }
 
 /// A matching document, without its full text.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
 pub struct DocumentHit {
     pub id: i64,
     pub title: Option<String>,

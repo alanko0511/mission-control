@@ -1,0 +1,5 @@
+{% include "_results.html" %}
+<nav class="pager">
+  {% if let Some(href) = pager.previous %}<a href="{{ href }}" hx-get="/documents{{ href }}" hx-target="#results" hx-push-url="true">Previous</a>{% endif %}
+  {% if let Some(href) = pager.next %}<a href="{{ href }}" hx-get="/documents{{ href }}" hx-target="#results" hx-push-url="true">Next</a>{% endif %}
+</nav>

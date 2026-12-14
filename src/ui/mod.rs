@@ -13,7 +13,7 @@ use chrono::NaiveDate;
 use serde::Deserialize;
 use sqlx::PgPool;
 
-use crate::documents::{self, Document};
+use crate::documents::{self, Document, ListFilter};
 use crate::http::AppState;
 use crate::http::original::{self, Disposition};
 use crate::records;
@@ -22,6 +22,7 @@ use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(search_page))
+        .route("/documents", get(list_page))
         .route("/documents/{id}", get(document_page))
         .route("/documents/{id}/file", get(document_file))
 }
@@ -250,6 +251,37 @@ impl Filters {
             .map_err(|_| UiError::BadRequest(format!("{name} must be a date like 2026-03-31")))
     }
 
+    fn list_filter(&self) -> Result<ListFilter, UiError> {
+        Ok(ListFilter {
+            doc_type: Self::text(&self.doc_type),
+            correspondent: Self::text(&self.correspondent),
+            owner: Self::text(&self.owner),
+            date_from: Self::date("date_from", &self.date_from)?,
+            date_to: Self::date("date_to", &self.date_to)?,
+        })
+    }
+
+    /// `?doc_type=bill&page=2`: the set filters plus `page`, for pager links.
+    fn link(&self, page: i64) -> String {
+        let mut pairs: Vec<(&str, String)> = [
+            ("q", &self.q),
+            ("doc_type", &self.doc_type),
+            ("correspondent", &self.correspondent),
+            ("owner", &self.owner),
+            ("date_from", &self.date_from),
+            ("date_to", &self.date_to),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(key, value)| (key, value.trim().to_owned()))
+        .collect();
+        pairs.push(("page", page.to_string()));
+        format!(
+            "?{}",
+            serde_urlencoded::to_string(pairs).unwrap_or_default()
+        )
+    }
+
     fn search_request(&self) -> Result<SearchRequest, UiError> {
         Ok(SearchRequest {
             target: Target::Documents,
@@ -337,6 +369,81 @@ async fn search_page(
             filters,
             facets,
             hits,
+        })?
+    };
+    Ok(varies_on_htmx(html))
+}
+
+/// Documents per list page.
+const PAGE_SIZE: i64 = 25;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ListQuery {
+    #[serde(flatten)]
+    filters: Filters,
+    page: Option<String>,
+}
+
+/// Links to the neighbouring list pages, if they exist.
+struct Pager {
+    previous: Option<String>,
+    next: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "documents.html")]
+struct ListPage {
+    filters: Filters,
+    facets: Facets,
+    hits: Vec<DocumentHit>,
+    pager: Pager,
+}
+
+#[derive(Template)]
+#[template(path = "_list.html")]
+struct ListFragment {
+    hits: Vec<DocumentHit>,
+    pager: Pager,
+}
+
+/// `GET /documents`: all documents, filtered and paginated.
+async fn list_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Response, UiError> {
+    let page = match query.page.as_deref().map(str::trim) {
+        None | Some("") => 1,
+        Some(raw) => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|page| (1..=1_000_000).contains(page))
+            .ok_or_else(|| UiError::BadRequest("page must be a positive number".into()))?,
+    };
+    let filters = query.filters;
+    let mut hits = documents::list(
+        &state.db,
+        &filters.list_filter()?,
+        PAGE_SIZE + 1,
+        (page - 1) * PAGE_SIZE,
+    )
+    .await?;
+    let has_next = hits.len() > PAGE_SIZE as usize;
+    hits.truncate(PAGE_SIZE as usize);
+    let pager = Pager {
+        previous: (page > 1).then(|| filters.link(page - 1)),
+        next: has_next.then(|| filters.link(page + 1)),
+    };
+    let html = if is_partial(&headers) {
+        render(&ListFragment { hits, pager })?
+    } else {
+        let facets = Facets::load(&state.db).await?;
+        render(&ListPage {
+            filters,
+            facets,
+            hits,
+            pager,
         })?
     };
     Ok(varies_on_htmx(html))

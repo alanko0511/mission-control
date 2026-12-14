@@ -4,6 +4,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::search::DocumentHit;
+
 /// A document with its metadata and extracted text.
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, sqlx::FromRow)]
 pub struct Document {
@@ -42,5 +44,48 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<Document>, sqlx::Error
     )
     .bind(id)
     .fetch_optional(pool)
+    .await
+}
+
+/// Filters for [`list`]; `None` matches everything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListFilter {
+    pub doc_type: Option<String>,
+    pub correspondent: Option<String>,
+    /// Person name.
+    pub owner: Option<String>,
+    pub date_from: Option<NaiveDate>,
+    pub date_to: Option<NaiveDate>,
+}
+
+/// Documents matching `filter`, newest document date first (undated
+/// last), then newest upload.
+pub async fn list(
+    pool: &PgPool,
+    filter: &ListFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<DocumentHit>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.title, d.original_filename, d.correspondent, d.doc_type,
+                to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date, p.name AS owner, d.tags,
+                d.source, NULL::text AS snippet
+         FROM documents d LEFT JOIN people p ON p.id = d.owner_id
+         WHERE ($1::text IS NULL OR d.doc_type = $1)
+           AND ($2::text IS NULL OR d.correspondent = $2)
+           AND ($3::text IS NULL OR p.name = $3)
+           AND ($4::date IS NULL OR d.doc_date >= $4)
+           AND ($5::date IS NULL OR d.doc_date <= $5)
+         ORDER BY d.doc_date DESC NULLS LAST, d.id DESC
+         LIMIT $6 OFFSET $7",
+    )
+    .bind(&filter.doc_type)
+    .bind(&filter.correspondent)
+    .bind(&filter.owner)
+    .bind(filter.date_from)
+    .bind(filter.date_to)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
     .await
 }
