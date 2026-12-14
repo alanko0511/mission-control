@@ -7,7 +7,9 @@ mod common;
 use common::{Harness, ok_extractor};
 use meilisearch_sdk::client::Client;
 use mission_control::ingest::{Metadata, Upload};
-use mission_control::search::{self, DocumentEntry, Meili, MemoryIndex};
+use mission_control::search::{
+    self, DocumentEntry, Meili, MemoryIndex, SearchIndex, SearchRequest,
+};
 use sqlx::PgPool;
 
 #[sqlx::test]
@@ -53,6 +55,19 @@ async fn reindex_into_meilisearch_and_filter(db: PgPool) {
         .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].result.original_filename, "a.pdf");
+
+    // The same through SearchIndex::search, with a snippet.
+    let found = meili
+        .search(&SearchRequest {
+            r#type: Some("bill".into()),
+            ..SearchRequest::new("extracted")
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.documents.len(), 1);
+    assert_eq!(found.documents[0].original_filename, "a.pdf");
+    assert!(found.documents[0].snippet.is_some());
+    assert!(found.records.is_empty());
 
     for uid in ["documents", "records"] {
         let _ = client.index(format!("{prefix}{uid}")).delete().await;

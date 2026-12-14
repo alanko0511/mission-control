@@ -9,6 +9,8 @@ mod meili;
 mod memory;
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -35,6 +37,102 @@ pub trait SearchIndex: Send + Sync {
     async fn upsert_records(&self, entries: &[RecordEntry]) -> Result<(), SearchError>;
     /// Remove every entry from both indexes (settings are kept).
     async fn clear(&self) -> Result<(), SearchError>;
+    /// Full-text search with filters across documents and/or records.
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResults, SearchError>;
+}
+
+/// Which indexes a search covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    #[default]
+    All,
+    Documents,
+    Records,
+}
+
+impl Target {
+    pub fn documents(self) -> bool {
+        matches!(self, Target::All | Target::Documents)
+    }
+
+    pub fn records(self) -> bool {
+        matches!(self, Target::All | Target::Records)
+    }
+}
+
+/// A search. Filters are ANDed; `type` is the document type or record kind,
+/// dates are the document date or record date, amounts match any amount
+/// on a document or the record amount.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchRequest {
+    pub query: String,
+    pub target: Target,
+    pub r#type: Option<String>,
+    pub source: Option<String>,
+    pub date_from: Option<NaiveDate>,
+    pub date_to: Option<NaiveDate>,
+    pub amount_min: Option<f64>,
+    pub amount_max: Option<f64>,
+    /// Maximum hits per index.
+    pub limit: usize,
+}
+
+impl SearchRequest {
+    pub const DEFAULT_LIMIT: usize = 20;
+
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            target: Target::All,
+            r#type: None,
+            source: None,
+            date_from: None,
+            date_to: None,
+            amount_min: None,
+            amount_max: None,
+            limit: Self::DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// A matching document, without its full text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentHit {
+    pub id: i64,
+    pub title: Option<String>,
+    pub original_filename: String,
+    pub correspondent: Option<String>,
+    pub doc_type: Option<String>,
+    pub doc_date: Option<String>,
+    pub owner: Option<String>,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    /// A short excerpt of the text around the match, if any.
+    pub snippet: Option<String>,
+}
+
+impl DocumentHit {
+    pub fn from_entry(entry: DocumentEntry, snippet: Option<String>) -> Self {
+        Self {
+            id: entry.id,
+            title: entry.title,
+            original_filename: entry.original_filename,
+            correspondent: entry.correspondent,
+            doc_type: entry.doc_type,
+            doc_date: entry.doc_date,
+            owner: entry.owner,
+            tags: entry.tags,
+            source: entry.source,
+            snippet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+pub struct SearchResults {
+    pub documents: Vec<DocumentHit>,
+    pub records: Vec<RecordEntry>,
 }
 
 /// A document as indexed. Dates are `YYYY-MM-DD` strings for display plus
@@ -53,6 +151,8 @@ pub struct DocumentEntry {
     pub owner: Option<String>,
     pub tags: Vec<String>,
     pub amounts: serde_json::Value,
+    /// The numeric values of `amounts`, for range filters.
+    pub amount_values: Vec<f64>,
     pub source: Option<String>,
     pub extraction_status: String,
     pub markdown: Option<String>,
@@ -61,7 +161,7 @@ pub struct DocumentEntry {
 
 /// A record as indexed. `amount` is a float here (filtering and sorting
 /// only); Postgres keeps the exact decimal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
 pub struct RecordEntry {
     pub id: i64,
     pub kind: String,
@@ -85,7 +185,10 @@ const DOCUMENT_SELECT: &str = "
     SELECT d.id, d.title, d.original_filename, d.mime, d.correspondent, d.doc_type,
            to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date,
            extract(epoch FROM d.doc_date)::bigint AS doc_date_ts,
-           p.name AS owner, d.tags, d.amounts, d.source, d.extraction_status, d.markdown,
+           p.name AS owner, d.tags, d.amounts,
+           ARRAY(SELECT (a->>'amount')::float8 FROM jsonb_array_elements(d.amounts) a)
+               AS amount_values,
+           d.source, d.extraction_status, d.markdown,
            extract(epoch FROM d.created_at)::bigint AS created_at_ts
     FROM documents d LEFT JOIN people p ON p.id = d.owner_id";
 
