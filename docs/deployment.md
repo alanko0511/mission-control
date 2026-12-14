@@ -164,13 +164,16 @@ never used there (`deploy/deploy.sh` does this).
 
 ## Workflows
 
-- **`.github/workflows/ci.yml`** (pull requests, pushes, and called by
+- **`.github/workflows/ci.yml`** (pull requests, pushes to `main`, and called by
   deploy): `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo build --locked`, `cargo test --locked` against a
   Postgres 17 service container, with `Swatinem/rust-cache`; and
   `scripts/check-config.sh` in strict mode (policy checks, `docker compose
   config`, actionlint, shellcheck, deploy script tests). `permissions:
-  contents: read`.
+  contents: read`. actionlint and shellcheck are release downloads pinned
+  by version and SHA-256 in the `config` job's `env:` (never the runner's
+  or apt's version, whose findings drift); to upgrade one, change both
+  values, taking the checksum from the release's asset digest.
 - **`.github/workflows/deploy.yml`** (only `push` to `main`, never pull
   requests): `test` (calls ci.yml) → `build-and-push` (the only job with
   `packages: write`) → `deploy` (environment `production`, `contents:

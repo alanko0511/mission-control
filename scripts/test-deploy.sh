@@ -75,14 +75,16 @@ checked_out() { git -C "$WORK/case/checkout" rev-parse HEAD; }
 
 # --- assertions ----------------------------------------------------------------
 
+# Each test runs in its own subshell (test_case), so a failed assertion ends
+# the test there: a later passing assertion cannot hide it.
 fail() {
   echo "  FAIL: $*"
   echo "  --- output:"; sed 's/^/  | /' "$WORK/case/out" 2>/dev/null || true
   echo "  --- docker calls:"; calls | sed 's/^/  | /'
-  return 1
+  exit 1
 }
-expect_status() { # expected actual
-  [[ $2 == "$1" ]] || fail "exit status $2, expected $1"
+expect_status() { # expected actual [context]
+  [[ $2 == "$1" ]] || fail "exit status $2, expected $1${3:+ $3}"
 }
 expect_contains() { # haystack needle
   [[ $1 == *"$2"* ]] || fail "expected to find: $2"
@@ -113,7 +115,7 @@ rejects_anything_but_the_three_commands() {
   local cmd status
   for cmd in "${bad[@]}"; do
     status=0; run SSH_ORIGINAL_COMMAND="$cmd" "$DEPLOY" || status=$?
-    expect_status 2 "$status" || { echo "  for: ${cmd@Q}"; return 1; }
+    expect_status 2 "$status" "for: ${cmd@Q}"
   done
   [[ -z $(calls) ]] || fail "docker must not run for a rejected command"
 }
@@ -121,24 +123,26 @@ rejects_anything_but_the_three_commands() {
 refuses_a_commit_that_is_not_on_main() {
   local status=0
   run "$DEPLOY" deploy "$SIDE" || status=$?
-  expect_status 3 "$status" && expect_contains "$(output)" "not on origin/main" &&
-    [[ -z $(calls) ]] || fail "nothing is pulled for a refused commit"
+  expect_status 3 "$status"
+  expect_contains "$(output)" "not on origin/main"
+  [[ -z $(calls) ]] || fail "nothing is pulled for a refused commit"
 }
 
 refuses_an_unknown_commit() {
   local status=0
   run "$DEPLOY" deploy "$(printf 'ab%.0s' {1..20})" || status=$?
-  expect_status 3 "$status" && [[ -z $(calls) ]] || fail "unknown commit"
+  expect_status 3 "$status"
+  [[ -z $(calls) ]] || fail "nothing is pulled for an unknown commit"
 }
 
 deploys_a_commit_on_main() {
   local status=0
   run SSH_ORIGINAL_COMMAND="deploy $SHA2" "$DEPLOY" || status=$?
-  expect_status 0 "$status" || return 1
+  expect_status 0 "$status"
   local compose="compose -f $WORK/case/checkout/compose.yaml --env-file $WORK/case/host.env"
-  expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA2 $compose pull app" &&
-    expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA2 $compose up -d" &&
-    expect_not_contains "$(calls)" "compose.override.yaml" || return 1
+  expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA2 $compose pull app"
+  expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA2 $compose up -d"
+  expect_not_contains "$(calls)" "compose.override.yaml"
   [[ $(deployed) == "$SHA2" ]] || fail "state file records $SHA2"
   [[ $(checked_out) == "$SHA2" ]] || fail "checkout is at $SHA2"
   expect_contains "$(output)" "deployed $SHA2"
@@ -147,7 +151,8 @@ deploys_a_commit_on_main() {
 accepts_the_command_as_arguments_too() {
   local status=0
   run "$DEPLOY" deploy "$SHA3" || status=$?
-  expect_status 0 "$status" && [[ $(deployed) == "$SHA3" ]] || fail "deployed via argv"
+  expect_status 0 "$status"
+  [[ $(deployed) == "$SHA3" ]] || fail "state file records $SHA3 (deployed via argv)"
 }
 
 does_not_restart_when_the_pull_fails() {
@@ -157,7 +162,7 @@ does_not_restart_when_the_pull_fails() {
   local status=0
   run "$DEPLOY" deploy "$SHA2" || status=$?
   [[ $status != 0 ]] || fail "a failed pull fails the deploy"
-  expect_not_contains "$(calls)" "up -d" || return 1
+  expect_not_contains "$(calls)" "up -d"
   [[ $(deployed) == "$SHA1" && $(checked_out) == "$SHA1" ]] || fail "still on $SHA1"
 }
 
@@ -167,11 +172,10 @@ rolls_back_when_the_new_version_is_unhealthy() {
   echo unhealthy >"$WORK/case/fake/health.$SHA2"
   local status=0
   run "$DEPLOY" deploy "$SHA2" || status=$?
-  expect_status 1 "$status" || return 1
-  expect_contains "$(output)" "fake app log line" &&
-    expect_contains "$(output)" "rolling back to $SHA1" &&
-    expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA1 compose -f $WORK/case/checkout/compose.yaml --env-file $WORK/case/host.env up -d" ||
-    return 1
+  expect_status 1 "$status"
+  expect_contains "$(output)" "fake app log line"
+  expect_contains "$(output)" "rolling back to $SHA1"
+  expect_contains "$(calls)" "MC_IMAGE_TAG=$SHA1 compose -f $WORK/case/checkout/compose.yaml --env-file $WORK/case/host.env up -d"
   [[ $(deployed) == "$SHA1" ]] || fail "state still records $SHA1"
   [[ $(checked_out) == "$SHA1" ]] || fail "checkout back at $SHA1"
 }
@@ -181,31 +185,35 @@ rolls_back_when_the_health_check_times_out() {
   echo starting >"$WORK/case/fake/health.$SHA2"
   local status=0
   run MC_HEALTH_TIMEOUT=1 "$DEPLOY" deploy "$SHA2" || status=$?
-  expect_status 1 "$status" && expect_contains "$(output)" "rolling back to $SHA1" &&
-    [[ $(deployed) == "$SHA1" ]] || fail "timed out deploy rolled back"
+  expect_status 1 "$status"
+  expect_contains "$(output)" "rolling back to $SHA1"
+  [[ $(deployed) == "$SHA1" ]] || fail "state still records $SHA1 after the timeout"
 }
 
 fails_without_rollback_on_the_first_deploy() {
   echo unhealthy >"$WORK/case/fake/health.$SHA1"
   local status=0
   run "$DEPLOY" deploy "$SHA1" || status=$?
-  expect_status 1 "$status" && expect_contains "$(output)" "no previous version" &&
-    [[ -z $(deployed) ]] || fail "first deploy failure"
+  expect_status 1 "$status"
+  expect_contains "$(output)" "no previous version"
+  [[ -z $(deployed) ]] || fail "a failed first deploy records nothing"
 }
 
 status_shows_the_deployed_commit() {
   run "$DEPLOY" deploy "$SHA2"
   local status=0
   run SSH_ORIGINAL_COMMAND=status "$DEPLOY" || status=$?
-  expect_status 0 "$status" && expect_contains "$(output)" "deployed: $SHA2" &&
-    expect_contains "$(output)" "app   running (healthy)"
+  expect_status 0 "$status"
+  expect_contains "$(output)" "deployed: $SHA2"
+  expect_contains "$(output)" "app   running (healthy)"
 }
 
 logs_shows_recent_app_logs() {
   local status=0
   run SSH_ORIGINAL_COMMAND=logs "$DEPLOY" || status=$?
-  expect_status 0 "$status" && expect_contains "$(output)" "fake app log line" &&
-    expect_contains "$(calls)" "logs --no-color --tail 200 app"
+  expect_status 0 "$status"
+  expect_contains "$(output)" "fake app log line"
+  expect_contains "$(calls)" "logs --no-color --tail 200 app"
 }
 
 for t in \
