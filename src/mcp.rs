@@ -24,7 +24,7 @@ use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata, Upload};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
-use crate::search::RecordEntry;
+use crate::search::{DocumentHit, RecordEntry, SearchRequest, Target};
 use crate::tokens::{Bot, Scope};
 
 /// Settings for the `/mcp` endpoint.
@@ -82,6 +82,55 @@ fn internal(e: impl std::fmt::Display) -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct Placeholder {}
+
+/// Most hits per index a search may ask for.
+const MAX_SEARCH_LIMIT: usize = 100;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchParams {
+    /// Words to look for (typo-tolerant). Empty matches everything.
+    #[serde(default)]
+    pub query: String,
+    /// documents, records or all (default).
+    #[serde(default)]
+    pub target: Target,
+    /// Document type (e.g. "bill") or record kind (e.g. "transaction").
+    #[serde(default, rename = "type")]
+    pub r#type: Option<String>,
+    /// Who supplied it (bot name, "inbox", "ui").
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Earliest document date / record date, YYYY-MM-DD.
+    #[serde(default)]
+    pub date_from: Option<chrono::NaiveDate>,
+    /// Latest document date / record date, YYYY-MM-DD (inclusive).
+    #[serde(default)]
+    pub date_to: Option<chrono::NaiveDate>,
+    /// Smallest amount (records: the amount; documents: any of their amounts).
+    #[serde(default)]
+    pub amount_min: Option<f64>,
+    /// Largest amount.
+    #[serde(default)]
+    pub amount_max: Option<f64>,
+    /// Hits per index, 1 to 100 (default 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentHitView {
+    #[serde(flatten)]
+    pub hit: DocumentHit,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SearchView {
+    pub documents: Vec<DocumentHitView>,
+    pub records: Vec<RecordEntry>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -158,15 +207,45 @@ impl Tools {
         }
     }
 
-    #[tool(description = "Full-text search across documents and records.")]
+    #[tool(
+        description = "Full-text search across documents and records, with optional filters \
+                       by type (document type or record kind), source, date range and amount \
+                       range. Returns document hits (metadata, a text snippet, page URL; use \
+                       get_document for the full text) and record hits. Requires the read scope."
+    )]
     async fn search(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(_): Parameters<Placeholder>,
-    ) -> Result<Json<serde_json::Value>, String> {
+        Parameters(params): Parameters<SearchParams>,
+    ) -> Result<Json<SearchView>, String> {
         authorize(&parts, Scope::Read)?;
-        let _ = &self.state;
-        Err("not implemented yet".into())
+        let state = &self.state;
+        let request = SearchRequest {
+            query: params.query,
+            target: params.target,
+            r#type: params.r#type,
+            source: params.source,
+            date_from: params.date_from,
+            date_to: params.date_to,
+            amount_min: params.amount_min,
+            amount_max: params.amount_max,
+            limit: params
+                .limit
+                .unwrap_or(SearchRequest::DEFAULT_LIMIT)
+                .clamp(1, MAX_SEARCH_LIMIT),
+        };
+        let results = state.search.search(&request).await.map_err(internal)?;
+        Ok(Json(SearchView {
+            documents: results
+                .documents
+                .into_iter()
+                .map(|hit| DocumentHitView {
+                    url: document_url(state, hit.id),
+                    hit,
+                })
+                .collect(),
+            records: results.records,
+        }))
     }
 
     #[tool(

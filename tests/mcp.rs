@@ -366,3 +366,74 @@ async fn get_document_returns_text_metadata_records_and_a_link(db: PgPool) {
         .await;
     assert_eq!(text(&denied), "this token lacks the read scope");
 }
+
+#[sqlx::test]
+async fn search_finds_documents_and_records_with_filters(db: PgPool) {
+    let mcp = Mcp::new(db);
+    let bot = mcp.token("home-bot", &[Scope::Read, Scope::Write]).await;
+    for (name, doc_type, date) in [
+        ("power-jan.pdf", "bill", "2026-01-31"),
+        ("power-feb.pdf", "bill", "2026-02-28"),
+        ("bank-feb.pdf", "statement", "2026-02-28"),
+    ] {
+        mcp.call(
+            &bot,
+            "upload_document",
+            json!({"filename": name, "content_base64": base64(name.as_bytes()),
+                   "metadata": {"doc_type": doc_type, "doc_date": date, "correspondent": "Example"}}),
+        )
+        .await;
+    }
+    mcp.call(
+        &bot,
+        "add_records",
+        json!({"records": [transaction("tx-1", "-4.50"), transaction("tx-2", "-120.00")]}),
+    )
+    .await;
+
+    let everything = mcp.call(&bot, "search", json!({"query": "example"})).await;
+    assert_eq!(everything["isError"], false, "{everything}");
+    let found = &everything["structuredContent"];
+    assert_eq!(found["documents"].as_array().unwrap().len(), 3);
+    assert_eq!(found["records"].as_array().unwrap().len(), 2);
+    assert!(
+        found["documents"][0]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://records.example.com/documents/")
+    );
+
+    let bills = mcp
+        .call(
+            &bot,
+            "search",
+            json!({"query": "", "type": "bill", "date_from": "2026-02-01", "target": "documents"}),
+        )
+        .await;
+    let documents = bills["structuredContent"]["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["original_filename"], "power-feb.pdf");
+    assert_eq!(bills["structuredContent"]["records"], json!([]));
+
+    let big = mcp
+        .call(
+            &bot,
+            "search",
+            json!({"query": "cafe", "amount_max": -100, "target": "records"}),
+        )
+        .await;
+    let records = big["structuredContent"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["external_id"], "tx-2");
+
+    let limited = mcp
+        .call(&bot, "search", json!({"query": "", "limit": 1}))
+        .await;
+    assert_eq!(
+        limited["structuredContent"]["documents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
