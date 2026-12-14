@@ -163,7 +163,15 @@ server (`DATABASE_URL`, `ORIGINALS_DIR`, `MEILI_URL`, `MEILI_MASTER_KEY`):
 ```sh
 docker compose -f compose.yaml --env-file /etc/mission-control/host.env \
   exec app mission-control delete-document --id 42 [--force]
+docker compose -f compose.yaml --env-file /etc/mission-control/host.env \
+  exec app mission-control reextract --id 42
 ```
+
+`reextract --id N` detects the type of a stored document again, re-runs
+extraction from its original and replaces the stored type and text (title,
+tags and other metadata are kept), then re-indexes it. Details in
+[extraction.md](extraction.md#re-extracting-stored-documents). A missing
+original or unknown id: exit 1. Updated but not re-indexed: exit 4.
 
 `delete-document --id N [--force]` deletes a document for good:
 
@@ -192,7 +200,7 @@ Exit codes of the admin commands:
 | 0 | done |
 | 1 | failed, nothing changed (unknown id, database unreachable, ...) |
 | 2 | invalid arguments (from the argument parser) |
-| 3 | refused: records link to the document; check them, then use `--force` |
+| 3 | refused (`delete-document`): records link to the document; check them, then use `--force` |
 | 4 | done in Postgres, but the search index or file cleanup failed; run `reindex` |
 >>>>>>> 4ffad88 (docs: delete-document, admin exit codes and what happens to linked rows)
 

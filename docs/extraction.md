@@ -16,19 +16,21 @@ phases. Re-check this file when bumping versions.
 | `sqlx` | 0.9.1 | MIT OR Apache-2.0 | 1.94 | yes |
 | `meilisearch-sdk` | 0.33.0 | MIT | not declared | yes |
 | `askama` | 0.16.1 | MIT OR Apache-2.0 | 1.88 | no (UI phase) |
+| `mail-parser` | 0.11.9 | Apache-2.0 OR MIT | not declared | yes (email) |
 
 The crate's `rust-version` is 1.95, set by `oar-ocr`.
 
 ## Extraction pipeline
 
 Code: `src/extract/` (`Extractor` trait, `LocalExtractor`, `ocr.rs`,
-`pdf.rs`). Called by `src/ingest.rs` inside `spawn_blocking`, at most two
+`pdf.rs`, `email.rs`). Called by `src/ingest.rs` inside `spawn_blocking`, at most two
 extractions at a time.
 
 ```
 bytes + filename ──► FileKind::detect (magic bytes, then extension)
    │
    ├─ Image (JPEG/PNG/TIFF) ───────────────► OCR the image            → method = ocr
+   ├─ Email (.eml or a mail header block) ─► mail-parser               → method = email
    ├─ Document(format) ─► anydoc::to_markdown_bytes
    │       ├─ Ok(markdown)                                             → method = anydoc
    │       ├─ PDF + Err(NeedsOcr | Unsupported "no extractable text")
@@ -48,10 +50,72 @@ bytes + filename ──► FileKind::detect (magic bytes, then extension)
 - Failures never fail the upload: the document is stored with
   `extraction_status` `failed` or `unsupported` and the reason in
   `extraction_error`.
+- **Detection order** (`FileKind::detect`): image magic bytes, then
+  anydoc's magic bytes (PDF, office formats, RTF, ...), then email, then
+  anydoc's extension list (CSV, ...). So a PDF named `x.eml` stays a PDF.
 - Tests: `tests/common/pdf.rs` builds tiny PDFs in code (a Helvetica text
   page, a vector box, an image-only "scan"), so no real documents are
   committed. anydoc runs for real in unit tests and in
   `tests/ingest.rs::anydoc_end_to_end`; OCR is faked.
+
+## Email messages (.eml)
+
+Stored with `mime = message/rfc822` and extracted with
+`extraction_method = 'email'` (`src/extract/email.rs`).
+
+**Detection.** A file is an email if its name ends in `.eml` (any case),
+or if its content starts with an RFC 5322 header block: only
+`Name: value` lines (field names of printable ASCII, folded continuation
+lines allowed), ended by a blank line (CRLF or LF) within the first 64 KiB,
+with at least two distinct well-known mail headers (`From`, `To`, `Cc`,
+`Subject`, `Date`, `Received`, `Message-ID`, `MIME-Version`,
+`Return-Path`, `Content-Type`, ...), one of which a plain note would not
+have (`From`, `Received`, `Message-ID`, `MIME-Version`, `Return-Path`,
+`Delivered-To`, `DKIM-Signature`). A note starting with `Subject: ...`
+alone, or `Note:`/`Todo:` lines, is not an email. Known magic bytes win
+(see the detection order above). A file named `.eml` that does not start
+with a header line fails extraction with `not an email: no header fields`.
+
+**Text.** mail-parser decodes the MIME structure, RFC 2047 encoded words,
+charsets (`full_encoding`: legacy charsets too) and quoted-printable or
+base64 bodies. The Markdown is:
+
+```markdown
+# <Subject, or "(no subject)">
+
+- From: Name <address>
+- To: ...
+- Cc: ...
+- Date: Tue, 31 Mar 2026 08:00:00 -0400
+
+<text/plain body parts, or the HTML body converted to text if there is no
+text/plain part (head, style and script dropped, entities decoded)>
+
+## Attachments
+
+- statement.pdf
+- (unnamed image/png)
+```
+
+Lines without a value are left out. Attachments are listed by name only:
+their content is not extracted (an attached PDF is not searchable; upload
+it separately if it should be). Version 0.11 is used because mail-parser
+1.x needs Rust 1.98 and the image builds with 1.95.
+
+## Re-extracting stored documents
+
+`mission-control reextract --id N` (host-only, see
+[deployment.md](deployment.md#admin-commands)) reads the stored original,
+detects its type again and re-runs extraction, then replaces `mime`,
+`markdown` and the `extraction_*` columns and re-indexes the document.
+Title, tags, amounts and the other metadata are kept. Use it after an
+extractor improvement, for example for emails stored before email support
+(`application/octet-stream`, `unsupported`) or for scans after setting up
+OCR models. A failed extraction is stored like at ingest (status `failed`
+or `unsupported`, the reason in `extraction_error`, no text) and printed;
+the command still exits 0. Unknown id or a missing original: exit 1,
+nothing changes. Postgres updated but the index not: exit 4, run
+`reindex`.
 
 ## anydoc 0.2.5 (firecrawl/anydoc)
 

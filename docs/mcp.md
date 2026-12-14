@@ -210,7 +210,7 @@ written, so re-sending a batch is safe).
 
 | argument | type | notes |
 |---|---|---|
-| `filename` | string, required | the extension helps with CSV detection |
+| `filename` | string, required | the extension helps with CSV and `.eml` detection |
 | `content_base64` | string, required | standard base64 with padding, at most `MAX_UPLOAD_BYTES` once decoded |
 | `description` | string, required | a short plain-text summary of what the file is about, 1 to 2000 characters after trimming (see the bot contract below) |
 | `metadata` | object | `title`, `correspondent`, `doc_type`, `doc_date`, `owner` (person name; created if new), `amounts` (`[{"label", "amount", "currency"}]`), `tags` |

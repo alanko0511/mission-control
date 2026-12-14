@@ -44,13 +44,13 @@ One row per distinct original file.
 |---|---|
 | `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
 | `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. New files are stored as `<aa>/<sha256>` (content only, no extension, so the same bytes under another name never make a second file); older refs with an extension stay valid. |
-| `mime`, `original_filename`, `size_bytes` | as uploaded / detected. |
+| `mime`, `original_filename`, `size_bytes` | as uploaded / detected (`message/rfc822` for emails). `reextract` re-detects `mime` and re-runs extraction. |
 | `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, MCP, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with MCP `set_description` or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
 | `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
 | `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
 | `tags` | `text[]` with a GIN index. |
 | `markdown` | extracted text (NULL until extraction succeeds). |
-| `extraction_method` | `anydoc`, `ocr` or `none`. |
+| `extraction_method` | `anydoc`, `ocr`, `email` (email messages, see [extraction.md](extraction.md#email-messages-eml)) or `none`. |
 | `extraction_status` | `pending`, `succeeded`, `failed`, `unsupported`; `extraction_error` holds the reason. |
 | `source` | who supplied it: the bot token name (or the upload's `source_bot` field), `ui` or `inbox`. |
 | `extra` | jsonb object for anything else. HTTP uploads record the authenticated token name as `uploaded_by`. |
