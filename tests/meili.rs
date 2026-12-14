@@ -1,0 +1,60 @@
+//! Against a real Meilisearch. Ignored by default; run with
+//! `MEILI_URL=http://127.0.0.1:7700 [MEILI_MASTER_KEY=...] cargo test --test meili -- --ignored`.
+//! Uses randomly prefixed indexes and deletes them afterwards.
+
+mod common;
+
+use common::{Harness, ok_extractor};
+use meilisearch_sdk::client::Client;
+use mission_control::ingest::{Metadata, Upload};
+use mission_control::search::{self, DocumentEntry, Meili, MemoryIndex};
+use sqlx::PgPool;
+
+#[sqlx::test]
+#[ignore = "needs a Meilisearch server (MEILI_URL)"]
+async fn reindex_into_meilisearch_and_filter(db: PgPool) {
+    let url = std::env::var("MEILI_URL").expect("MEILI_URL must be set for this test");
+    let key = std::env::var("MEILI_MASTER_KEY").ok();
+    let prefix = format!("test_{}_", &mission_control::tokens::generate()[3..15]);
+    let meili = Meili::new(&url, key.as_deref())
+        .unwrap()
+        .with_index_prefix(&prefix);
+
+    let harness = Harness::new(&db, ok_extractor(), MemoryIndex::default());
+    for (name, doc_type) in [("a.pdf", "bill"), ("b.pdf", "statement")] {
+        harness
+            .ingestor
+            .ingest(Upload {
+                filename: name.into(),
+                bytes: format!("%PDF-1.4 {name}").into_bytes(),
+                metadata: Metadata {
+                    doc_type: Some(doc_type.into()),
+                    ..Metadata::default()
+                },
+                source: "test-bot".into(),
+                extra: serde_json::Map::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let stats = search::reindex(&db, &meili).await.unwrap();
+    assert_eq!(stats.documents, 2);
+
+    let client = Client::new(&url, key.as_deref()).unwrap();
+    let index = client.index(format!("{prefix}documents"));
+    let hits = index
+        .search()
+        .with_query("extracted")
+        .with_filter("doc_type = bill")
+        .execute::<DocumentEntry>()
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].result.original_filename, "a.pdf");
+
+    for uid in ["documents", "records"] {
+        let _ = client.index(format!("{prefix}{uid}")).delete().await;
+    }
+}

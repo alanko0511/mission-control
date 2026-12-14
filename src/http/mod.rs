@@ -1,5 +1,6 @@
 //! HTTP server: routes, shared state and lifecycle.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -10,7 +11,8 @@ use serde::Serialize;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
-use crate::search::Search;
+use crate::ingest::Ingestor;
+use crate::search::SearchIndex;
 
 /// How long a readiness probe waits for each dependency.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -18,7 +20,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
-    pub search: Search,
+    pub search: Arc<dyn SearchIndex>,
+    pub ingestor: Arc<Ingestor>,
+    /// Largest accepted file (`MAX_UPLOAD_BYTES`).
+    pub max_upload_bytes: usize,
 }
 
 pub fn router(state: AppState) -> Router {

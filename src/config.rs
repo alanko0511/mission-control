@@ -3,11 +3,15 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::extract::ocr::{OcrConfig, OcrLanguage};
 
 const DEFAULT_MEILI_URL: &str = "http://127.0.0.1:7700";
 const DEFAULT_ORIGINALS_DIR: &str = "./data/originals";
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+const DEFAULT_INBOX_POLL_SECS: u64 = 30;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -23,8 +27,13 @@ pub struct Config {
     pub inbox_dir: Option<PathBuf>,
     /// HTTP listen address (`BIND_ADDR`).
     pub bind_addr: SocketAddr,
+    /// How often the inbox is scanned (`INBOX_POLL_SECS`).
+    pub inbox_poll: Duration,
     /// Maximum accepted upload size in bytes (`MAX_UPLOAD_BYTES`).
     pub max_upload_bytes: usize,
+    /// OCR models (`OCR_MODELS_DIR`), language (`OCR_LANGUAGE`) and the ONNX
+    /// Runtime library (`ORT_DYLIB_PATH`). Only checked when OCR is needed.
+    pub ocr: OcrConfig,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -70,6 +79,25 @@ impl Config {
             },
         };
 
+        let inbox_poll = match get("INBOX_POLL_SECS") {
+            None => Duration::from_secs(DEFAULT_INBOX_POLL_SECS),
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(secs) if secs > 0 => Duration::from_secs(secs),
+                _ => return Err(invalid("INBOX_POLL_SECS", "expected a positive integer")),
+            },
+        };
+
+        let ocr = OcrConfig {
+            models_dir: get("OCR_MODELS_DIR").map(PathBuf::from),
+            language: match get("OCR_LANGUAGE") {
+                None => OcrLanguage::default(),
+                Some(raw) => raw
+                    .parse()
+                    .map_err(|e: String| invalid("OCR_LANGUAGE", &e))?,
+            },
+            ort_dylib: get("ORT_DYLIB_PATH").map(PathBuf::from),
+        };
+
         Ok(Self {
             database_url,
             meili_url,
@@ -79,7 +107,9 @@ impl Config {
                 .into(),
             inbox_dir: get("INBOX_DIR").map(PathBuf::from),
             bind_addr,
+            inbox_poll,
             max_upload_bytes,
+            ocr,
         })
     }
 }
@@ -104,7 +134,9 @@ impl fmt::Debug for Config {
             .field("originals_dir", &self.originals_dir)
             .field("inbox_dir", &self.inbox_dir)
             .field("bind_addr", &self.bind_addr)
+            .field("inbox_poll", &self.inbox_poll)
             .field("max_upload_bytes", &self.max_upload_bytes)
+            .field("ocr", &self.ocr)
             .finish()
     }
 }
@@ -163,6 +195,8 @@ mod tests {
         assert_eq!(config.inbox_dir, None);
         assert_eq!(config.bind_addr, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(config.max_upload_bytes, 50 * 1024 * 1024);
+        assert_eq!(config.inbox_poll, Duration::from_secs(30));
+        assert_eq!(config.ocr, OcrConfig::default());
     }
 
     #[test]
@@ -175,6 +209,10 @@ mod tests {
             ("INBOX_DIR", "/srv/inbox"),
             ("BIND_ADDR", "0.0.0.0:9000"),
             ("MAX_UPLOAD_BYTES", "1024"),
+            ("INBOX_POLL_SECS", "5"),
+            ("OCR_MODELS_DIR", "/srv/models"),
+            ("OCR_LANGUAGE", "latin"),
+            ("ORT_DYLIB_PATH", "/usr/lib/libonnxruntime.so"),
         ])
         .unwrap();
         assert_eq!(config.meili_url, "https://search.example.com");
@@ -183,6 +221,15 @@ mod tests {
         assert_eq!(config.inbox_dir, Some(PathBuf::from("/srv/inbox")));
         assert_eq!(config.bind_addr, "0.0.0.0:9000".parse().unwrap());
         assert_eq!(config.max_upload_bytes, 1024);
+        assert_eq!(config.inbox_poll, Duration::from_secs(5));
+        assert_eq!(
+            config.ocr,
+            OcrConfig {
+                models_dir: Some(PathBuf::from("/srv/models")),
+                language: OcrLanguage::Latin,
+                ort_dylib: Some(PathBuf::from("/usr/lib/libonnxruntime.so")),
+            }
+        );
     }
 
     #[test]
@@ -206,6 +253,8 @@ mod tests {
             ("MAX_UPLOAD_BYTES", "0"),
             ("MAX_UPLOAD_BYTES", "-5"),
             ("MAX_UPLOAD_BYTES", "lots"),
+            ("INBOX_POLL_SECS", "0"),
+            ("OCR_LANGUAGE", "klingon"),
         ];
         for (key, value) in cases {
             let mut vars = vec![("DATABASE_URL", DB)];

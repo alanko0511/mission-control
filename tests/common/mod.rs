@@ -1,0 +1,70 @@
+//! Shared helpers for the integration tests.
+
+#![allow(dead_code)]
+
+pub mod pdf;
+
+use std::sync::Arc;
+
+use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
+use mission_control::http::AppState;
+use mission_control::ingest::Ingestor;
+use mission_control::originals::OriginalsStore;
+use mission_control::search::{MemoryIndex, SearchIndex};
+use sqlx::PgPool;
+use tempfile::TempDir;
+
+/// Returns `"extracted <n> bytes"` for every file, or the configured error.
+pub struct FakeExtractor(pub Result<(), ExtractError>);
+
+impl Extractor for FakeExtractor {
+    fn extract(&self, bytes: &[u8], _: FileKind) -> Result<Extracted, ExtractError> {
+        self.0.clone().map(|()| Extracted {
+            markdown: format!("extracted {} bytes", bytes.len()),
+            method: Method::Anydoc,
+        })
+    }
+}
+
+pub fn ok_extractor() -> Arc<dyn Extractor> {
+    Arc::new(FakeExtractor(Ok(())))
+}
+
+/// An ingestor over a fresh temp originals dir (kept alive by the returned
+/// `TempDir`) and the given extractor and index.
+pub struct Harness {
+    pub ingestor: Arc<Ingestor>,
+    pub index: Arc<MemoryIndex>,
+    pub originals: TempDir,
+}
+
+impl Harness {
+    pub fn new(db: &PgPool, extractor: Arc<dyn Extractor>, index: MemoryIndex) -> Self {
+        let originals = tempfile::tempdir().unwrap();
+        let index = Arc::new(index);
+        let ingestor = Arc::new(Ingestor::new(
+            db.clone(),
+            OriginalsStore::new(originals.path()),
+            extractor,
+            index.clone() as Arc<dyn SearchIndex>,
+        ));
+        Self {
+            ingestor,
+            index,
+            originals,
+        }
+    }
+
+    pub fn basic(db: &PgPool) -> Self {
+        Self::new(db, ok_extractor(), MemoryIndex::default())
+    }
+
+    pub fn state(&self, db: &PgPool, max_upload_bytes: usize) -> AppState {
+        AppState {
+            db: db.clone(),
+            search: self.index.clone(),
+            ingestor: self.ingestor.clone(),
+            max_upload_bytes,
+        }
+    }
+}

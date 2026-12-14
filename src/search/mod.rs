@@ -1,0 +1,172 @@
+//! Search index: a derived copy of documents and records, rebuilt from
+//! Postgres at any time with `mission-control reindex`.
+//!
+//! [`SearchIndex`] is the seam: [`Meili`] talks to Meilisearch,
+//! [`MemoryIndex`] keeps entries in memory (tests, or running without a
+//! search server).
+
+mod meili;
+mod memory;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+pub use meili::Meili;
+pub use memory::MemoryIndex;
+
+/// Index uids.
+pub const DOCUMENTS: &str = "documents";
+pub const RECORDS: &str = "records";
+
+/// Rows sent to the index per batch during a reindex.
+const BATCH: i64 = 500;
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("search index: {0}")]
+pub struct SearchError(pub String);
+
+#[async_trait]
+pub trait SearchIndex: Send + Sync {
+    async fn is_healthy(&self) -> bool;
+    /// Create the indexes and apply their settings (idempotent).
+    async fn configure(&self) -> Result<(), SearchError>;
+    async fn upsert_documents(&self, entries: &[DocumentEntry]) -> Result<(), SearchError>;
+    async fn upsert_records(&self, entries: &[RecordEntry]) -> Result<(), SearchError>;
+    /// Remove every entry from both indexes (settings are kept).
+    async fn clear(&self) -> Result<(), SearchError>;
+}
+
+/// A document as indexed. Dates are `YYYY-MM-DD` strings for display plus
+/// `*_ts` Unix timestamps, because Meilisearch range filters and sorting
+/// only work on numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DocumentEntry {
+    pub id: i64,
+    pub title: Option<String>,
+    pub original_filename: String,
+    pub mime: String,
+    pub correspondent: Option<String>,
+    pub doc_type: Option<String>,
+    pub doc_date: Option<String>,
+    pub doc_date_ts: Option<i64>,
+    pub owner: Option<String>,
+    pub tags: Vec<String>,
+    pub amounts: serde_json::Value,
+    pub source: Option<String>,
+    pub extraction_status: String,
+    pub markdown: Option<String>,
+    pub created_at_ts: i64,
+}
+
+/// A record as indexed. `amount` is a float here (filtering and sorting
+/// only); Postgres keeps the exact decimal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct RecordEntry {
+    pub id: i64,
+    pub kind: String,
+    pub source: String,
+    pub external_id: String,
+    pub occurred_on: String,
+    pub occurred_on_ts: i64,
+    pub period_start: Option<String>,
+    pub period_end: Option<String>,
+    pub amount: Option<f64>,
+    pub currency: Option<String>,
+    pub account_id: Option<i64>,
+    pub account: Option<String>,
+    pub document_id: Option<i64>,
+    pub counterparty: Option<String>,
+    pub description: Option<String>,
+    pub data: serde_json::Value,
+}
+
+const DOCUMENT_SELECT: &str = "
+    SELECT d.id, d.title, d.original_filename, d.mime, d.correspondent, d.doc_type,
+           to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date,
+           extract(epoch FROM d.doc_date)::bigint AS doc_date_ts,
+           p.name AS owner, d.tags, d.amounts, d.source, d.extraction_status, d.markdown,
+           extract(epoch FROM d.created_at)::bigint AS created_at_ts
+    FROM documents d LEFT JOIN people p ON p.id = d.owner_id";
+
+const RECORD_SELECT: &str = "
+    SELECT r.id, r.kind, r.source, r.external_id,
+           to_char(r.occurred_on, 'YYYY-MM-DD') AS occurred_on,
+           extract(epoch FROM r.occurred_on)::bigint AS occurred_on_ts,
+           to_char(r.period_start, 'YYYY-MM-DD') AS period_start,
+           to_char(r.period_end, 'YYYY-MM-DD') AS period_end,
+           r.amount::float8 AS amount, r.currency, r.account_id,
+           a.institution || ' / ' || a.name AS account,
+           r.document_id, r.counterparty, r.description, r.data
+    FROM records r LEFT JOIN accounts a ON a.id = r.account_id";
+
+/// Load one document from Postgres and (re)index it.
+pub async fn index_document(
+    pool: &PgPool,
+    index: &dyn SearchIndex,
+    id: i64,
+) -> Result<(), ReindexError> {
+    let entry: DocumentEntry = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{DOCUMENT_SELECT} WHERE d.id = $1"
+    )))
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    index.upsert_documents(&[entry]).await?;
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReindexError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Search(#[from] SearchError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexStats {
+    pub documents: usize,
+    pub records: usize,
+}
+
+/// Rebuild both indexes from Postgres: apply settings, clear, then send all
+/// rows in id order, in batches.
+pub async fn reindex(pool: &PgPool, index: &dyn SearchIndex) -> Result<ReindexStats, ReindexError> {
+    index.configure().await?;
+    index.clear().await?;
+
+    let mut stats = ReindexStats {
+        documents: 0,
+        records: 0,
+    };
+    let mut after = 0_i64;
+    loop {
+        let batch: Vec<DocumentEntry> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{DOCUMENT_SELECT} WHERE d.id > $1 ORDER BY d.id LIMIT $2"
+        )))
+        .bind(after)
+        .bind(BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = batch.last() else { break };
+        after = last.id;
+        index.upsert_documents(&batch).await?;
+        stats.documents += batch.len();
+    }
+    let mut after = 0_i64;
+    loop {
+        let batch: Vec<RecordEntry> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{RECORD_SELECT} WHERE r.id > $1 ORDER BY r.id LIMIT $2"
+        )))
+        .bind(after)
+        .bind(BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = batch.last() else { break };
+        after = last.id;
+        index.upsert_records(&batch).await?;
+        stats.records += batch.len();
+    }
+    Ok(stats)
+}

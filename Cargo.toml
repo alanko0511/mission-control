@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 anydoc = "0.2.5"
+async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -23,15 +24,15 @@ oar-ocr = { version = "0.11.2", default-features = false, features = ["simd"] }
 # (ORT_DYLIB_PATH), so builds stay offline and the server runs without it.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "json", "chrono"] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "fs", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-serde_json = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

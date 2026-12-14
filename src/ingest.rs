@@ -1,0 +1,457 @@
+//! Document ingestion: the one entry point used by the HTTP upload, the
+//! inbox watcher and the MCP `upload_document` tool.
+//!
+//! [`Ingestor::ingest`] validates the metadata, then, tracked by an
+//! `ingestion_jobs` row: deduplicates by SHA-256, stores the original,
+//! extracts Markdown, inserts the `documents` row and indexes it.
+//! Extraction failures do not fail the ingest: the document is kept with
+//! `extraction_status = 'failed'` or `'unsupported'` and the reason.
+//! A search-index failure is logged only; `reindex` repairs the index.
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tokio::sync::Semaphore;
+
+use crate::digest;
+use crate::extract::{ExtractError, Extracted, Extractor, FileKind};
+use crate::originals::OriginalsStore;
+use crate::search::{self, SearchIndex};
+
+/// Extraction (especially OCR) is CPU-heavy; cap how many run at once.
+const CONCURRENT_EXTRACTIONS: usize = 2;
+const MAX_FILENAME_CHARS: usize = 255;
+
+/// Metadata supplied with an upload. Every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Metadata {
+    pub title: Option<String>,
+    pub correspondent: Option<String>,
+    pub doc_type: Option<String>,
+    pub doc_date: Option<NaiveDate>,
+    /// Person name; created in `people` if it does not exist yet.
+    pub owner: Option<String>,
+    pub amounts: Vec<Amount>,
+    pub tags: Vec<String>,
+}
+
+/// One amount on a document, e.g. `{"label": "total", "amount": "42.50", "currency": "CAD"}`.
+/// `amount` is a decimal string so no precision is lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Amount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub amount: String,
+    pub currency: String,
+}
+
+/// A file to ingest.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub metadata: Metadata,
+    /// Who supplied it: a bot name, `ui` or `inbox`.
+    pub source: String,
+    /// Stored in `documents.extra` (must be a JSON object).
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Ingested {
+    pub document_id: i64,
+    pub job_id: i64,
+    /// True if a document with the same bytes already existed; it is
+    /// returned unchanged (the new metadata is ignored).
+    pub duplicate: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    /// The caller sent something unusable (HTTP 400).
+    #[error("{0}")]
+    Invalid(String),
+    #[error("cannot store the original: {0}")]
+    Storage(#[from] std::io::Error),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+pub struct Ingestor {
+    db: PgPool,
+    store: OriginalsStore,
+    extractor: Arc<dyn Extractor>,
+    search: Arc<dyn SearchIndex>,
+    extractions: Semaphore,
+}
+
+impl Ingestor {
+    pub fn new(
+        db: PgPool,
+        store: OriginalsStore,
+        extractor: Arc<dyn Extractor>,
+        search: Arc<dyn SearchIndex>,
+    ) -> Self {
+        Self {
+            db,
+            store,
+            extractor,
+            search,
+            extractions: Semaphore::new(CONCURRENT_EXTRACTIONS),
+        }
+    }
+
+    pub fn store(&self) -> &OriginalsStore {
+        &self.store
+    }
+
+    pub async fn ingest(&self, upload: Upload) -> Result<Ingested, IngestError> {
+        let filename = clean_filename(&upload.filename);
+        let metadata = normalize(upload.metadata)?;
+        if upload.bytes.is_empty() {
+            return Err(IngestError::Invalid("the file is empty".into()));
+        }
+        let source = upload.source.trim().to_owned();
+
+        let job_id: i64 = sqlx::query_scalar(
+            "INSERT INTO ingestion_jobs (status, source, original_filename, attempts, started_at)
+             VALUES ('running', $1, $2, 1, now())
+             RETURNING id",
+        )
+        .bind(&source)
+        .bind(&filename)
+        .fetch_one(&self.db)
+        .await?;
+
+        let pending = Pending {
+            filename,
+            bytes: Arc::new(upload.bytes),
+            metadata,
+            source,
+            extra: upload.extra,
+        };
+        match self.run(pending).await {
+            Ok((document_id, duplicate)) => {
+                sqlx::query(
+                    "UPDATE ingestion_jobs
+                     SET status = 'succeeded', document_id = $2, finished_at = now()
+                     WHERE id = $1",
+                )
+                .bind(job_id)
+                .bind(document_id)
+                .execute(&self.db)
+                .await?;
+                Ok(Ingested {
+                    document_id,
+                    job_id,
+                    duplicate,
+                })
+            }
+            Err(e) => {
+                let recorded = sqlx::query(
+                    "UPDATE ingestion_jobs
+                     SET status = 'failed', error = $2, finished_at = now()
+                     WHERE id = $1",
+                )
+                .bind(job_id)
+                .bind(e.to_string())
+                .execute(&self.db)
+                .await;
+                if let Err(db) = recorded {
+                    tracing::error!(job_id, "cannot mark ingestion job failed: {db}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns `(document_id, duplicate)`.
+    async fn run(&self, upload: Pending) -> Result<(i64, bool), IngestError> {
+        let sha256 = digest::sha256_hex(&upload.bytes);
+        if let Some(id) = self.find(&sha256).await? {
+            return Ok((id, true));
+        }
+
+        let kind = FileKind::detect(&upload.bytes, &upload.filename);
+        let file_ref = {
+            let (store, sha256, filename, bytes) = (
+                self.store.clone(),
+                sha256.clone(),
+                upload.filename.clone(),
+                upload.bytes.clone(),
+            );
+            tokio::task::spawn_blocking(move || store.put(&sha256, &filename, &bytes))
+                .await
+                .map_err(std::io::Error::other)??
+        };
+
+        let extraction = self.extract(upload.bytes.clone(), kind).await;
+        let (markdown, method, status, error) = match extraction {
+            Ok(Extracted { markdown, method }) => {
+                (Some(markdown), method.as_str(), "succeeded", None)
+            }
+            Err(ExtractError::Unsupported(reason)) => (
+                None,
+                "none",
+                "unsupported",
+                Some(format!("unsupported: {reason}")),
+            ),
+            Err(ExtractError::Failed(reason)) => (None, "none", "failed", Some(reason)),
+        };
+        if let Some(error) = &error {
+            tracing::warn!(file = %upload.filename, %sha256, "extraction did not succeed: {error}");
+        }
+
+        let metadata = &upload.metadata;
+        let owner_id = match &metadata.owner {
+            Some(name) => Some(self.person(name).await?),
+            None => None,
+        };
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO documents (
+                 sha256, file_ref, mime, original_filename, size_bytes, title, correspondent,
+                 doc_type, doc_date, owner_id, amounts, tags, markdown, extraction_method,
+                 extraction_status, extraction_error, source, extra)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+             ON CONFLICT (sha256) DO NOTHING
+             RETURNING id",
+        )
+        .bind(&sha256)
+        .bind(&file_ref)
+        .bind(kind.mime(&upload.filename))
+        .bind(&upload.filename)
+        .bind(i64::try_from(upload.bytes.len()).unwrap_or(i64::MAX))
+        .bind(&metadata.title)
+        .bind(&metadata.correspondent)
+        .bind(&metadata.doc_type)
+        .bind(metadata.doc_date)
+        .bind(owner_id)
+        .bind(sqlx::types::Json(&metadata.amounts))
+        .bind(&metadata.tags)
+        .bind(&markdown)
+        .bind(method)
+        .bind(status)
+        .bind(&error)
+        .bind(&upload.source)
+        .bind(sqlx::types::Json(&upload.extra))
+        .fetch_optional(&self.db)
+        .await?;
+
+        let Some(id) = inserted else {
+            // Lost a race with a concurrent upload of the same bytes.
+            let id = self.find(&sha256).await?.ok_or(sqlx::Error::RowNotFound)?;
+            return Ok((id, true));
+        };
+        if let Err(e) = search::index_document(&self.db, self.search.as_ref(), id).await {
+            tracing::warn!(
+                document_id = id,
+                "document stored but not indexed (run reindex): {e}"
+            );
+        }
+        Ok((id, false))
+    }
+
+    async fn extract(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        kind: FileKind,
+    ) -> Result<Extracted, ExtractError> {
+        let _permit = self
+            .extractions
+            .acquire()
+            .await
+            .expect("semaphore is never closed");
+        let extractor = self.extractor.clone();
+        tokio::task::spawn_blocking(move || extractor.extract(&bytes, kind))
+            .await
+            .unwrap_or_else(|e| Err(ExtractError::Failed(format!("extractor crashed: {e}"))))
+    }
+
+    async fn find(&self, sha256: &str) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar("SELECT id FROM documents WHERE sha256 = $1")
+            .bind(sha256)
+            .fetch_optional(&self.db)
+            .await
+    }
+
+    /// Id of the person called `name`, created if needed.
+    async fn person(&self, name: &str) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO people (name) VALUES ($1)
+             ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+             RETURNING id",
+        )
+        .bind(name)
+        .fetch_one(&self.db)
+        .await
+    }
+}
+
+struct Pending {
+    filename: String,
+    bytes: Arc<Vec<u8>>,
+    metadata: Metadata,
+    source: String,
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Keep only the final path component, without control characters, so a
+/// client-supplied name is safe to display and to use as a download name.
+pub fn clean_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_FILENAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "upload".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Trim text fields (blank becomes unset), dedupe tags, validate amounts.
+fn normalize(metadata: Metadata) -> Result<Metadata, IngestError> {
+    let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let mut tags: Vec<String> = Vec::new();
+    for tag in metadata.tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    let amounts = metadata
+        .amounts
+        .into_iter()
+        .map(|amount| {
+            let value = amount.amount.trim();
+            if !is_decimal(value) {
+                return Err(IngestError::Invalid(format!(
+                    "amount {value:?} is not a decimal number like \"-12.50\""
+                )));
+            }
+            let currency = amount.currency.trim().to_ascii_uppercase();
+            if currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()) {
+                return Err(IngestError::Invalid(format!(
+                    "currency {:?} is not an ISO 4217 code like \"CAD\"",
+                    amount.currency
+                )));
+            }
+            Ok(Amount {
+                label: text(amount.label),
+                amount: value.to_owned(),
+                currency,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Metadata {
+        title: text(metadata.title),
+        correspondent: text(metadata.correspondent),
+        doc_type: text(metadata.doc_type),
+        doc_date: metadata.doc_date,
+        owner: text(metadata.owner),
+        amounts,
+        tags,
+    })
+}
+
+/// `-?digits(.digits)?`
+fn is_decimal(value: &str) -> bool {
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (whole, fraction) = match unsigned.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (unsigned, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    digits(whole) && fraction.is_none_or(digits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filenames_lose_paths_and_control_characters() {
+        assert_eq!(clean_filename("statement.pdf"), "statement.pdf");
+        assert_eq!(clean_filename("../../etc/passwd"), "passwd");
+        assert_eq!(clean_filename("C:\\scans\\Bill 03.pdf"), "Bill 03.pdf");
+        assert_eq!(clean_filename("evil\r\nname.pdf"), "evilname.pdf");
+        for empty in ["", "   ", "dir/", "..", "/"] {
+            assert_eq!(clean_filename(empty), "upload", "{empty:?}");
+        }
+        assert_eq!(clean_filename(&"a".repeat(300)).chars().count(), 255);
+    }
+
+    #[test]
+    fn decimals() {
+        for ok in ["0", "12", "-12.50", "1234567.0001"] {
+            assert!(is_decimal(ok), "{ok}");
+        }
+        for bad in ["", "-", "1.", ".5", "1,5", "1e3", "12.5.0", "+1", " 1"] {
+            assert!(!is_decimal(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn metadata_is_trimmed_and_deduplicated() {
+        let metadata = normalize(Metadata {
+            title: Some("  ".into()),
+            correspondent: Some(" Example Utility ".into()),
+            tags: vec![" bills ".into(), "bills".into(), "".into(), "2026".into()],
+            amounts: vec![Amount {
+                label: Some(" total ".into()),
+                amount: " 42.50 ".into(),
+                currency: "cad".into(),
+            }],
+            ..Metadata::default()
+        })
+        .unwrap();
+        assert_eq!(metadata.title, None);
+        assert_eq!(metadata.correspondent.as_deref(), Some("Example Utility"));
+        assert_eq!(metadata.tags, ["bills", "2026"]);
+        assert_eq!(
+            metadata.amounts,
+            [Amount {
+                label: Some("total".into()),
+                amount: "42.50".into(),
+                currency: "CAD".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn bad_amounts_are_rejected() {
+        for (amount, currency) in [("12,50", "CAD"), ("12.50", "dollars"), ("1", "C1D")] {
+            let result = normalize(Metadata {
+                amounts: vec![Amount {
+                    label: None,
+                    amount: amount.into(),
+                    currency: currency.into(),
+                }],
+                ..Metadata::default()
+            });
+            assert!(
+                matches!(result, Err(IngestError::Invalid(_))),
+                "{amount} {currency}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_json_shape() {
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "doc_date": "2026-03-31",
+            "amounts": [{"amount": "10", "currency": "EUR"}],
+            "tags": ["a"]
+        }))
+        .unwrap();
+        assert_eq!(metadata.doc_date, NaiveDate::from_ymd_opt(2026, 3, 31));
+        assert!(serde_json::from_value::<Metadata>(serde_json::json!({"bogus": 1})).is_err());
+    }
+}
