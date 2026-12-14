@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata, Upload};
+use crate::query::{self, Preset, QueryError, QueryResult};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
 use crate::search::{DocumentHit, RecordEntry, SearchRequest, Target};
 use crate::tokens::{Bot, Scope};
@@ -81,7 +82,15 @@ fn internal(e: impl std::fmt::Display) -> String {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct Placeholder {}
+#[serde(deny_unknown_fields)]
+pub struct QueryParams {
+    /// One read-only statement (SELECT, WITH, VALUES or TABLE).
+    #[serde(default)]
+    pub sql: Option<String>,
+    /// A named query instead of `sql`.
+    #[serde(default)]
+    pub preset: Option<Preset>,
+}
 
 /// Most hits per index a search may ask for.
 const MAX_SEARCH_LIMIT: usize = 100;
@@ -274,14 +283,31 @@ impl Tools {
         }))
     }
 
-    #[tool(description = "Read-only SQL or a named preset query.")]
+    #[tool(
+        description = "Query Postgres read-only. Give either `sql` (one SELECT/WITH/VALUES/TABLE \
+                       statement; runs in a read-only transaction with a timeout and a row \
+                       cap) or `preset` (spending_by_counterparty {from, to}, monthly_totals \
+                       {kind, from, to}, latest_balances {as_of}). Tables: documents, records, \
+                       accounts, people. Rows come back as JSON objects; cast numerics to text \
+                       (amount::text) for exact decimals. Requires the read scope."
+    )]
     async fn query(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(_): Parameters<Placeholder>,
-    ) -> Result<Json<serde_json::Value>, String> {
+        Parameters(params): Parameters<QueryParams>,
+    ) -> Result<Json<QueryResult>, String> {
         authorize(&parts, Scope::Read)?;
-        Err("not implemented yet".into())
+        let state = &self.state;
+        let result = match (params.sql, params.preset) {
+            (Some(sql), None) => query::run(&state.db, &sql, &state.sandbox).await,
+            (None, Some(preset)) => query::preset(&state.db, &preset, &state.sandbox).await,
+            _ => return Err("give exactly one of sql or preset".into()),
+        };
+        match result {
+            Ok(result) => Ok(Json(result)),
+            Err(QueryError::Rejected(message)) => Err(message),
+            Err(e) => Err(internal(e)),
+        }
     }
 
     #[tool(

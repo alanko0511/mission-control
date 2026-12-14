@@ -437,3 +437,67 @@ async fn search_finds_documents_and_records_with_filters(db: PgPool) {
         1
     );
 }
+
+#[sqlx::test]
+async fn query_runs_read_only_sql_and_presets(db: PgPool) {
+    let mcp = Mcp::new(db.clone());
+    let bot = mcp.token("bank-bot", &[Scope::Read, Scope::Write]).await;
+    mcp.call(
+        &bot,
+        "add_records",
+        json!({"records": [transaction("tx-1", "-4.50"), transaction("tx-2", "-5.25")]}),
+    )
+    .await;
+
+    let sql = mcp
+        .call(
+            &bot,
+            "query",
+            json!({"sql": "SELECT external_id, amount::text AS amount FROM records ORDER BY 1"}),
+        )
+        .await;
+    assert_eq!(sql["isError"], false, "{sql}");
+    assert_eq!(
+        sql["structuredContent"]["rows"],
+        json!([{"external_id": "tx-1", "amount": "-4.5000"},
+               {"external_id": "tx-2", "amount": "-5.2500"}])
+    );
+    assert_eq!(sql["structuredContent"]["truncated"], false);
+
+    let preset = mcp
+        .call(
+            &bot,
+            "query",
+            json!({"preset": {"name": "spending_by_counterparty",
+                              "from": "2026-03-01", "to": "2026-03-31"}}),
+        )
+        .await;
+    assert_eq!(
+        preset["structuredContent"]["rows"],
+        json!([{"counterparty": "Example Cafe", "currency": "CAD", "spent": "9.75", "transactions": 2}])
+    );
+
+    for write in [
+        "DELETE FROM records",
+        "INSERT INTO records (kind) VALUES ('bill')",
+        "DROP TABLE records",
+        "SELECT 1; DELETE FROM records",
+        "UPDATE api_tokens SET revoked_at = now()",
+    ] {
+        let result = mcp.call(&bot, "query", json!({"sql": write})).await;
+        assert_eq!(result["isError"], true, "{write}: {result}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    for bad in [
+        json!({}),
+        json!({"sql": "SELECT 1", "preset": {"name": "latest_balances"}}),
+    ] {
+        let result = mcp.call(&bot, "query", bad).await;
+        assert_eq!(text(&result), "give exactly one of sql or preset");
+    }
+}
