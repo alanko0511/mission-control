@@ -3,7 +3,7 @@
 //! latest balances) with fixed, parameterized SQL.
 //!
 //! Amounts are exact decimal strings with at least two decimals
-//! ([`money`]). Sums never mix currencies: every total is per currency.
+//! (`listing::money`). Sums never mix currencies: every total is per currency.
 //! "Today" is Postgres's `current_date`, as in the presets.
 
 use chrono::NaiveDate;

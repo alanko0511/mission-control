@@ -4,7 +4,7 @@
 //! These endpoints replace raw SQL for bots, so their SQL is fixed: every
 //! value a caller sends is a bind parameter, and the only fragments put
 //! together at run time are constants chosen by a validated enum (sort
-//! orders) or by this module ([`money`]).
+//! orders) or by this module (`money`).
 
 use chrono::NaiveDate;
 use serde::Serialize;

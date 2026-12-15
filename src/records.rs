@@ -7,6 +7,9 @@
 //! written in one transaction, then indexed. Re-sending a record with the
 //! same values changes nothing (`unchanged`); different values update it in
 //! place (`updated`).
+//!
+//! Also the read side for `/api/v1`: [`list`] (filtered, sorted, paged
+//! records with exact decimal amounts) and [`accounts`].
 
 use chrono::{DateTime, NaiveDate, Utc};
 use schemars::JsonSchema;

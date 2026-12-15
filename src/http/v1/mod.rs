@@ -2,7 +2,11 @@
 //!
 //! Same bearer tokens and scopes as the rest of the bot API (see
 //! [`super::auth`]); every error has the shape in [`error`]. Handlers are
-//! thin adapters over [`crate::operations`], which the MCP tools share.
+//! thin adapters over [`crate::operations`], which the MCP tools share,
+//! and over the read-only list and report services ([`crate::records`],
+//! [`crate::documents`], [`crate::reports`]; paging in [`crate::listing`]).
+//! There is deliberately no SQL endpoint: those services run fixed,
+//! parameterized SQL.
 
 pub mod error;
 mod extract;
