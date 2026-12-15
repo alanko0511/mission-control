@@ -260,7 +260,14 @@ async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
 }
 
 /// Every list and report endpoint, for the checks they share.
-const READ_PATHS: [&str; 3] = ["/api/v1/records", "/api/v1/accounts", "/api/v1/documents"];
+const READ_PATHS: [&str; 6] = [
+    "/api/v1/records",
+    "/api/v1/accounts",
+    "/api/v1/documents",
+    "/api/v1/reports/spending",
+    "/api/v1/reports/monthly",
+    "/api/v1/reports/balances",
+];
 
 #[sqlx::test]
 async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) {
@@ -663,6 +670,8 @@ async fn reports_reject_bad_parameters(db: PgPool) {
             "/api/v1/reports/monthly?from=2026-03-01&to=2026-02-01",
             "from",
         ),
+        ("/api/v1/reports/balances?as_of=today", "as_of"),
+        ("/api/v1/reports/balances?account=x", "account"),
     ] {
         let message = rejected(&api, &token, path).await;
         assert!(message.contains(mentions), "{path}: {message}");
@@ -734,4 +743,85 @@ async fn monthly_defaults_to_the_last_twelve_months(db: PgPool) {
         .json();
     assert_eq!((&body["from"], &body["to"]), (&json!(from), &json!(today)));
     assert_eq!(body["months"], json!([]));
+}
+
+fn balance(external_id: &str, date: &str, amount: Option<&str>, account: Option<&str>) -> Value {
+    let mut balance = json!({
+        "kind": "balance", "external_id": external_id, "occurred_on": date,
+        "amount": amount, "currency": amount.map(|_| "CAD")
+    });
+    if let Some(name) = account {
+        balance["account"] = json!({"institution": "Example Bank", "name": name});
+    }
+    balance
+}
+
+#[sqlx::test]
+async fn balances_are_the_latest_balance_per_account_as_of_a_date(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    api.add_records(json!([
+        balance("chq-jan", "2026-01-31", Some("1000"), Some("Chequing")),
+        balance("chq-feb", "2026-02-28", Some("1520.75"), Some("Chequing")),
+        balance("chq-mar", "2026-03-31", Some("900.10"), Some("Chequing")),
+        balance("chq-unknown", "2026-04-30", None, Some("Chequing")),
+        balance("sav-feb", "2026-02-15", Some("-250.5"), Some("Savings")),
+        balance("loose", "2026-02-01", Some("42"), None),
+        spend("tx", "2026-03-01", "-5.00", "CAD", "Example Cafe"),
+    ]))
+    .await;
+
+    let reply = api
+        .get(Some(&token), "/api/v1/reports/balances?as_of=2026-02-28")
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["as_of"], "2026-02-28");
+    let rows: Vec<(Value, Value, Value)> = body["balances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["account"].clone(),
+                b["occurred_on"].clone(),
+                b["amount"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                json!("Example Bank / Chequing"),
+                json!("2026-02-28"),
+                json!("1520.75")
+            ),
+            (
+                json!("Example Bank / Savings"),
+                json!("2026-02-15"),
+                json!("-250.50")
+            ),
+            (Value::Null, json!("2026-02-01"), json!("42.00")),
+        ]
+    );
+    let chequing = &body["balances"][0];
+    assert!(chequing["account_id"].is_i64());
+    assert_eq!(chequing["currency"], "CAD");
+    assert!(chequing["record_id"].is_i64());
+
+    let earlier = api
+        .get(Some(&token), "/api/v1/reports/balances?as_of=2026-02-27")
+        .await
+        .json();
+    assert_eq!(earlier["balances"][0]["amount"], "1000.00");
+
+    let latest = api
+        .get(Some(&token), "/api/v1/reports/balances")
+        .await
+        .json();
+    assert!(latest["as_of"].is_string(), "defaults to today: {latest}");
+    assert_eq!(latest["balances"][0]["amount"], "900.10");
+    assert_eq!(latest["balances"][0]["occurred_on"], "2026-03-31");
 }

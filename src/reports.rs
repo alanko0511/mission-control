@@ -181,3 +181,58 @@ pub async fn monthly(pool: &PgPool, params: MonthlyParams) -> Result<Monthly, Li
         months,
     })
 }
+
+/// Query parameters of `GET /api/v1/reports/balances`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BalancesParams {
+    /// YYYY-MM-DD (default: today).
+    #[serde(default)]
+    pub as_of: Option<NaiveDate>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Balance {
+    /// `null` for balance records without an account (one row per currency).
+    pub account_id: Option<i64>,
+    /// "Institution / Name".
+    pub account: Option<String>,
+    /// The date of the balance record used.
+    pub occurred_on: NaiveDate,
+    pub amount: String,
+    pub currency: Option<String>,
+    /// The balance record used.
+    pub record_id: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Balances {
+    pub as_of: NaiveDate,
+    /// By account label (no account last), then currency.
+    pub balances: Vec<Balance>,
+}
+
+/// Per account and currency, the latest `balance` record with an amount
+/// on or before `as_of` (a later record on the same day wins by id).
+pub async fn balances(pool: &PgPool, params: BalancesParams) -> Result<Balances, ListError> {
+    let as_of: NaiveDate = sqlx::query_scalar("SELECT coalesce($1::date, current_date)")
+        .bind(params.as_of)
+        .fetch_one(pool)
+        .await?;
+    let balances = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT account_id, account, occurred_on, {amount} AS amount, currency, record_id
+         FROM (SELECT DISTINCT ON (r.account_id, r.currency)
+                      r.account_id, a.institution || ' / ' || a.name AS account,
+                      r.occurred_on, r.amount, r.currency, r.id AS record_id
+               FROM records r LEFT JOIN accounts a ON a.id = r.account_id
+               WHERE r.kind = 'balance' AND r.amount IS NOT NULL
+                 AND r.occurred_on <= $1::date
+               ORDER BY r.account_id, r.currency, r.occurred_on DESC, r.id DESC) latest
+         ORDER BY account, currency",
+        amount = money("amount"),
+    )))
+    .bind(as_of)
+    .fetch_all(pool)
+    .await?;
+    Ok(Balances { as_of, balances })
+}
