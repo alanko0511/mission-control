@@ -106,6 +106,17 @@ pub enum Command {
         /// Document id.
         id: i64,
     },
+    /// Download a document's original file, verified by SHA-256.
+    Download {
+        /// Document id.
+        id: i64,
+        /// File or directory to write to, or - for stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
     /// Upload a document file with a description and metadata.
     Upload(UploadArgs),
     /// Replace a document's description.

@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod config;
+mod download;
 mod error;
 mod exit;
 mod upload;
@@ -40,6 +41,26 @@ fn run(cli: Cli) -> Result<()> {
         Command::Get { id } => {
             let client = client()?;
             print_json(&client.get_json(&format!("/documents/{id}"), &[])?)
+        }
+        Command::Download { id, out, force } => {
+            let target = download::Target::new(out.as_deref());
+            let (headers, body) = client()?.get_file(&format!("/documents/{id}/file"))?;
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let meta = download::Meta {
+                id,
+                filename: download::filename(header("content-disposition").as_deref(), id),
+                mime: header("content-type"),
+                sha256: header("x-content-sha256"),
+            };
+            match download::save(&meta, body, &target, force)? {
+                Some(result) => print_json(&result),
+                None => Ok(()),
+            }
         }
         Command::Upload(args) => {
             let prepared = upload::Prepared::new(&args)?;

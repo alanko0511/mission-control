@@ -19,6 +19,9 @@ pub enum Method {
     Post,
 }
 
+/// Largest JSON reply read (a document's extracted text can be long).
+const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
 pub struct Client {
     agent: Agent,
     config: Config,
@@ -63,6 +66,21 @@ impl Client {
             .call()
             .map_err(network)?;
         json(check(response)?)
+    }
+
+    /// `GET` a file: its headers and a streaming reader of its bytes.
+    pub fn get_file(
+        &self,
+        path: &str,
+    ) -> Result<(ureq::http::HeaderMap, ureq::BodyReader<'static>)> {
+        let response = self
+            .agent
+            .get(self.url(path))
+            .header("Authorization", self.bearer())
+            .call()
+            .map_err(network)?;
+        let (parts, body) = check(response)?.into_parts();
+        Ok((parts.headers, body.into_reader()))
     }
 
     /// `POST` a `multipart/form-data` body.
@@ -135,6 +153,8 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
 fn json(mut response: Response<Body>) -> Result<Value> {
     let body = response
         .body_mut()
+        .with_config()
+        .limit(MAX_JSON_BYTES)
         .read_to_string()
         .map_err(|e| Error::new(Exit::Network, format!("cannot read the response: {e}")))?;
     serde_json::from_str(&body)
