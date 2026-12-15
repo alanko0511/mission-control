@@ -7,6 +7,11 @@ of a private denylist. Inputs (env, all optional): HYGIENE_DENYLIST or
 MC_HYGIENE_DENYLIST_FILE, HYGIENE_BASE_SHA, HYGIENE_HEAD_SHA,
 HYGIENE_PR_TITLE, HYGIENE_PR_BODY. Exceptions: scripts/hygiene-allow.txt.
 
+--extra-path DIR (repeatable) also scans every file under DIR, a directory
+outside the repository such as CI evidence: contents line by line (files
+with NUL bytes are listed by name, not scanned) and each file's path
+relative to DIR. The allow file never exempts these files.
+
 CI logs are public: a hit prints only its location and the pattern's name
 or private pattern number, never the matched text, the line or the
 pattern, and never the path of a file whose path matched.
@@ -15,6 +20,7 @@ Run from anywhere inside the repository; tests: scripts/test-hygiene.sh.
 Standard library only. Exit status 0 clean, 1 on any hit or error.
 """
 
+import argparse
 import fnmatch
 import ipaddress
 import os
@@ -365,10 +371,50 @@ def scan_commits(report):
     return count
 
 
-def run():
+def scan_extra(report, directory):
+    """Scan the files under <directory> (not part of the repository): hits
+    are reported as extra:<relative path>:<line>, or "extra file path" for
+    a path that matched (then the path is never printed). Returns
+    (files scanned, binary files listed)."""
+    if not os.path.isdir(directory) or os.path.islink(directory):
+        raise ConfigError("--extra-path is not a directory")
+    scanned = binary = 0
+    for parent, subdirectories, names in os.walk(directory):
+        subdirectories.sort()
+        for name in sorted(names):
+            full = os.path.join(parent, name)
+            path = os.path.relpath(full, directory)
+            hits = [
+                *dict.fromkeys(generic_hits(path, "")),
+                *report.private_hits(scrub(path)),
+            ]
+            for selector in hits:
+                # path None: allow entries never exempt extra files.
+                report.add(None, selector, "extra file path")
+            label = "extra file with a flagged path" if hits else f"extra:{path}"
+            scanned += 1
+            if os.path.islink(full) or not os.path.isfile(full):
+                report.add(None, "not-a-regular-file", label)
+                continue
+            with open(full, "rb") as f:
+                data = f.read()
+            if b"\0" in data:
+                binary += 1
+                print(f"extra file not scanned (binary): {label.removeprefix('extra:')}")
+                continue
+            report.scan(
+                lambda n, label=label: f"{label}:{n}",
+                data.decode("utf-8", "replace"),
+                lambda line: generic_hits(line, ""),
+            )
+    return scanned, binary
+
+
+def run(extra_paths=()):
     # The denylist first: a relative MC_HYGIENE_DENYLIST_FILE is relative
     # to where the check was started.
     private = load_denylist()
+    extra_paths = [os.path.abspath(p) for p in extra_paths]
     os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
     errors = []
     allow = load_allow(errors)
@@ -380,6 +426,11 @@ def run():
     report = Report(private, allow)
     files = scan_files(report)
     commit_count = scan_commits(report)
+    extra_files = extra_binary = 0
+    for directory in extra_paths:
+        files_here, binary_here = scan_extra(report, directory)
+        extra_files += files_here
+        extra_binary += binary_here
     for name, var in (("pr-title", "HYGIENE_PR_TITLE"), ("pr-body", "HYGIENE_PR_BODY")):
         report.scan(lambda n, name=name: name, os.environ.get(var, ""), text_hits)
     for entry in allow:
@@ -393,15 +444,29 @@ def run():
     failed = bool(hits or errors)
     print(
         f"hygiene: files scanned: {files}; commits scanned: {commit_count}; "
-        f"private denylist: {applied}; "
+        + (
+            f"extra files scanned: {extra_files} ({extra_binary} binary, names only); "
+            if extra_paths
+            else ""
+        )
+        + f"private denylist: {applied}; "
         + (f"FAILED ({len(hits)} hits, {len(errors)} errors)" if failed else "OK")
     )
     return 1 if failed else 0
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Repo hygiene check (CONTRIBUTING.md).")
+    parser.add_argument(
+        "--extra-path",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="also scan the files under DIR (e.g. CI evidence); repeatable",
+    )
+    args = parser.parse_args()
     try:
-        return run()
+        return run(args.extra_path)
     except ConfigError as e:
         print(f"hygiene: FAIL: {e}")
     except Exception as e:  # noqa: BLE001

@@ -45,12 +45,18 @@ denylist() {
 
 # Run the checker in the fixture repo, isolated from the caller's
 # environment (CI runs these tests with the real denylist in env); extra
-# env as leading VAR=value.
+# env as leading VAR=value, then the checker's arguments.
 run() {
+  local vars=()
+  while (($#)) && [[ $1 == *=* && $1 != -* ]]; do
+    vars+=("$1")
+    shift
+  done
   (cd "$REPO" && env -u HYGIENE_DENYLIST -u MC_HYGIENE_DENYLIST_FILE \
     -u HYGIENE_BASE_SHA -u HYGIENE_HEAD_SHA -u HYGIENE_PR_TITLE -u HYGIENE_PR_BODY \
-    -u GITHUB_ACTIONS "$@" python3 "$CHECKER") >"$WORK/case/out" 2>&1
+    -u GITHUB_ACTIONS "${vars[@]}" python3 "$CHECKER" "$@") >"$WORK/case/out" 2>&1
 }
+CHECKER_ARGS_EXTRA=--extra-path
 
 output() { cat "$WORK/case/out"; }
 
@@ -482,6 +488,84 @@ runs_from_a_subdirectory_over_the_whole_repo() {
   expect_contains "$(output)" "top.txt:1: rfc1918-ip"
 }
 
+# --- --extra-path: a directory outside the repository (CI evidence) ----------
+
+EXTRA=$WORK/case/evidence
+
+# extra <relative path> <content>: write a file into the extra directory.
+extra() {
+  mkdir -p "$(dirname "$EXTRA/$1")"
+  printf '%s\n' "$2" >"$EXTRA/$1"
+}
+
+an_extra_directory_is_scanned_too() {
+  extra transcript.txt "$(printf 'PASS: upload\nserver at 10.1.2.3\n')"
+  extra pages/list.html "<p>Example Utilities Ltd</p>"
+  local status=0
+  run "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "extra:transcript.txt:2: rfc1918-ip"
+  expect_contains "$(output)" "extra files scanned: 2"
+  expect_not_contains "$(output)" "10.1.2.3"
+}
+
+a_clean_extra_directory_passes() {
+  extra transcript.txt "PASS: upload at http://127.0.0.1:8080 for billing@example.com"
+  extra screenshots/x.txt "fine"
+  local status=0
+  run "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 0 "$status"
+  expect_contains "$(output)" "extra files scanned: 2"
+}
+
+private_patterns_apply_to_extra_files_and_names() {
+  denylist
+  extra transcript.txt "$(printf 'ok\nsaw secret-host-zz9\n')"
+  extra "pages/hidden-word-qq7.html" "fine"
+  local status=0
+  run MC_HYGIENE_DENYLIST_FILE="$WORK/case/denylist" "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "extra:transcript.txt:2: private pattern #3"
+  expect_contains "$(output)" "extra file path: private pattern #4"
+  expect_no_private_text
+}
+
+binary_extra_files_are_listed_by_name_not_scanned() {
+  mkdir -p "$EXTRA/screenshots"
+  # NUL bytes make it binary; the text after them is not scanned.
+  printf '\x89PNG\r\n\x1a\n\0\0 host 10.1.2.3' >"$EXTRA/screenshots/documents.png"
+  local status=0
+  run "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 0 "$status"
+  expect_contains "$(output)" "extra file not scanned (binary): screenshots/documents.png"
+  # Its name is still checked.
+  denylist
+  printf '\0' >"$EXTRA/screenshots/secret-host-zz9.png"
+  status=0
+  run MC_HYGIENE_DENYLIST_FILE="$WORK/case/denylist" "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "extra file path: private pattern #3"
+  expect_no_private_text
+}
+
+allow_entries_do_not_exempt_extra_files() {
+  extra docs/a.md "host 10.1.2.3"
+  put docs/a.md "host 10.1.2.3"
+  allow "docs/*.md rfc1918-ip documents an address range"
+  local status=0
+  run "$CHECKER_ARGS_EXTRA" "$EXTRA" || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "extra:docs/a.md:1: rfc1918-ip"
+  expect_not_contains "$(output)" "stale entry"
+}
+
+a_missing_extra_directory_fails() {
+  local status=0
+  run "$CHECKER_ARGS_EXTRA" "$WORK/case/no-such-dir" || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "hygiene: FAIL: --extra-path is not a directory"
+}
+
 for t in \
   a_clean_repo_passes \
   flags_rfc1918_addresses \
@@ -518,7 +602,13 @@ for t in \
   a_stale_generic_entry_fails \
   untracked_files_are_scanned_too \
   always_allowed_literals_pass \
-  runs_from_a_subdirectory_over_the_whole_repo; do
+  runs_from_a_subdirectory_over_the_whole_repo \
+  an_extra_directory_is_scanned_too \
+  a_clean_extra_directory_passes \
+  private_patterns_apply_to_extra_files_and_names \
+  binary_extra_files_are_listed_by_name_not_scanned \
+  allow_entries_do_not_exempt_extra_files \
+  a_missing_extra_directory_fails; do
   test_case "$t"
 done
 

@@ -20,7 +20,7 @@ WORKFLOW=$TREE/.github/workflows/pipeline.yml
 setup() {
   rm -rf "$WORK/case"
   mkdir -p "$TREE/.github/workflows"
-  cp "$ROOT/compose.yaml" "$ROOT/compose.override.yaml" "$ROOT/Dockerfile" \
+  cp "$ROOT/compose.yaml" "$ROOT/compose.override.yaml" "$ROOT/compose.ci.yaml" "$ROOT/Dockerfile" \
     "$ROOT/.dockerignore" "$ROOT/.env.example" "$TREE/"
   cp "$ROOT/.github/workflows/pipeline.yml" "$WORKFLOW"
   ln -s "$ROOT/src" "$TREE/src"
@@ -199,6 +199,153 @@ new_member_without_workspace_lints_fails() {
   expect_contains "$(output)" "workspace member crates/extra/ has [lints] workspace = true"
 }
 
+# expect_rule_fails <rule text>: the checks fail with <rule text>.
+expect_rule_fails() {
+  local status=0
+  run || status=$?
+  expect_status 1 "$status"
+  expect_contains "$(output)" "$1"
+}
+
+ci_compose_port_off_loopback_fails() {
+  local port
+  for port in '"7700:7700"' '"0.0.0.0:7700:7700"' '"[::]:7700:7700"' '7700'; do
+    setup
+    edit compose.ci.yaml '"127.0.0.1:7700:7700"' "$port"
+    expect_rule_fails "compose.ci.yaml: service meilisearch publishes ports only on 127.0.0.1"
+  done
+}
+
+ci_compose_real_looking_secret_fails() {
+  edit compose.ci.yaml "MEILI_MASTER_KEY: \${MEILI_MASTER_KEY:-ci-example-meili-master-key}" \
+    'MEILI_MASTER_KEY: correct-horse-battery-staple'
+  expect_rule_fails "compose.ci.yaml: service app sets MEILI_MASTER_KEY to an example value"
+}
+
+ci_compose_secret_without_example_default_fails() {
+  local value
+  for value in "\${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}" "\${POSTGRES_PASSWORD}" \
+    "\${POSTGRES_PASSWORD:-change-me}"; do
+    setup
+    edit compose.ci.yaml "POSTGRES_PASSWORD: \${POSTGRES_PASSWORD:-ci-example-postgres-password}" \
+      "POSTGRES_PASSWORD: $value"
+    expect_rule_fails "compose.ci.yaml: service postgres sets POSTGRES_PASSWORD to an example value"
+  done
+}
+
+ci_compose_secret_inside_another_value_fails() {
+  edit compose.ci.yaml "postgres://mission_control:\${POSTGRES_PASSWORD:-ci-example-postgres-password}@" \
+    "postgres://mission_control:\${POSTGRES_PASSWORD:?required}@"
+  expect_rule_fails "compose.ci.yaml: \${POSTGRES_PASSWORD...} has a ci-example- default"
+}
+
+ci_compose_pulled_image_fails() {
+  edit compose.ci.yaml 'pull_policy: never' 'pull_policy: missing'
+  expect_rule_fails "compose.ci.yaml: app runs the locally built mission-control:ci (pull_policy: never)"
+}
+
+ci_compose_restarting_service_fails() {
+  edit compose.ci.yaml 'restart: "no"' 'restart: unless-stopped'
+  expect_rule_fails 'compose.ci.yaml: every service has restart: "no"'
+}
+
+ci_compose_smb_share_fails() {
+  edit compose.ci.yaml 'type: tmpfs' 'type: cifs'
+  expect_rule_fails "compose.ci.yaml: no CIFS / MC_SMB_* (originals is a local volume)"
+}
+
+ci_compose_drifting_from_production_fails() {
+  edit compose.ci.yaml 'image: getmeili/meilisearch:v1.60.1' 'image: getmeili/meilisearch:latest'
+  expect_rule_fails "compose.ci.yaml: meilisearch uses the image of compose.yaml"
+  setup
+  edit compose.ci.yaml 'read_only: true' 'read_only: false'
+  expect_rule_fails "compose.ci.yaml: app keeps compose.yaml's read_only"
+  setup
+  edit compose.ci.yaml '      RUST_LOG: ' '      EXTRA_SETTING: x
+      RUST_LOG: '
+  expect_rule_fails "compose.ci.yaml: app gets the environment variables of compose.yaml"
+}
+
+# --- the e2e job ---------------------------------------------------------------
+
+deploy_needing_e2e_fails() {
+  edit .github/workflows/pipeline.yml '  deploy:
+    needs: build' '  deploy:
+    needs: [build, e2e]'
+  expect_rule_fails "no job needs e2e (it never holds up build or deploy)"
+}
+
+e2e_needs_ci_first() {
+  edit .github/workflows/pipeline.yml '  e2e:
+    needs: [rust, config]' '  e2e:
+    needs: [rust]'
+  expect_rule_fails "e2e needs [rust, config]"
+}
+
+e2e_wider_permissions_fail() {
+  edit .github/workflows/pipeline.yml '      pull-requests: write' '      pull-requests: write
+      actions: write'
+  expect_rule_fails "e2e has exactly contents: read and pull-requests: write"
+}
+
+pull_requests_write_elsewhere_fails() {
+  edit .github/workflows/pipeline.yml '      packages: write' '      packages: write
+      pull-requests: write'
+  expect_rule_fails "job build has no pull-requests permission (only e2e comments)"
+}
+
+e2e_long_timeout_fails() {
+  edit .github/workflows/pipeline.yml 'timeout-minutes: 30 # e2e' 'timeout-minutes: 45 # e2e'
+  expect_rule_fails "e2e has timeout-minutes of at most 30"
+}
+
+e2e_writing_the_layer_cache_fails() {
+  edit .github/workflows/pipeline.yml '          tags: mission-control:ci' '          tags: mission-control:ci
+          cache-to: type=gha,scope=linux-arm64,mode=max'
+  expect_rule_fails "e2e builds mission-control:ci locally (load: true, no push) and only reads the layer cache (no cache-to)"
+  setup
+  edit .github/workflows/pipeline.yml '          load: true' '          push: true'
+  expect_rule_fails "e2e builds mission-control:ci locally (load: true, no push)"
+}
+
+e2e_without_teardown_fails() {
+  edit .github/workflows/pipeline.yml "docker compose --env-file \"\$RUNNER_TEMP/ci.env\" down -v" 'echo no teardown'
+  expect_rule_fails "e2e always tears the stack down (docker compose ... down -v, if: always())"
+}
+
+e2e_unmasked_token_fails() {
+  edit .github/workflows/pipeline.yml "echo \"::add-mask::\$rw\"" 'true'
+  expect_rule_fails "e2e masks each token (::add-mask::) right after creating it"
+}
+
+e2e_denylist_outside_the_evidence_scan_fails() {
+  edit .github/workflows/pipeline.yml '          MC_BIN: ' "          HYGIENE_DENYLIST: \${{ secrets.HYGIENE_DENYLIST }}
+          MC_BIN: "
+  expect_rule_fails "e2e reads HYGIENE_DENYLIST only in steps that run check_hygiene.py --extra-path"
+}
+
+e2e_unscanned_evidence_fails() {
+  edit .github/workflows/pipeline.yml "        if: always() && steps.evidence-scan.outcome == 'success' # artifact" \
+    "        if: always() # artifact"
+  expect_rule_fails "e2e uploads the evidence only after the evidence hygiene scan passed"
+}
+
+e2e_comment_on_fork_pull_requests_fails() {
+  edit .github/workflows/pipeline.yml " && github.event.pull_request.head.repo.full_name == github.repository" ""
+  expect_rule_fails "e2e comments only on same-repo pull requests, after the evidence scan and upload"
+}
+
+e2e_comment_without_scan_fails() {
+  edit .github/workflows/pipeline.yml "python3 scripts/check_hygiene.py --extra-path \"\$RUNNER_TEMP/e2e-comment\"" 'true'
+  expect_rule_fails "e2e scans the comment text (check_hygiene.py --extra-path) before posting it with gh and github.token"
+}
+
+e2e_third_party_action_fails() {
+  edit .github/workflows/pipeline.yml '      - name: Evidence directory' '      - uses: some-org/post-comment@v1
+      - name: Evidence directory'
+  expect_rule_fails "e2e uses only actions/*, docker/* and Swatinem/rust-cache actions"
+}
+
 for t in \
   the_repository_config_passes \
   event_data_in_a_run_block_fails \
@@ -209,7 +356,28 @@ for t in \
   workspace_lint_weakened_fails \
   workspace_lints_table_removed_fails \
   member_without_workspace_lints_fails \
-  new_member_without_workspace_lints_fails; do
+  new_member_without_workspace_lints_fails \
+  ci_compose_port_off_loopback_fails \
+  ci_compose_real_looking_secret_fails \
+  ci_compose_secret_without_example_default_fails \
+  ci_compose_secret_inside_another_value_fails \
+  ci_compose_pulled_image_fails \
+  ci_compose_restarting_service_fails \
+  ci_compose_smb_share_fails \
+  ci_compose_drifting_from_production_fails \
+  deploy_needing_e2e_fails \
+  e2e_needs_ci_first \
+  e2e_wider_permissions_fail \
+  pull_requests_write_elsewhere_fails \
+  e2e_long_timeout_fails \
+  e2e_writing_the_layer_cache_fails \
+  e2e_without_teardown_fails \
+  e2e_unmasked_token_fails \
+  e2e_denylist_outside_the_evidence_scan_fails \
+  e2e_unscanned_evidence_fails \
+  e2e_comment_on_fork_pull_requests_fails \
+  e2e_comment_without_scan_fails \
+  e2e_third_party_action_fails; do
   test_case "$t"
 done
 

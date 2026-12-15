@@ -37,7 +37,7 @@ DEPLOY_SECRETS = {
     "DEPLOY_KNOWN_HOSTS",
 }
 # The private denylist of the repo hygiene check: a repository secret that
-# only the config job reads.
+# only the config job and the e2e job's evidence scans read.
 HYGIENE_SECRET = "HYGIENE_DENYLIST"
 HYGIENE_ENV = {
     "HYGIENE_DENYLIST": "${{ secrets.HYGIENE_DENYLIST }}",
@@ -215,6 +215,103 @@ def check_compose():
                 )
 
 
+# compose.ci.yaml (the e2e job's stack): secrets are obvious examples.
+CI_COMPOSE = "compose.ci.yaml"
+CI_IMAGE = "mission-control:ci"
+SECRET_NAME = re.compile(r"PASSWORD|SECRET|KEY|TOKEN")
+EXAMPLE_PREFIX = "ci-example-"
+INTERPOLATION = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}")
+# compose.yaml settings of the app the CI stack must keep.
+APP_HARDENING = ("user", "read_only", "cap_drop", "security_opt", "tmpfs")
+
+
+def is_example_secret(name, value):
+    """An empty value (setting off), a ci-example-... literal, or
+    ${NAME:-ci-example-...}."""
+    value = "" if value is None else str(value)
+    if value == "" or value.startswith(EXAMPLE_PREFIX):
+        return True
+    match = INTERPOLATION.fullmatch(value)
+    return bool(
+        match and match.group(1) == name and match.group(2).startswith(":-" + EXAMPLE_PREFIX)
+    )
+
+
+def check_ci_compose():
+    """compose.ci.yaml: the e2e job's throwaway stack (docs/deployment.md,
+    "The e2e job"). Loopback ports, example-only secrets, the locally built
+    image, no SMB share, nothing restarts; images, app hardening and app
+    environment as in compose.yaml."""
+    raw = text(CI_COMPOSE)
+    ci = load(CI_COMPOSE)
+    if ci is None:
+        return
+    services = ci.get("services") or {}
+    for name in ("app", "postgres", "meilisearch"):
+        check(name in services, f"{CI_COMPOSE} has a {name} service")
+    for name, service in services.items():
+        check(
+            service.get("restart") == "no",
+            f'{CI_COMPOSE}: every service has restart: "no" (not {name})',
+        )
+        for port in service.get("ports") or []:
+            check(
+                isinstance(port, str) and port.startswith("127.0.0.1:"),
+                f"{CI_COMPOSE}: service {name} publishes ports only on 127.0.0.1 (got {port!r})",
+            )
+        environment = service.get("environment") or {}
+        for key in env_keys(environment):
+            if SECRET_NAME.search(key):
+                check(
+                    is_example_secret(key, env_value(environment, key)),
+                    f"{CI_COMPOSE}: service {name} sets {key} to an example value "
+                    f"(empty, {EXAMPLE_PREFIX}... or ${{{key}:-{EXAMPLE_PREFIX}...}})",
+                )
+    # A secret interpolated anywhere (e.g. inside DATABASE_URL) has an
+    # example default, so the stack never asks for a real one.
+    for match in INTERPOLATION.finditer(raw):
+        if SECRET_NAME.search(match.group(1)):
+            check(
+                match.group(2).startswith(":-" + EXAMPLE_PREFIX),
+                f"{CI_COMPOSE}: ${{{match.group(1)}...}} has a {EXAMPLE_PREFIX} default",
+            )
+    parsed = yaml.safe_dump(ci, width=1000)
+    check(
+        "cifs" not in parsed.lower() and "MC_SMB_" not in parsed,
+        f"{CI_COMPOSE}: no CIFS / MC_SMB_* (originals is a local volume)",
+    )
+    app = services.get("app") or {}
+    check(
+        app.get("image") == CI_IMAGE and app.get("pull_policy") == "never" and "build" not in app,
+        f"{CI_COMPOSE}: app runs the locally built {CI_IMAGE} (pull_policy: never)",
+    )
+    check(
+        any(str(v).startswith("originals:") for v in app.get("volumes", [])),
+        f"{CI_COMPOSE}: app mounts the originals volume",
+    )
+
+    production = load("compose.yaml")
+    if production is None:
+        return
+    prod_services = production.get("services") or {}
+    for name in ("postgres", "meilisearch"):
+        check(
+            (services.get(name) or {}).get("image") == (prod_services.get(name) or {}).get("image"),
+            f"{CI_COMPOSE}: {name} uses the image of compose.yaml",
+        )
+    prod_app = prod_services.get("app") or {}
+    for key in APP_HARDENING:
+        check(app.get(key) == prod_app.get(key), f"{CI_COMPOSE}: app keeps compose.yaml's {key}")
+    check(
+        (app.get("healthcheck") or {}).get("test") == (prod_app.get("healthcheck") or {}).get("test"),
+        f"{CI_COMPOSE}: app keeps compose.yaml's healthcheck",
+    )
+    check(
+        sorted(env_keys(app.get("environment"))) == sorted(env_keys(prod_app.get("environment"))),
+        f"{CI_COMPOSE}: app gets the environment variables of compose.yaml",
+    )
+
+
 def uses_are_pinned(path, workflow):
     for job in (workflow.get("jobs") or {}).values():
         for step in job.get("steps", []):
@@ -330,8 +427,8 @@ def check_pipeline():
 
     jobs = pipeline.get("jobs") or {}
     check(
-        set(jobs) == {"rust", "config", "build", "deploy", "mc", "mc-release"},
-        f"{PIPELINE} jobs are rust, config, build, deploy, mc, mc-release (got {sorted(jobs)})",
+        set(jobs) == {"rust", "config", "build", "deploy", "mc", "mc-release", "e2e"},
+        f"{PIPELINE} jobs are rust, config, build, deploy, mc, mc-release, e2e (got {sorted(jobs)})",
     )
     for name in ("rust", "config", "build"):
         check(
@@ -491,13 +588,13 @@ def check_pipeline():
         f"{PIPELINE} uses exactly the documented secrets (got {sorted(used)})",
     )
     for name, other in jobs.items():
-        allowed = {"GITHUB_TOKEN"} | ({HYGIENE_SECRET} if name == "config" else set())
+        allowed = {"GITHUB_TOKEN"} | ({HYGIENE_SECRET} if name in ("config", "e2e") else set())
         if name != "deploy":
             check(
                 set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(other, width=1000)))
                 <= allowed,
                 f"job {name} uses no deploy secrets (only the deploy job does; "
-                f"config reads only {HYGIENE_SECRET})",
+                f"config and e2e read only {HYGIENE_SECRET})",
             )
     for secret in ("DEPLOY_USER", "DEPLOY_HOST", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS"):
         check(
@@ -508,6 +605,7 @@ def check_pipeline():
             f"{secret} reaches the script through env:",
         )
     check_mc_jobs(jobs)
+    check_e2e_job(jobs)
     uses_are_pinned(PIPELINE, pipeline)
     no_secrets_in_scripts(PIPELINE, pipeline)
     no_event_data_in_scripts(PIPELINE, pipeline)
@@ -530,6 +628,139 @@ def check_hygiene_inputs(config):
             env.get(key) == value,
             f"{PIPELINE}: the check-config step gets {key}: {value} through env:",
         )
+
+
+E2E_ACTIONS = ("actions/", "docker/", "Swatinem/rust-cache@")
+EXTRA_SCAN = "check_hygiene.py --extra-path"
+SAME_REPO_PR = (
+    "github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name == github.repository"
+)
+
+
+def check_e2e_job(jobs):
+    """e2e: the app in compose.ci.yaml, real mc commands, evidence that
+    passes the hygiene check before anything is published
+    (docs/deployment.md, "The e2e job"). Never gates build or deploy."""
+    e2e = jobs.get("e2e") or {}
+    check(sorted(as_list(e2e.get("needs"))) == ["config", "rust"], "e2e needs [rust, config]")
+    for name, other in jobs.items():
+        check(
+            "e2e" not in as_list(other.get("needs")),
+            f"no job needs e2e (it never holds up build or deploy): {name} does",
+        )
+    check(e2e.get("runs-on") == "ubuntu-24.04-arm", "e2e runs on native arm64 (like build)")
+    timeout = e2e.get("timeout-minutes")
+    check(
+        isinstance(timeout, int) and 0 < timeout <= 30,
+        "e2e has timeout-minutes of at most 30",
+    )
+    check(
+        e2e.get("permissions") == {"contents": "read", "pull-requests": "write"},
+        "e2e has exactly contents: read and pull-requests: write",
+    )
+    for name, other in jobs.items():
+        if name != "e2e":
+            check(
+                "pull-requests" not in (other.get("permissions") or {}),
+                f"job {name} has no pull-requests permission (only e2e comments)",
+            )
+    steps = e2e.get("steps") or []
+    for step in steps:
+        uses = str(step.get("uses", ""))
+        check(
+            not uses or uses.startswith(E2E_ACTIONS),
+            f"e2e uses only actions/*, docker/* and Swatinem/rust-cache actions (not {uses})",
+        )
+
+    images = [s for s in steps if str(s.get("uses", "")).startswith("docker/build-push-action@")]
+    inputs = (images[0].get("with") or {}) if len(images) == 1 else {}
+    check(
+        inputs.get("load") is True
+        and inputs.get("push") in (None, False)
+        and inputs.get("tags") == CI_IMAGE
+        and inputs.get("platforms") == "linux/arm64",
+        f"e2e builds {CI_IMAGE} locally (load: true, no push) for linux/arm64",
+    )
+    check(
+        inputs.get("cache-from") == "type=gha,scope=linux-arm64" and "cache-to" not in inputs,
+        f"e2e builds {CI_IMAGE} locally (load: true, no push) and only reads the layer "
+        "cache (no cache-to)",
+    )
+    check(
+        e2e.get("env", {}).get("COMPOSE_FILE") == CI_COMPOSE,
+        f"e2e runs docker compose on {CI_COMPOSE} only (COMPOSE_FILE)",
+    )
+    runs = [str(s.get("run", "")) for s in steps]
+    check(
+        any("up -d --wait" in r for r in runs),
+        "e2e starts the stack with docker compose up -d --wait",
+    )
+    check(
+        any("down -v" in str(s.get("run", "")) and s.get("if") == "always()" for s in steps),
+        "e2e always tears the stack down (docker compose ... down -v, if: always())",
+    )
+    seeding = [r for r in runs if "create-token" in r]
+    check(
+        # Two tokens (read/write and read-only), each masked.
+        len(seeding) == 1 and seeding[0].count("::add-mask::") >= 2,
+        "e2e masks each token (::add-mask::) right after creating it",
+    )
+    check(any("scripts/e2e.sh" in r for r in runs), "e2e runs scripts/e2e.sh")
+    check(
+        any("--test meili -- --ignored" in r for r in runs),
+        "e2e runs the ignored Meilisearch tests",
+    )
+
+    # The evidence: scanned, then uploaded, summarised and commented on.
+    for step in steps:
+        if (step.get("env") or {}).get(HYGIENE_SECRET) is not None:
+            check(
+                EXTRA_SCAN in str(step.get("run", ""))
+                and step["env"][HYGIENE_SECRET] == "${{ secrets.%s }}" % HYGIENE_SECRET,
+                f"e2e reads {HYGIENE_SECRET} only in steps that run {EXTRA_SCAN}",
+            )
+    scans = [s for s in steps if s.get("id") == "evidence-scan"]
+    check(
+        len(scans) == 1 and EXTRA_SCAN in str(scans[0].get("run", "")),
+        f"e2e has an evidence-scan step running {EXTRA_SCAN}",
+    )
+    scanned = "steps.evidence-scan.outcome == 'success'"
+    position = steps.index(scans[0]) if len(scans) == 1 else len(steps)
+    uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    check(
+        len(uploads) == 1
+        and steps.index(uploads[0]) > position
+        and scanned in str(uploads[0].get("if", ""))
+        and (uploads[0].get("with") or {}).get("retention-days") == 14,
+        "e2e uploads the evidence only after the evidence hygiene scan passed "
+        "(retention-days: 14)",
+    )
+    summaries = [s for s in steps if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
+    check(
+        bool(summaries)
+        and all(steps.index(s) > position and scanned in str(s.get("if", "")) for s in summaries),
+        "e2e writes the step summary only after the evidence hygiene scan passed",
+    )
+    comments = [s for s in steps if "<!-- mc-e2e-evidence -->" in str(s.get("run", ""))]
+    comment = comments[0] if len(comments) == 1 else {}
+    condition = str(comment.get("if", ""))
+    check(
+        bool(comment)
+        and steps.index(comment) > position
+        and scanned in condition
+        and "steps.artifact.outcome == 'success'" in condition
+        and SAME_REPO_PR in condition,
+        "e2e comments only on same-repo pull requests, after the evidence scan and upload",
+    )
+    script = str(comment.get("run", ""))
+    check(
+        EXTRA_SCAN in script
+        and "gh api" in script
+        and script.index(EXTRA_SCAN) < script.index("gh api")
+        and (comment.get("env") or {}).get("GH_TOKEN") == "${{ github.token }}",
+        f"e2e scans the comment text ({EXTRA_SCAN}) before posting it with gh and github.token",
+    )
 
 
 def check_mc_jobs(jobs):
@@ -730,6 +961,7 @@ def check_rust_lints():
 
 def main():
     check_compose()
+    check_ci_compose()
     check_pipeline()
     check_docker()
     check_env_example()

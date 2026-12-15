@@ -34,6 +34,9 @@ if ((${#compose[@]})); then
   "${compose[@]}" -f compose.yaml --env-file .env.example --profile dump config --quiet
   # Local development: compose.yaml plus the auto-loaded override.
   "${compose[@]}" -f compose.yaml -f compose.override.yaml --env-file .env.example config --quiet
+  # The e2e job's stack: standalone, it needs no env file at all (example
+  # defaults, no SMB share).
+  "${compose[@]}" -f compose.ci.yaml --env-file /dev/null config --quiet
   # A missing secret must stop compose.
   if "${compose[@]}" -f compose.yaml --env-file /dev/null config --quiet 2>/dev/null; then
     echo "FAIL: compose.yaml must refuse to start without the required secrets"

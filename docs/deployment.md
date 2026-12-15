@@ -241,11 +241,12 @@ after the previous ones passed (`needs:`):
 | `deploy` | `build` | skipped | yes |
 | `mc` (matrix) | | build, upload artifacts | build, upload artifacts |
 | `mc-release` | `mc` | skipped | publish the `mc-latest` prerelease |
+| `e2e` | `rust`, `config` | end-to-end test, evidence comment | end-to-end test |
 
 The jobs have no display names, so the status checks are exactly
 `rust`, `config`, `build` (and `deploy`, `mc (<target>, <runner>)`,
-`mc-release`). The `mc` jobs sit beside the image stages: no stage
-needs them, so they never hold up or block a deploy.
+`mc-release`, `e2e`). The `mc` jobs and `e2e` sit beside the image
+stages: no stage needs them, so they never hold up or block a deploy.
 
 - **CI**: `rust` runs `cargo fmt --all --check`, `cargo clippy
   --workspace --all-targets -- -D warnings`, `cargo build --workspace
@@ -310,6 +311,7 @@ needs them, so they never hold up or block a deploy.
   so a publish is never cancelled halfway. A failed `mc` or `mc-release`
   job fails the run but changes nothing for the image or the deploy.
   docs/cli.md tells users how to install from the release.
+- **`e2e`**: see [The e2e job](#the-e2e-job) below.
 
 Concurrency: one group per ref
 (`pipeline-${{ github.workflow }}-${{ github.ref }}`),
@@ -326,6 +328,53 @@ Third-party actions are pinned by major version tag. For stronger supply
 chain guarantees, pin them to full commit SHAs (with the tag in a comment)
 and let Dependabot or Renovate update them; `scripts/check_config.py`
 accepts both forms.
+
+### The e2e job
+
+`e2e` (needs `rust` and `config`; native `ubuntu-24.04-arm`; at most 30
+minutes; `contents: read` and `pull-requests: write`, the only job with
+the latter) starts the real app in Compose and drives it with real `mc`
+commands, on pull requests and pushes alike. It is **not a required
+check** for now, and nothing needs it: `build` and `deploy` never wait
+for it.
+
+1. Builds the image like `build` (same context, `linux/arm64`), but loads
+   it into the runner's Docker as `mission-control:ci` (`load: true`, no
+   push) and only reads the `linux-arm64` layer cache (no `cache-to`).
+2. Builds `mc` natively (`cargo build --locked -p mc`) and compiles the
+   ignored Meilisearch tests, with `Swatinem/rust-cache`.
+3. Starts `compose.ci.yaml` (`up -d --wait`) with an env file written from
+   literals. That file is standalone, not an overlay of `compose.yaml`
+   (compose would still demand the SMB share's `MC_SMB_*` values): the
+   same images, app hardening and app environment as `compose.yaml`
+   (`scripts/check_config.py` compares them), but `pull_policy: never`
+   for the local image, a tmpfs volume for the documents share, ports on
+   `127.0.0.1` only, `restart: "no"`, and secrets that are obvious
+   examples: empty, `ci-example-...` or `${VAR:-ci-example-...}`.
+   Meilisearch is published on loopback for the ignored tests.
+4. Creates two bot tokens with the admin CLI inside the app container
+   (`e2e-bot` read/write, `e2e-reader` read-only), masks each with
+   `::add-mask::` right away and passes them on through `GITHUB_ENV`.
+5. Runs `scripts/e2e.sh` (upload, dedup, search, get, download checksum,
+   describe, records, the three reports with exact totals, refusals, the
+   web UI pages), `scripts/e2e-screenshots.sh` (headless Firefox, which the
+   arm runner image ships, or Chrome/Chromium) and the ignored tests in
+   `tests/meili.rs` against the Compose Meilisearch (their Postgres is a
+   job service container, so the app's Postgres stays unpublished).
+6. Always: saves the last compose log lines (tokens redacted) and runs
+   `docker compose down -v`.
+7. **Evidence, fail closed.** Run logs, artifacts, summaries and comments
+   are public, so the evidence directory first passes the repo hygiene
+   check (`check_hygiene.py --extra-path`, with `HYGIENE_DENYLIST`; see
+   CONTRIBUTING.md). Only if it passes: the directory is uploaded as the
+   artifact `e2e-evidence` (14 days), the tally and transcript go to the
+   step summary, and on pull requests from this repository one sticky
+   comment (marker `<!-- mc-e2e-evidence -->`, created or updated with
+   `gh` and `github.token`) links the run and the artifact. The comment
+   text is scanned again before it is posted. Fork pull requests and
+   pushes get no comment; their evidence is the summary and the artifact.
+
+Event data reaches the steps only through `env:`, as everywhere.
 
 ### Secrets
 
@@ -346,7 +395,8 @@ secrets), so only the deploy job can read them:
 One **repository secret** (not an environment secret: the `config` job
 has no environment): `HYGIENE_DENYLIST`, the private denylist of the repo
 hygiene check (one regex per line; CONTRIBUTING.md). Only the `config`
-job reads it. While it is unset the check runs the public patterns only
+job and the `e2e` job's evidence scans (the steps that run
+`check_hygiene.py --extra-path`) read it. While it is unset the check runs the public patterns only
 and leaves a notice in the run.
 
 ### GitHub settings
@@ -361,7 +411,8 @@ and leaves a notice in the run.
 - **Branch protection on `main`**: require the status checks `rust`,
   `config` and `build` (not `deploy`, which pull requests skip) and a
   review, so only reviewed code reaches the deploy job. The `mc` checks
-  need not be required (the `rust` job already tests `mc`).
+  need not be required (the `rust` job already tests `mc`); `e2e` is not
+  required yet either.
 - **Tags**: `mc-release` moves the `mc-latest` tag on every push to
   `main`. If a tag ruleset protects tags, exclude `mc-latest` or allow
   GitHub Actions to update it. The job's `contents: write` is granted
