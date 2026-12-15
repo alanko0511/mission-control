@@ -1,0 +1,7 @@
+# Test code may unwrap, expect and panic: a failing test should fail loudly.
+# These cover #[test]-style functions (#[test], #[tokio::test],
+# #[sqlx::test]) and #[cfg(test)] modules; helpers outside them (the
+# crates/test-support crate) return Result instead.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

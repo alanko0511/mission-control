@@ -1,13 +1,12 @@
 //! The read-only list and report endpoints under `/api/v1` (records,
 //! accounts, documents, spending, monthly, balances) through the router.
 
-mod common;
-
+use anyhow::Context;
 use axum::http::StatusCode;
-use common::api::Api;
 use mission_control::ingest::Metadata;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use test_support::api::Api;
 
 fn record(kind: &str, external_id: &str, date: &str, amount: &str) -> Value {
     json!({
@@ -17,22 +16,25 @@ fn record(kind: &str, external_id: &str, date: &str, amount: &str) -> Value {
 }
 
 /// Records of `body` by `external_id`, in order.
-fn ids(body: &Value, list: &str) -> Vec<String> {
+fn ids(body: &Value, list: &str) -> anyhow::Result<Vec<String>> {
     body[list]
         .as_array()
-        .unwrap_or_else(|| panic!("no {list}: {body}"))
+        .with_context(|| format!("no {list}: {body}"))?
         .iter()
-        .map(|r| r["external_id"].as_str().unwrap().to_owned())
+        .map(|r| {
+            let id = r["external_id"].as_str().context("no external_id")?;
+            Ok(id.to_owned())
+        })
         .collect()
 }
 
 #[sqlx::test]
-async fn records_lists_every_field_newest_first(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn records_lists_every_field_newest_first(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     let document = api
         .add("feb.pdf", b"%PDF-1.4 feb", Metadata::default())
-        .await;
+        .await?;
     api.add_records(json!([
         record("transaction", "tx-old", "2026-01-05", "-4.5"),
         {
@@ -44,13 +46,13 @@ async fn records_lists_every_field_newest_first(db: PgPool) {
             "data": {"category": "food"}
         }
     ]))
-    .await;
+    .await?;
 
-    let reply = api.get(Some(&token), "/api/v1/records").await;
+    let reply = api.get(Some(&token), "/api/v1/records").await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
-    assert_eq!(ids(&body, "records"), ["tx-new", "tx-old"]);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
+    assert_eq!(ids(&body, "records")?, ["tx-new", "tx-old"]);
     assert_eq!(body["count"], 2);
     assert_eq!(body["limit"], 50);
     assert_eq!(body["offset"], 0);
@@ -75,14 +77,15 @@ async fn records_lists_every_field_newest_first(db: PgPool) {
         "two decimals at least"
     );
     assert_eq!(body["records"][1]["account"], Value::Null);
+    Ok(())
 }
 
 /// tx-cafe (Feb, bank), tx-shop (Mar, card, other source), bal-feb, bill-mar
 /// (linked to a document). Returns the document id.
-async fn some_records(api: &Api) -> i64 {
+async fn some_records(api: &Api) -> anyhow::Result<i64> {
     let document = api
         .add("march.pdf", b"%PDF-1.4 march", Metadata::default())
-        .await;
+        .await?;
     api.add_records(json!([
         {
             "kind": "transaction", "external_id": "tx-cafe", "occurred_on": "2026-02-10",
@@ -107,23 +110,23 @@ async fn some_records(api: &Api) -> i64 {
             "document_id": document
         }
     ]))
-    .await;
-    document
+    .await?;
+    Ok(document)
 }
 
-async fn record_ids(api: &Api, token: &str, query: &str) -> Vec<String> {
+async fn record_ids(api: &Api, token: &str, query: &str) -> anyhow::Result<Vec<String>> {
     let reply = api
         .get(Some(token), &format!("/api/v1/records?{query}"))
-        .await;
-    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json());
-    ids(&reply.json(), "records")
+        .await?;
+    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json()?);
+    ids(&reply.json()?, "records")
 }
 
 #[sqlx::test]
-async fn records_filter_by_kind_source_document_and_dates(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    let document = some_records(&api).await;
+async fn records_filter_by_kind_source_document_and_dates(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    let document = some_records(&api).await?;
 
     for (query, expected) in [
         ("kind=transaction", vec!["tx-shop", "tx-cafe"]),
@@ -138,19 +141,20 @@ async fn records_filter_by_kind_source_document_and_dates(db: PgPool) {
         ),
         ("kind=order", vec![]),
     ] {
-        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+        assert_eq!(record_ids(&api, &token, query).await?, expected, "{query}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn records_filter_by_text_account_and_amount(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_records(&api).await;
+async fn records_filter_by_text_account_and_amount(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_records(&api).await?;
     let accounts = api
         .get(Some(&token), "/api/v1/records?account=example+card")
-        .await
-        .json();
+        .await?
+        .json()?;
     let card_id = accounts["records"][0]["account_id"].as_i64().unwrap();
 
     for (query, expected) in [
@@ -169,19 +173,20 @@ async fn records_filter_by_text_account_and_amount(db: PgPool) {
         ),
         ("q=example&account=bank&max_amount=0", vec!["tx-cafe"]),
     ] {
-        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+        assert_eq!(record_ids(&api, &token, query).await?, expected, "{query}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn records_sort_and_page(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_records(&api).await;
+async fn records_sort_and_page(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_records(&api).await?;
     api.add_records(json!([{
         "kind": "bill", "external_id": "bill-none", "occurred_on": "2026-01-01"
     }]))
-    .await;
+    .await?;
 
     for (query, expected) in [
         (
@@ -205,39 +210,40 @@ async fn records_sort_and_page(db: PgPool) {
         ("sort=date_asc&limit=2&offset=4", vec!["bill-mar"]),
         ("offset=9", vec![]),
     ] {
-        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+        assert_eq!(record_ids(&api, &token, query).await?, expected, "{query}");
     }
 
     let page = api
         .get(Some(&token), "/api/v1/records?limit=500&offset=4")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(
         (&page["count"], &page["limit"], &page["offset"]),
         (&json!(1), &json!(500), &json!(4))
     );
+    Ok(())
 }
 
 /// Asserts `path` answers 400 `invalid_request`; returns the message.
-async fn rejected(api: &Api, token: &str, path: &str) -> String {
-    let reply = api.get(Some(token), path).await;
+async fn rejected(api: &Api, token: &str, path: &str) -> anyhow::Result<String> {
+    let reply = api.get(Some(token), path).await?;
     assert_eq!(
         reply.status,
         StatusCode::BAD_REQUEST,
         "{path}: {}",
-        reply.json()
+        reply.json()?
     );
-    assert_eq!(reply.error_code(), "invalid_request", "{path}");
-    reply.json()["error"]["message"]
+    assert_eq!(reply.error_code()?, "invalid_request", "{path}");
+    let message = reply.json()?["error"]["message"]
         .as_str()
-        .unwrap()
-        .to_owned()
+        .map(str::to_owned);
+    message.context("no error.message")
 }
 
 #[sqlx::test]
-async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     for (query, mentions) in [
         ("from=2026-13-01", "from"),
         ("to=yesterday", "to"),
@@ -254,9 +260,10 @@ async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
         ("from=2026-03-01&to=2026-02-01", "from"),
         ("sql=select+1", "sql"),
     ] {
-        let message = rejected(&api, &token, &format!("/api/v1/records?{query}")).await;
+        let message = rejected(&api, &token, &format!("/api/v1/records?{query}")).await?;
         assert!(message.contains(mentions), "{query}: {message}");
     }
+    Ok(())
 }
 
 /// Every list and report endpoint, for the checks they share.
@@ -270,55 +277,57 @@ const READ_PATHS: [&str; 6] = [
 ];
 
 #[sqlx::test]
-async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) {
-    let api = Api::new(db);
-    let reader = api.reader().await;
-    let writer = api.writer().await;
+async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let reader = api.reader().await?;
+    let writer = api.writer().await?;
     for path in READ_PATHS {
         for token in [None, Some("mc_not_a_real_token")] {
-            let reply = api.get(token, path).await;
+            let reply = api.get(token, path).await?;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
-            assert_eq!(reply.error_code(), "unauthorized", "{path}");
+            assert_eq!(reply.error_code()?, "unauthorized", "{path}");
         }
-        let reply = api.get(Some(&reader), path).await;
-        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.json());
-        let reply = api.get(Some(&writer), path).await;
+        let reply = api.get(Some(&reader), path).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.json()?);
+        let reply = api.get(Some(&writer), path).await?;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(reply.error_code(), "forbidden", "{path}");
+        assert_eq!(reply.error_code()?, "forbidden", "{path}");
         let reply = api
             .send_json("DELETE", Some(&reader), path, &json!({}))
-            .await;
+            .await?;
         assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
     }
+    Ok(())
 }
 
 /// `x'; DROP TABLE records; --`, URL-encoded.
 const HOSTILE: &str = "x%27%3B+DROP+TABLE+records%3B+--";
 
 #[sqlx::test]
-async fn records_treat_a_hostile_filter_value_as_data(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_records(&api).await;
+async fn records_treat_a_hostile_filter_value_as_data(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_records(&api).await?;
     api.add_records(json!([{
         "kind": "transaction", "external_id": "tx-odd", "occurred_on": "2026-01-02",
         "amount": "-1.00", "currency": "CAD", "counterparty": "x'; DROP TABLE records; --"
     }]))
-    .await;
+    .await?;
 
     for name in ["q", "source", "account"] {
         let query = format!("{name}={HOSTILE}");
         let expected: Vec<&str> = if name == "q" { vec!["tx-odd"] } else { vec![] };
-        assert_eq!(record_ids(&api, &token, &query).await, expected, "{query}");
+        assert_eq!(record_ids(&api, &token, &query).await?, expected, "{query}");
     }
-    assert_eq!(record_ids(&api, &token, "").await.len(), 5, "table intact");
+    assert_eq!(record_ids(&api, &token, "").await?.len(), 5, "table intact");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn accounts_lists_every_account_with_record_stats(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.reader().await;
-    some_records(&api).await;
+async fn accounts_lists_every_account_with_record_stats(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.reader().await?;
+    some_records(&api).await?;
     // An account no record uses yet (e.g. set up by the operator).
     sqlx::query(
         "INSERT INTO accounts (institution, name, kind, currency)
@@ -328,10 +337,10 @@ async fn accounts_lists_every_account_with_record_stats(db: PgPool) {
     .await
     .unwrap();
 
-    let reply = api.get(Some(&token), "/api/v1/accounts").await;
+    let reply = api.get(Some(&token), "/api/v1/accounts").await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     let labels: Vec<&str> = body["accounts"]
         .as_array()
         .unwrap()
@@ -366,26 +375,27 @@ async fn accounts_lists_every_account_with_record_stats(db: PgPool) {
             Some(&token),
             &format!("/api/v1/records?account_id={}", bank["id"]),
         )
-        .await
-        .json();
-    assert_eq!(ids(&bank_records, "records"), ["bal-feb", "tx-cafe"]);
+        .await?
+        .json()?;
+    assert_eq!(ids(&bank_records, "records")?, ["bal-feb", "tx-cafe"]);
 
     let second = api
         .get(Some(&token), "/api/v1/accounts?limit=1&offset=1")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(second["accounts"][0]["label"], "Example Broker / TFSA");
-    rejected(&api, &token, "/api/v1/accounts?limit=501").await;
-    rejected(&api, &token, "/api/v1/accounts?sort=name").await;
+    rejected(&api, &token, "/api/v1/accounts?limit=501").await?;
+    rejected(&api, &token, "/api/v1/accounts?sort=name").await?;
+    Ok(())
 }
 
-fn metadata(value: Value) -> Metadata {
-    serde_json::from_value(value).unwrap()
+fn metadata(value: Value) -> anyhow::Result<Metadata> {
+    Ok(serde_json::from_value(value)?)
 }
 
 /// Four documents, uploaded in this order: jan-bill, feb-bill (tagged
 /// power+home), statement (other source), undated note. Returns their ids.
-async fn some_documents(api: &Api) -> Vec<i64> {
+async fn some_documents(api: &Api) -> anyhow::Result<Vec<i64>> {
     let mut ids = Vec::new();
     for (name, meta) in [
         (
@@ -405,53 +415,59 @@ async fn some_documents(api: &Api) -> Vec<i64> {
         ),
         ("note.txt", json!({"doc_type": "note"})),
     ] {
-        ids.push(api.add(name, name.as_bytes(), metadata(meta)).await);
+        ids.push(api.add(name, name.as_bytes(), metadata(meta)?).await?);
     }
     sqlx::query(
         "UPDATE documents SET source = 'scanner' WHERE original_filename = 'statement.pdf'",
     )
     .execute(&api.db)
-    .await
-    .unwrap();
-    ids
+    .await?;
+    Ok(ids)
 }
 
-fn filenames(body: &Value) -> Vec<String> {
+fn filenames(body: &Value) -> anyhow::Result<Vec<String>> {
     body["documents"]
         .as_array()
-        .unwrap_or_else(|| panic!("no documents: {body}"))
+        .with_context(|| format!("no documents: {body}"))?
         .iter()
-        .map(|d| d["original_filename"].as_str().unwrap().to_owned())
+        .map(|d| {
+            let name = d["original_filename"]
+                .as_str()
+                .context("no original_filename")?;
+            Ok(name.to_owned())
+        })
         .collect()
 }
 
-async fn document_names(api: &Api, token: &str, query: &str) -> Vec<String> {
+async fn document_names(api: &Api, token: &str, query: &str) -> anyhow::Result<Vec<String>> {
     let reply = api
         .get(Some(token), &format!("/api/v1/documents?{query}"))
-        .await;
-    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json());
-    filenames(&reply.json())
+        .await?;
+    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json()?);
+    filenames(&reply.json()?)
 }
 
 #[sqlx::test]
-async fn documents_lists_metadata_and_page_url_newest_document_date_first(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    let ids = some_documents(&api).await;
+async fn documents_lists_metadata_and_page_url_newest_document_date_first(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    let ids = some_documents(&api).await?;
 
-    let reply = api.get(Some(&token), "/api/v1/documents").await;
+    let reply = api.get(Some(&token), "/api/v1/documents").await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(
-        filenames(&body),
+        filenames(&body)?,
         ["feb-bill.pdf", "statement.pdf", "jan-bill.pdf", "note.txt"]
     );
     assert_eq!((&body["count"], &body["limit"]), (&json!(4), &json!(50)));
     let feb = &body["documents"][0];
     assert_eq!(feb["id"], ids[1]);
     assert_eq!(feb["title"], "February power");
-    assert_eq!(feb["description"], common::DESCRIPTION);
+    assert_eq!(feb["description"], test_support::DESCRIPTION);
     assert_eq!(feb["doc_type"], "bill");
     assert_eq!(feb["doc_date"], "2026-02-28");
     assert_eq!(feb["correspondent"], "Example Utility");
@@ -467,13 +483,14 @@ async fn documents_lists_metadata_and_page_url_newest_document_date_first(db: Pg
     );
     assert!(feb.get("markdown").is_none(), "no full text in lists");
     assert!(feb.get("file_ref").is_none());
+    Ok(())
 }
 
 #[sqlx::test]
-async fn documents_filter_and_sort(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_documents(&api).await;
+async fn documents_filter_and_sort(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_documents(&api).await?;
 
     for (query, expected) in [
         ("doc_type=bill", vec!["feb-bill.pdf", "jan-bill.pdf"]),
@@ -511,17 +528,20 @@ async fn documents_filter_and_sort(db: PgPool) {
         ),
     ] {
         assert_eq!(
-            document_names(&api, &token, query).await,
+            document_names(&api, &token, query).await?,
             expected,
             "{query}"
         );
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn documents_correspondent_is_a_case_insensitive_partial_match(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn documents_correspondent_is_a_case_insensitive_partial_match(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     for (name, correspondent) in [
         ("phone.pdf", "Example Telecom Canada"),
         ("percent.pdf", "100% Example"),
@@ -534,9 +554,9 @@ async fn documents_correspondent_is_a_case_insensitive_partial_match(db: PgPool)
         api.add(
             name,
             name.as_bytes(),
-            metadata(json!({"correspondent": correspondent})),
+            metadata(json!({"correspondent": correspondent}))?,
         )
-        .await;
+        .await?;
     }
 
     for (correspondent, expected) in [
@@ -555,18 +575,21 @@ async fn documents_correspondent_is_a_case_insensitive_partial_match(db: PgPool)
         ])
         .unwrap();
         assert_eq!(
-            document_names(&api, &token, &query).await,
+            document_names(&api, &token, &query).await?,
             expected,
             "{correspondent:?}"
         );
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_documents(&api).await;
+async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_documents(&api).await?;
     for (query, mentions) in [
         ("from=31-01-2026", "from"),
         ("sort=title", "doc_date_desc"),
@@ -574,21 +597,22 @@ async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(db: Pg
         ("from=2026-03-01&to=2026-02-01", "from"),
         ("q=power", "q"),
     ] {
-        let message = rejected(&api, &token, &format!("/api/v1/documents?{query}")).await;
+        let message = rejected(&api, &token, &format!("/api/v1/documents?{query}")).await?;
         assert!(message.contains(mentions), "{query}: {message}");
     }
     for name in ["doc_type", "correspondent", "tags", "source", "owner"] {
         let query = format!("{name}={HOSTILE}");
         assert!(
-            document_names(&api, &token, &query).await.is_empty(),
+            document_names(&api, &token, &query).await?.is_empty(),
             "{query}"
         );
     }
     assert_eq!(
-        document_names(&api, &token, "").await.len(),
+        document_names(&api, &token, "").await?.len(),
         4,
         "table intact"
     );
+    Ok(())
 }
 
 fn spend(external_id: &str, date: &str, amount: &str, currency: &str, counterparty: &str) -> Value {
@@ -599,7 +623,7 @@ fn spend(external_id: &str, date: &str, amount: &str, currency: &str, counterpar
 }
 
 /// Spending in Feb and Mar 2026, plus things that are not spending.
-async fn some_spending(api: &Api) {
+async fn some_spending(api: &Api) -> anyhow::Result<()> {
     api.add_records(json!([
         spend("c1", "2026-02-03", "-4.50", "CAD", "Example Cafe"),
         spend("c2", "2026-02-17", "-5.25", "CAD", "Example Cafe"),
@@ -610,24 +634,25 @@ async fn some_spending(api: &Api) {
         record("bill", "bill-feb", "2026-02-28", "-61.20"),
         record("balance", "bal-feb", "2026-02-28", "-300.00"),
     ]))
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[sqlx::test]
-async fn spending_totals_money_out_per_counterparty_and_currency(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_spending(&api).await;
+async fn spending_totals_money_out_per_counterparty_and_currency(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_spending(&api).await?;
 
     let reply = api
         .get(
             Some(&token),
             "/api/v1/reports/spending?from=2026-02-01&to=2026-02-28",
         )
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(body["from"], "2026-02-01");
     assert_eq!(body["to"], "2026-02-28");
     assert_eq!(
@@ -652,20 +677,23 @@ async fn spending_totals_money_out_per_counterparty_and_currency(db: PgPool) {
             Some(&token),
             "/api/v1/reports/spending?from=2026-02-01&to=2026-03-31&limit=1",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(top["counterparties"][0]["counterparty"], "Example Hardware");
     assert_eq!(top["counterparties"].as_array().unwrap().len(), 1);
     assert_eq!(
         top["totals"][0]["total"], "209.75",
         "totals cover every counterparty, not just the page"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn spending_groups_records_without_a_counterparty_by_their_description(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn spending_groups_records_without_a_counterparty_by_their_description(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     let imported = |external_id: &str, amount: &str, counterparty: Value, description: Value| {
         json!({
             "kind": "transaction", "external_id": external_id, "occurred_on": "2026-02-10",
@@ -685,15 +713,15 @@ async fn spending_groups_records_without_a_counterparty_by_their_description(db:
             json!("latte and a muffin")
         ),
     ]))
-    .await;
+    .await?;
 
     let body = api
         .get(
             Some(&token),
             "/api/v1/reports/spending?from=2026-02-01&to=2026-02-28",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
 
     assert_eq!(
         body["counterparties"],
@@ -704,12 +732,13 @@ async fn spending_groups_records_without_a_counterparty_by_their_description(db:
             {"counterparty": null, "currency": "CAD", "total": "1.00", "count": 1}
         ])
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn spending_defaults_to_the_current_month(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.reader().await;
+async fn spending_defaults_to_the_current_month(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.reader().await?;
     let (first, today): (String, String) = sqlx::query_as(
         "SELECT to_char(date_trunc('month', current_date), 'YYYY-MM-DD'),
                 to_char(current_date, 'YYYY-MM-DD')",
@@ -721,12 +750,12 @@ async fn spending_defaults_to_the_current_month(db: PgPool) {
         spend("now", &today, "-3.00", "CAD", "Example Cafe"),
         spend("old", "2000-01-01", "-50.00", "CAD", "Example Cafe")
     ]))
-    .await;
+    .await?;
 
     let body = api
         .get(Some(&token), "/api/v1/reports/spending")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!((&body["from"], &body["to"]), (&json!(first), &json!(today)));
     assert_eq!(
         body["totals"],
@@ -735,15 +764,16 @@ async fn spending_defaults_to_the_current_month(db: PgPool) {
 
     let since = api
         .get(Some(&token), "/api/v1/reports/spending?from=1999-12-01")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(since["totals"][0]["total"], "53.00");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn reports_reject_bad_parameters(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn reports_reject_bad_parameters(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     for (path, mentions) in [
         ("/api/v1/reports/spending?from=2026-02-30", "from"),
         (
@@ -761,28 +791,29 @@ async fn reports_reject_bad_parameters(db: PgPool) {
         ("/api/v1/reports/balances?as_of=today", "as_of"),
         ("/api/v1/reports/balances?account=x", "account"),
     ] {
-        let message = rejected(&api, &token, path).await;
+        let message = rejected(&api, &token, path).await?;
         assert!(message.contains(mentions), "{path}: {message}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn monthly_sums_one_kind_per_month_and_currency(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    some_spending(&api).await;
+async fn monthly_sums_one_kind_per_month_and_currency(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    some_spending(&api).await?;
     api.add_records(json!([record("bill", "bill-mar", "2026-03-31", "61.20")]))
-        .await;
+        .await?;
 
     let reply = api
         .get(
             Some(&token),
             "/api/v1/reports/monthly?from=2026-02-01&to=2026-03-31",
         )
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(
         (&body["kind"], &body["from"], &body["to"]),
         (
@@ -805,18 +836,19 @@ async fn monthly_sums_one_kind_per_month_and_currency(db: PgPool) {
             Some(&token),
             "/api/v1/reports/monthly?kind=bill&from=2026-03-01&to=2026-03-31",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(
         bills["months"],
         json!([{"month": "2026-03", "currency": "CAD", "total": "61.20", "count": 1}])
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn monthly_defaults_to_the_last_twelve_months(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.reader().await;
+async fn monthly_defaults_to_the_last_twelve_months(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.reader().await?;
     let (from, today): (String, String) = sqlx::query_as(
         "SELECT to_char(date_trunc('month', current_date) - interval '11 months', 'YYYY-MM-DD'),
                 to_char(current_date, 'YYYY-MM-DD')",
@@ -827,10 +859,11 @@ async fn monthly_defaults_to_the_last_twelve_months(db: PgPool) {
 
     let body = api
         .get(Some(&token), "/api/v1/reports/monthly")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!((&body["from"], &body["to"]), (&json!(from), &json!(today)));
     assert_eq!(body["months"], json!([]));
+    Ok(())
 }
 
 fn balance(external_id: &str, date: &str, amount: Option<&str>, account: Option<&str>) -> Value {
@@ -845,9 +878,11 @@ fn balance(external_id: &str, date: &str, amount: Option<&str>, account: Option<
 }
 
 #[sqlx::test]
-async fn balances_are_the_latest_balance_per_account_as_of_a_date(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn balances_are_the_latest_balance_per_account_as_of_a_date(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     api.add_records(json!([
         balance("chq-jan", "2026-01-31", Some("1000"), Some("Chequing")),
         balance("chq-feb", "2026-02-28", Some("1520.75"), Some("Chequing")),
@@ -857,14 +892,14 @@ async fn balances_are_the_latest_balance_per_account_as_of_a_date(db: PgPool) {
         balance("loose", "2026-02-01", Some("42"), None),
         spend("tx", "2026-03-01", "-5.00", "CAD", "Example Cafe"),
     ]))
-    .await;
+    .await?;
 
     let reply = api
         .get(Some(&token), "/api/v1/reports/balances?as_of=2026-02-28")
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(body["as_of"], "2026-02-28");
     let rows: Vec<(Value, Value, Value)> = body["balances"]
         .as_array()
@@ -901,15 +936,16 @@ async fn balances_are_the_latest_balance_per_account_as_of_a_date(db: PgPool) {
 
     let earlier = api
         .get(Some(&token), "/api/v1/reports/balances?as_of=2026-02-27")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(earlier["balances"][0]["amount"], "1000.00");
 
     let latest = api
         .get(Some(&token), "/api/v1/reports/balances")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert!(latest["as_of"].is_string(), "defaults to today: {latest}");
     assert_eq!(latest["balances"][0]["amount"], "900.10");
     assert_eq!(latest["balances"][0]["occurred_on"], "2026-03-31");
+    Ok(())
 }

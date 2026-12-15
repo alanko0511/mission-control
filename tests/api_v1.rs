@@ -2,46 +2,43 @@
 //! auth, the shared JSON error shape and every read endpoint against a
 //! real Postgres with an in-memory search index and a fake extractor.
 
-mod common;
-
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::api::Api;
-use common::{DESCRIPTION, multipart};
 use mission_control::ingest::Metadata;
 use mission_control::tokens::Scope;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use test_support::api::Api;
+use test_support::{DESCRIPTION, multipart};
 
-fn bill() -> Metadata {
-    serde_json::from_value(json!({
+fn bill() -> anyhow::Result<Metadata> {
+    Ok(serde_json::from_value(json!({
         "title": "March power bill",
         "correspondent": "Example Utility",
         "doc_type": "bill",
         "doc_date": "2026-03-31",
         "amounts": [{"label": "due", "amount": "61.20", "currency": "CAD"}],
         "tags": ["power"]
-    }))
-    .unwrap()
+    }))?)
 }
 
 #[sqlx::test]
-async fn get_document_returns_metadata_text_records_and_page_url(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+async fn get_document_returns_metadata_text_records_and_page_url(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()?).await?;
     api.add_records(json!([{
         "kind": "bill", "external_id": "power-2026-03", "occurred_on": "2026-03-31",
         "amount": "61.20", "currency": "CAD", "document_id": id
     }]))
-    .await;
+    .await?;
 
     let reply = api
         .get(Some(&token), &format!("/api/v1/documents/{id}"))
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(body["id"], id);
     assert_eq!(body["title"], "March power bill");
     assert_eq!(body["description"], DESCRIPTION);
@@ -60,77 +57,81 @@ async fn get_document_returns_metadata_text_records_and_page_url(db: PgPool) {
         body.get("file_ref").is_none(),
         "internal path is not exposed"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn read_endpoints_reject_missing_bad_and_unscoped_tokens(db: PgPool) {
-    let api = Api::new(db);
-    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
-    let writer = api.token("writer-bot", &[Scope::Write]).await;
+async fn read_endpoints_reject_missing_bad_and_unscoped_tokens(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()?).await?;
+    let writer = api.token("writer-bot", &[Scope::Write]).await?;
     let path = format!("/api/v1/documents/{id}");
 
     for token in [None, Some("mc_not_a_real_token")] {
-        let reply = api.get(token, &path).await;
+        let reply = api.get(token, &path).await?;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(reply.error_code(), "unauthorized");
-        assert_eq!(reply.header(header::WWW_AUTHENTICATE), "Bearer");
+        assert_eq!(reply.error_code()?, "unauthorized");
+        assert_eq!(reply.header(header::WWW_AUTHENTICATE)?, "Bearer");
     }
 
-    let reply = api.get(Some(&writer), &path).await;
+    let reply = api.get(Some(&writer), &path).await?;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(reply.error_code(), "forbidden");
+    assert_eq!(reply.error_code()?, "forbidden");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn whoami_shows_the_token_name_and_scopes_never_the_token(db: PgPool) {
-    let api = Api::new(db);
+async fn whoami_shows_the_token_name_and_scopes_never_the_token(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
     for (name, scopes, scope) in [
         ("reader-bot", vec![Scope::Read], "read"),
         ("writer-bot", vec![Scope::Write], "write"),
         ("example-bot", vec![Scope::Write, Scope::Read], "read/write"),
     ] {
-        let token = api.token(name, &scopes).await;
+        let token = api.token(name, &scopes).await?;
 
-        let reply = api.get(Some(&token), "/api/v1/whoami").await;
+        let reply = api.get(Some(&token), "/api/v1/whoami").await?;
 
         assert_eq!(reply.status, StatusCode::OK, "{name}");
         assert_eq!(
-            reply.json(),
+            reply.json()?,
             json!({"name": name, "scope": scope, "scopes": scope.split('/').collect::<Vec<_>>()})
         );
         assert!(!String::from_utf8_lossy(&reply.bytes).contains(&token));
     }
 
-    let reply = api.get(None, "/api/v1/whoami").await;
+    let reply = api.get(None, "/api/v1/whoami").await?;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(reply.error_code(), "unauthorized");
+    assert_eq!(reply.error_code()?, "unauthorized");
     let reply = api
         .get(
             Some("mc_0000000000000000000000000000000000000000000000000000000000000000"),
             "/api/v1/whoami",
         )
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn unknown_documents_and_paths_are_not_found(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn unknown_documents_and_paths_are_not_found(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
 
-    let reply = api.get(Some(&token), "/api/v1/documents/999999").await;
+    let reply = api.get(Some(&token), "/api/v1/documents/999999").await?;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(reply.error_code(), "not_found");
+    assert_eq!(reply.error_code()?, "not_found");
 
-    let reply = api.get(Some(&token), "/api/v1/no-such-endpoint").await;
+    let reply = api.get(Some(&token), "/api/v1/no-such-endpoint").await?;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(reply.error_code(), "not_found");
+    assert_eq!(reply.error_code()?, "not_found");
 
     let reply = api
         .get(Some(&token), "/api/v1/documents/not-a-number")
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply.error_code(), "invalid_request");
+    assert_eq!(reply.error_code()?, "invalid_request");
+    Ok(())
 }
 
 fn transaction(external_id: &str, amount: &str) -> Value {
@@ -140,33 +141,35 @@ fn transaction(external_id: &str, amount: &str) -> Value {
     })
 }
 
-fn dated(doc_type: &str, date: &str) -> Metadata {
-    serde_json::from_value(json!({
+fn dated(doc_type: &str, date: &str) -> anyhow::Result<Metadata> {
+    Ok(serde_json::from_value(json!({
         "doc_type": doc_type, "doc_date": date, "correspondent": "Example"
-    }))
-    .unwrap()
+    }))?)
 }
 
 #[sqlx::test]
-async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn search_finds_documents_and_records_with_every_filter(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     for (name, doc_type, date) in [
         ("power-jan.pdf", "bill", "2026-01-31"),
         ("power-feb.pdf", "bill", "2026-02-28"),
         ("bank-feb.pdf", "statement", "2026-02-28"),
     ] {
-        api.add(name, name.as_bytes(), dated(doc_type, date)).await;
+        api.add(name, name.as_bytes(), dated(doc_type, date)?)
+            .await?;
     }
     api.add_records(json!([
         transaction("tx-1", "-4.50"),
         transaction("tx-2", "-120.00")
     ]))
-    .await;
+    .await?;
 
-    let everything = api.get(Some(&token), "/api/v1/search?query=example").await;
+    let everything = api
+        .get(Some(&token), "/api/v1/search?query=example")
+        .await?;
     assert_eq!(everything.status, StatusCode::OK);
-    let found = everything.json();
+    let found = everything.json()?;
     assert_eq!(found["documents"].as_array().unwrap().len(), 3);
     assert_eq!(found["records"].as_array().unwrap().len(), 2);
     assert!(
@@ -182,8 +185,8 @@ async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
             Some(&token),
             "/api/v1/search?type=bill&date_from=2026-02-01&target=documents",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
     let documents = bills["documents"].as_array().unwrap();
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0]["original_filename"], "power-feb.pdf");
@@ -194,32 +197,38 @@ async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
             Some(&token),
             "/api/v1/search?query=cafe&amount_max=-100&target=records",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
     let records = big["records"].as_array().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["external_id"], "tx-2");
 
-    let limited = api.get(Some(&token), "/api/v1/search?limit=1").await.json();
+    let limited = api
+        .get(Some(&token), "/api/v1/search?limit=1")
+        .await?
+        .json()?;
     assert_eq!(limited["documents"].as_array().unwrap().len(), 1);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     let mut precise = transaction("tx-1", "-12.3456");
     precise["data"] = json!({"memo": "split bill"});
     api.add_records(json!([precise, transaction("tx-2", "-80")]))
-        .await;
+        .await?;
 
     let found = api
         .get(
             Some(&token),
             "/api/v1/search?query=cafe&target=records&amount_min=-50",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
 
     let hit = &found["records"][0];
     assert_eq!(found["records"].as_array().unwrap().len(), 1, "{found}");
@@ -232,50 +241,54 @@ async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts
     );
     let listed = api
         .get(Some(&token), "/api/v1/records?q=cafe&min_amount=-50")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(hit, &listed["records"][0], "same shape as records list");
 
     let rounded = api
         .get(Some(&token), "/api/v1/search?query=cafe&amount_max=-50")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(rounded["records"][0]["amount"], "-80.00");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_limit_is_1_to_500_like_the_lists_and_defaults_to_20(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn search_limit_is_1_to_500_like_the_lists_and_defaults_to_20(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     let many: Vec<Value> = (0..150)
         .map(|i| transaction(&format!("tx-{i}"), "-1.00"))
         .collect();
-    api.add_records(Value::Array(many)).await;
+    api.add_records(Value::Array(many)).await?;
     let hits = |body: Value| body["records"].as_array().unwrap().len();
 
-    let default = api.get(Some(&token), "/api/v1/search").await.json();
+    let default = api.get(Some(&token), "/api/v1/search").await?.json()?;
     assert_eq!(hits(default), 20);
     let most = api
         .get(Some(&token), "/api/v1/search?limit=500")
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(hits(most), 150);
 
     for limit in ["0", "501"] {
         let reply = api
             .get(Some(&token), &format!("/api/v1/search?limit={limit}"))
-            .await;
+            .await?;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "limit={limit}");
-        assert_eq!(reply.error_code(), "invalid_request");
-        let message = reply.json()["error"]["message"].to_string();
+        assert_eq!(reply.error_code()?, "invalid_request");
+        let message = reply.json()?["error"]["message"].to_string();
         assert!(message.contains("between 1 and 500"), "{message}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_rejects_bad_parameters(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn search_rejects_bad_parameters(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     for query in [
         "date_from=yesterday",
         "target=everything",
@@ -285,12 +298,13 @@ async fn search_rejects_bad_parameters(db: PgPool) {
     ] {
         let reply = api
             .get(Some(&token), &format!("/api/v1/search?{query}"))
-            .await;
+            .await?;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{query}");
-        assert_eq!(reply.error_code(), "invalid_request", "{query}");
+        assert_eq!(reply.error_code()?, "invalid_request", "{query}");
     }
-    let reply = api.get(None, "/api/v1/search").await;
+    let reply = api.get(None, "/api/v1/search").await?;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    Ok(())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -302,43 +316,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[sqlx::test]
-async fn download_streams_the_original_with_name_type_length_and_hash(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
+async fn download_streams_the_original_with_name_type_length_and_hash(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
     let bytes = b"%PDF-1.4 relev\xc3\xa9 de mars";
-    let id = api.add("Relevé mars.pdf", bytes, bill()).await;
+    let id = api.add("Relevé mars.pdf", bytes, bill()?).await?;
 
     let reply = api
         .get(Some(&token), &format!("/api/v1/documents/{id}/file"))
-        .await;
+        .await?;
 
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.bytes, bytes);
-    assert_eq!(reply.header(header::CONTENT_TYPE), "application/pdf");
+    assert_eq!(reply.header(header::CONTENT_TYPE)?, "application/pdf");
     assert_eq!(
-        reply.header(header::CONTENT_LENGTH),
+        reply.header(header::CONTENT_LENGTH)?,
         bytes.len().to_string()
     );
     assert_eq!(
-        reply.header(header::CONTENT_DISPOSITION),
+        reply.header(header::CONTENT_DISPOSITION)?,
         "attachment; filename=\"Relev_ mars.pdf\"; filename*=UTF-8''Relev%C3%A9%20mars.pdf"
     );
-    assert_eq!(reply.header("x-content-sha256"), sha256_hex(bytes));
-    assert_eq!(reply.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert_eq!(reply.header("x-content-sha256")?, sha256_hex(bytes));
+    assert_eq!(reply.header(header::X_CONTENT_TYPE_OPTIONS)?, "nosniff");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn download_errors_tell_unknown_documents_from_lost_files(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.reader().await;
-    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+async fn download_errors_tell_unknown_documents_from_lost_files(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.reader().await?;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()?).await?;
     let path = format!("/api/v1/documents/{id}/file");
 
-    assert_eq!(api.get(None, &path).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(api.get(None, &path).await?.status, StatusCode::UNAUTHORIZED);
 
-    let reply = api.get(Some(&token), "/api/v1/documents/999999/file").await;
+    let reply = api
+        .get(Some(&token), "/api/v1/documents/999999/file")
+        .await?;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(reply.error_code(), "not_found");
+    assert_eq!(reply.error_code()?, "not_found");
 
     let root = api.harness.originals.path().to_owned();
     for shard in std::fs::read_dir(&root).unwrap() {
@@ -347,21 +366,24 @@ async fn download_errors_tell_unknown_documents_from_lost_files(db: PgPool) {
             std::fs::remove_dir_all(shard).unwrap();
         }
     }
-    let reply = api.get(Some(&token), &path).await;
+    let reply = api.get(Some(&token), &path).await?;
     assert_eq!(reply.status, StatusCode::GONE);
-    assert_eq!(reply.error_code(), "original_missing");
-    let message = reply.json()["error"]["message"]
+    assert_eq!(reply.error_code()?, "original_missing");
+    let message = reply.json()?["error"]["message"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(!message.contains(root.to_str().unwrap()), "{message}");
     assert!(!message.contains('/'), "no paths: {message}");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn upload_stores_the_file_with_its_description_and_metadata(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.writer().await;
+async fn upload_stores_the_file_with_its_description_and_metadata(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
     let body = multipart(
         &[
             ("description", "  March power bill for the house  "),
@@ -379,10 +401,12 @@ async fn upload_stores_the_file_with_its_description_and_metadata(db: PgPool) {
         Some(("march.pdf", b"%PDF-1.4 march")),
     );
 
-    let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+    let reply = api
+        .post_form(Some(&token), "/api/v1/documents", body)
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.json()?);
+    let body = reply.json()?;
     let id = body["id"].as_i64().expect("id");
     assert_eq!(body["duplicate"], false);
     assert!(body["job_id"].is_i64());
@@ -409,17 +433,20 @@ async fn upload_stores_the_file_with_its_description_and_metadata(db: PgPool) {
 
     let stored = api
         .get(
-            Some(&api.reader().await),
+            Some(&api.reader().await?),
             &format!("/api/v1/documents/{id}"),
         )
-        .await;
-    assert_eq!(stored.json()["title"], "March power bill");
+        .await?;
+    assert_eq!(stored.json()?["title"], "March power bill");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn uploading_the_same_bytes_twice_returns_the_existing_document(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.writer().await;
+async fn uploading_the_same_bytes_twice_returns_the_existing_document(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
     let first = api
         .post_form(
             Some(&token),
@@ -429,9 +456,9 @@ async fn uploading_the_same_bytes_twice_returns_the_existing_document(db: PgPool
                 Some(("a.pdf", b"%PDF-1.4 same")),
             ),
         )
-        .await;
+        .await?;
     assert_eq!(first.status, StatusCode::CREATED);
-    let id = first.json()["id"].as_i64().unwrap();
+    let id = first.json()?["id"].as_i64().unwrap();
 
     let again = api
         .post_form(
@@ -442,10 +469,10 @@ async fn uploading_the_same_bytes_twice_returns_the_existing_document(db: PgPool
                 Some(("b.pdf", b"%PDF-1.4 same")),
             ),
         )
-        .await;
+        .await?;
 
-    assert_eq!(again.status, StatusCode::OK, "{}", again.json());
-    let body = again.json();
+    assert_eq!(again.status, StatusCode::OK, "{}", again.json()?);
+    let body = again.json()?;
     assert_eq!(body["duplicate"], true);
     assert_eq!(body["id"], id);
     assert_eq!(body["document"]["title"], "First", "metadata kept");
@@ -455,6 +482,7 @@ async fn uploading_the_same_bytes_twice_returns_the_existing_document(db: PgPool
         .await
         .unwrap();
     assert_eq!(count, 1);
+    Ok(())
 }
 
 fn upload_body() -> Vec<u8> {
@@ -465,27 +493,28 @@ fn upload_body() -> Vec<u8> {
 }
 
 #[sqlx::test]
-async fn upload_needs_a_valid_write_token(db: PgPool) {
-    let api = Api::new(db);
+async fn upload_needs_a_valid_write_token(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
     for token in [None, Some("mc_not_a_real_token")] {
         let reply = api
             .post_form(token, "/api/v1/documents", upload_body())
-            .await;
+            .await?;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(reply.error_code(), "unauthorized");
+        assert_eq!(reply.error_code()?, "unauthorized");
     }
-    let reader = api.reader().await;
+    let reader = api.reader().await?;
     let reply = api
         .post_form(Some(&reader), "/api/v1/documents", upload_body())
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(reply.error_code(), "forbidden");
+    assert_eq!(reply.error_code()?, "forbidden");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.writer().await;
+async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
     let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
     let too_long = "x".repeat(2001);
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -530,41 +559,47 @@ async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) {
         ),
     ];
     for (case, body) in cases {
-        let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+        let reply = api
+            .post_form(Some(&token), "/api/v1/documents", body)
+            .await?;
         assert_eq!(
             reply.status,
             StatusCode::BAD_REQUEST,
             "{case}: {}",
-            reply.json()
+            reply.json()?
         );
-        assert_eq!(reply.error_code(), "invalid_request", "{case}");
+        assert_eq!(reply.error_code()?, "invalid_request", "{case}");
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
         .fetch_one(&db)
         .await
         .unwrap();
     assert_eq!(count, 0);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn upload_of_a_file_over_the_limit_is_payload_too_large(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.writer().await;
+async fn upload_of_a_file_over_the_limit_is_payload_too_large(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
     // The test router allows 4096-byte files.
     let body = multipart(
         &[("description", DESCRIPTION)],
         Some(("big.pdf", &[b'x'; 4097])),
     );
-    let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+    let reply = api
+        .post_form(Some(&token), "/api/v1/documents", body)
+        .await?;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(reply.error_code(), "payload_too_large");
+    assert_eq!(reply.error_code()?, "payload_too_large");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn put_description_replaces_it_and_returns_the_document(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.writer().await;
-    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+async fn put_description_replaces_it_and_returns_the_document(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()?).await?;
 
     let reply = api
         .send_json(
@@ -573,10 +608,10 @@ async fn put_description_replaces_it_and_returns_the_document(db: PgPool) {
             &format!("/api/v1/documents/{id}/description"),
             &json!({"description": "  Corrected: April power bill  "}),
         )
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     assert_eq!(body["id"], id);
     assert_eq!(body["description"], "Corrected: April power bill");
     assert_eq!(body["title"], "March power bill");
@@ -585,29 +620,30 @@ async fn put_description_replaces_it_and_returns_the_document(db: PgPool) {
         format!("https://records.example.com/documents/{id}")
     );
     let found = api
-        .get(Some(&api.reader().await), "/api/v1/search?query=corrected")
-        .await
-        .json();
+        .get(Some(&api.reader().await?), "/api/v1/search?query=corrected")
+        .await?
+        .json()?;
     assert_eq!(found["documents"][0]["id"], id, "re-indexed: {found}");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn put_description_errors(db: PgPool) {
-    let api = Api::new(db);
-    let writer = api.writer().await;
-    let reader = api.reader().await;
-    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+async fn put_description_errors(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let writer = api.writer().await?;
+    let reader = api.reader().await?;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()?).await?;
     let path = format!("/api/v1/documents/{id}/description");
     let valid = json!({"description": "New summary"});
 
     for token in [None, Some("mc_not_a_real_token")] {
-        let reply = api.send_json("PUT", token, &path, &valid).await;
+        let reply = api.send_json("PUT", token, &path, &valid).await?;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(reply.error_code(), "unauthorized");
+        assert_eq!(reply.error_code()?, "unauthorized");
     }
-    let reply = api.send_json("PUT", Some(&reader), &path, &valid).await;
+    let reply = api.send_json("PUT", Some(&reader), &path, &valid).await?;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(reply.error_code(), "forbidden");
+    assert_eq!(reply.error_code()?, "forbidden");
 
     let reply = api
         .send_json(
@@ -616,9 +652,9 @@ async fn put_description_errors(db: PgPool) {
             "/api/v1/documents/999999/description",
             &valid,
         )
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(reply.error_code(), "not_found");
+    assert_eq!(reply.error_code()?, "not_found");
 
     for body in [
         json!({}),
@@ -627,30 +663,31 @@ async fn put_description_errors(db: PgPool) {
         json!({"description": 7}),
         json!({"description": "ok", "title": "not editable here"}),
     ] {
-        let reply = api.send_json("PUT", Some(&writer), &path, &body).await;
+        let reply = api.send_json("PUT", Some(&writer), &path, &body).await?;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(reply.error_code(), "invalid_request", "{body}");
+        assert_eq!(reply.error_code()?, "invalid_request", "{body}");
     }
 
     let not_json = Request::put(&path)
         .header(header::AUTHORIZATION, format!("Bearer {writer}"))
         .body(Body::from("description=x"))
         .unwrap();
-    let reply = api.send(not_json).await;
+    let reply = api.send(not_json).await?;
     assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert_eq!(reply.error_code(), "invalid_request");
+    assert_eq!(reply.error_code()?, "invalid_request");
 
     let stored = api
         .get(Some(&reader), &format!("/api/v1/documents/{id}"))
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(stored["description"], DESCRIPTION, "unchanged");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn a_wrong_method_is_method_not_allowed_in_the_error_shape(db: PgPool) {
-    let api = Api::new(db);
-    let writer = api.writer().await;
+async fn a_wrong_method_is_method_not_allowed_in_the_error_shape(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let writer = api.writer().await?;
     let reply = api
         .send_json(
             "PATCH",
@@ -658,9 +695,10 @@ async fn a_wrong_method_is_method_not_allowed_in_the_error_shape(db: PgPool) {
             "/api/v1/documents/1/description",
             &json!({"description": "x"}),
         )
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(reply.error_code(), "method_not_allowed");
+    assert_eq!(reply.error_code()?, "method_not_allowed");
+    Ok(())
 }
 
 fn batch() -> Value {
@@ -678,16 +716,16 @@ fn batch() -> Value {
 }
 
 #[sqlx::test]
-async fn add_records_upserts_a_batch_idempotently(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.writer().await;
+async fn add_records_upserts_a_batch_idempotently(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
 
     let reply = api
         .send_json("POST", Some(&token), "/api/v1/records", &batch())
-        .await;
+        .await?;
 
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    let body = reply.json();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let body = reply.json()?;
     let records = body["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["source"], "writer-bot", "defaults to the bot");
@@ -699,8 +737,8 @@ async fn add_records_upserts_a_batch_idempotently(db: PgPool) {
 
     let again = api
         .send_json("POST", Some(&token), "/api/v1/records", &batch())
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(again["records"][0]["status"], "unchanged");
     assert_eq!(again["records"][1]["status"], "unchanged");
     assert_eq!(
@@ -719,21 +757,22 @@ async fn add_records_upserts_a_batch_idempotently(db: PgPool) {
 
     let found = api
         .get(
-            Some(&api.reader().await),
+            Some(&api.reader().await?),
             "/api/v1/search?query=cafe&target=records",
         )
-        .await
-        .json();
+        .await?
+        .json()?;
     assert_eq!(
         found["records"][0]["external_id"], "tx-1",
         "indexed: {found}"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) {
-    let api = Api::new(db.clone());
-    let token = api.writer().await;
+async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
     let mut bad = batch();
     bad["records"].as_array_mut().unwrap().push(json!({
         "kind": "transaction", "external_id": "tx-bad", "occurred_on": "2026-02-11",
@@ -742,11 +781,11 @@ async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) {
 
     let reply = api
         .send_json("POST", Some(&token), "/api/v1/records", &bad)
-        .await;
+        .await?;
 
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply.error_code(), "invalid_request");
-    let message = reply.json()["error"]["message"]
+    assert_eq!(reply.error_code()?, "invalid_request");
+    let message = reply.json()?["error"]["message"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -758,26 +797,27 @@ async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(count, 0);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn add_records_rejects_bad_bodies_and_tokens(db: PgPool) {
-    let api = Api::new(db);
-    let writer = api.writer().await;
-    let reader = api.reader().await;
+async fn add_records_rejects_bad_bodies_and_tokens(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let writer = api.writer().await?;
+    let reader = api.reader().await?;
 
     for token in [None, Some("mc_not_a_real_token")] {
         let reply = api
             .send_json("POST", token, "/api/v1/records", &batch())
-            .await;
+            .await?;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(reply.error_code(), "unauthorized");
+        assert_eq!(reply.error_code()?, "unauthorized");
     }
     let reply = api
         .send_json("POST", Some(&reader), "/api/v1/records", &batch())
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(reply.error_code(), "forbidden");
+    assert_eq!(reply.error_code()?, "forbidden");
 
     let too_many: Vec<Value> = (0..1001)
         .map(|i| transaction(&format!("tx-{i}"), "-1.00"))
@@ -791,34 +831,37 @@ async fn add_records_rejects_bad_bodies_and_tokens(db: PgPool) {
     ] {
         let reply = api
             .send_json("POST", Some(&writer), "/api/v1/records", &body)
-            .await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json());
-        assert_eq!(reply.error_code(), "invalid_request");
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json()?);
+        assert_eq!(reply.error_code()?, "invalid_request");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn add_records_rejects_a_link_to_an_unknown_document(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.writer().await;
+async fn add_records_rejects_a_link_to_an_unknown_document(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
     let body = json!({"records": [{
         "kind": "bill", "external_id": "b-1", "occurred_on": "2026-03-31",
         "document_id": 999999
     }]});
     let reply = api
         .send_json("POST", Some(&token), "/api/v1/records", &body)
-        .await;
+        .await?;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply.error_code(), "invalid_request");
+    assert_eq!(reply.error_code()?, "invalid_request");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn bots_reach_the_server_only_through_the_rest_api(db: PgPool) {
-    let api = Api::new(db);
-    let token = api.writer().await;
+async fn bots_reach_the_server_only_through_the_rest_api(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
 
-    let reply = api.send_json("POST", Some(&token), "/mcp", &ping).await;
+    let reply = api.send_json("POST", Some(&token), "/mcp", &ping).await?;
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    Ok(())
 }

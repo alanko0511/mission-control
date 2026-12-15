@@ -1,17 +1,15 @@
 //! `--help` is the only documentation agents get: these tests pin the
 //! sections each help text must have.
 
-mod common;
+use test_support::mc::{Mc, Output};
 
-use common::{Mc, Output};
-
-async fn help(args: &[&str]) -> String {
-    let home = tempfile::tempdir().unwrap();
+async fn help(args: &[&str]) -> anyhow::Result<String> {
+    let home = tempfile::tempdir()?;
     let mut args = args.to_vec();
     args.push("--help");
-    let out: Output = Mc::new(home.path()).run(&args).await;
+    let out: Output = Mc::new(home.path()).run(&args).await?;
     out.assert_code(0);
-    out.stdout()
+    Ok(out.stdout())
 }
 
 fn assert_contains(text: &str, needles: &[&str]) {
@@ -21,11 +19,11 @@ fn assert_contains(text: &str, needles: &[&str]) {
 }
 
 #[tokio::test]
-async fn help_shows_the_version_and_the_version_flag() {
+async fn help_shows_the_version_and_the_version_flag() -> anyhow::Result<()> {
     let version = format!("mc {}", env!("CARGO_PKG_VERSION"));
     for flag in ["--help", "-h"] {
         let home = tempfile::tempdir().unwrap();
-        let out = Mc::new(home.path()).run([flag]).await;
+        let out = Mc::new(home.path()).run([flag]).await?;
         out.assert_code(0);
         let text = out.stdout();
         assert!(text.starts_with(&version), "{flag}:\n{text}");
@@ -33,14 +31,15 @@ async fn help_shows_the_version_and_the_version_flag() {
     }
 
     let home = tempfile::tempdir().unwrap();
-    let out = Mc::new(home.path()).run(["--version"]).await;
+    let out = Mc::new(home.path()).run(["--version"]).await?;
     out.assert_code(0);
     assert_eq!(out.stdout().trim(), version);
+    Ok(())
 }
 
 #[tokio::test]
-async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
-    let text = help(&[]).await;
+async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() -> anyhow::Result<()> {
+    let text = help(&[]).await?;
 
     assert_contains(
         &text,
@@ -88,19 +87,21 @@ async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
             "exit code {code} is not in the table:\n{text}"
         );
     }
+    Ok(())
 }
 
 /// Sections every command's help has: a usage line, a copy-paste example,
 /// the JSON output shape and its exit codes.
-async fn command_help(path: &[&str], extra: &[&str]) {
-    let text = help(path).await;
+async fn command_help(path: &[&str], extra: &[&str]) -> anyhow::Result<()> {
+    let text = help(path).await?;
     let example = format!("  mc {}", path.join(" "));
     assert_contains(&text, &["Examples:", &example, "Output:", "Exit codes:"]);
     assert_contains(&text, extra);
+    Ok(())
 }
 
 #[tokio::test]
-async fn search_help() {
+async fn search_help() -> anyhow::Result<()> {
     command_help(
         &["search"],
         &[
@@ -118,11 +119,12 @@ async fn search_help() {
             "5 auth error",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn get_help() {
+async fn get_help() -> anyhow::Result<()> {
     command_help(
         &["get"],
         &[
@@ -134,11 +136,12 @@ async fn get_help() {
             "6 not found",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn download_help() {
+async fn download_help() -> anyhow::Result<()> {
     command_help(
         &["download"],
         &[
@@ -152,11 +155,12 @@ async fn download_help() {
             "6 not found",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn upload_help() {
+async fn upload_help() -> anyhow::Result<()> {
     command_help(
         &["upload"],
         &[
@@ -175,11 +179,12 @@ async fn upload_help() {
             "7 invalid request",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn whoami_help() {
+async fn whoami_help() -> anyhow::Result<()> {
     command_help(
         &["whoami"],
         &[
@@ -191,16 +196,18 @@ async fn whoami_help() {
             "5 auth error",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn describe_help() {
-    command_help(&["describe"], &["\"description\"", "2000", "6 not found"]).await;
+async fn describe_help() -> anyhow::Result<()> {
+    command_help(&["describe"], &["\"description\"", "2000", "6 not found"]).await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn records_add_help() {
+async fn records_add_help() -> anyhow::Result<()> {
     command_help(
         &["records", "add"],
         &[
@@ -220,11 +227,12 @@ async fn records_add_help() {
             "7 invalid request",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
+async fn list_and_report_help_lists_accepted_values_limits_and_shapes() -> anyhow::Result<()> {
     use mission_control::records::KINDS;
 
     let mut records_list = vec![
@@ -242,7 +250,7 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
         "\"offset\"",
     ];
     records_list.extend(KINDS);
-    command_help(&["records", "list"], &records_list).await;
+    command_help(&["records", "list"], &records_list).await?;
 
     command_help(
         &["accounts", "list"],
@@ -254,7 +262,7 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "\"records\"",
         ],
     )
-    .await;
+    .await?;
     command_help(
         &["documents", "list"],
         &[
@@ -272,7 +280,7 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "case-insensitive",
         ],
     )
-    .await;
+    .await?;
     command_help(
         &["report", "spending"],
         &[
@@ -283,10 +291,10 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "no counterparty are grouped by their description",
         ],
     )
-    .await;
+    .await?;
     let mut monthly = vec!["YYYY-MM-DD", "\"months\"", "\"month\"", "transaction"];
     monthly.extend(KINDS);
-    command_help(&["report", "monthly"], &monthly).await;
+    command_help(&["report", "monthly"], &monthly).await?;
     command_help(
         &["report", "balances"],
         &[
@@ -297,5 +305,6 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "\"as_of\"",
         ],
     )
-    .await;
+    .await?;
+    Ok(())
 }

@@ -2601,6 +2601,7 @@ dependencies = [
 name = "mc"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "clap",
  "mission-control",
@@ -2610,6 +2611,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
+ "test-support",
  "tokio",
  "toml",
  "ureq",
@@ -2745,6 +2747,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tempfile",
+ "test-support",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4665,6 +4668,22 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "test-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "http-body-util",
+ "image",
+ "mission-control",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

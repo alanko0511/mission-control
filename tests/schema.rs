@@ -10,10 +10,10 @@ const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// The name of the constraint `result` violated, if it failed on one.
-fn violated<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) -> String {
+fn violated<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) -> anyhow::Result<String> {
     match result {
-        Err(sqlx::Error::Database(e)) => e.constraint().unwrap_or("<none>").to_owned(),
-        other => panic!("expected a constraint violation, got {other:?}"),
+        Err(sqlx::Error::Database(e)) => Ok(e.constraint().unwrap_or("<none>").to_owned()),
+        other => anyhow::bail!("expected a constraint violation, got {other:?}"),
     }
 }
 
@@ -69,34 +69,37 @@ async fn migrations_create_every_table_and_rerun_cleanly(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn documents_are_unique_by_sha256(pool: PgPool) {
+async fn documents_are_unique_by_sha256(pool: PgPool) -> anyhow::Result<()> {
     insert_document(&pool, SHA_A, "aa/aaaa.pdf").await.unwrap();
     insert_document(&pool, SHA_B, "bb/bbbb.pdf").await.unwrap();
 
     let duplicate = insert_document(&pool, SHA_A, "elsewhere/aaaa.pdf").await;
-    assert_eq!(violated(duplicate), "documents_sha256_key");
+    assert_eq!(violated(duplicate)?, "documents_sha256_key");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn documents_reject_malformed_hashes_and_absolute_paths(pool: PgPool) {
+async fn documents_reject_malformed_hashes_and_absolute_paths(pool: PgPool) -> anyhow::Result<()> {
     let uppercase = insert_document(&pool, &SHA_A.to_uppercase(), "aa/a.pdf").await;
-    assert_eq!(violated(uppercase), "documents_sha256_check");
+    assert_eq!(violated(uppercase)?, "documents_sha256_check");
 
     let short = insert_document(&pool, "abc123", "aa/a.pdf").await;
-    assert_eq!(violated(short), "documents_sha256_check");
+    assert_eq!(violated(short)?, "documents_sha256_check");
 
     let absolute = insert_document(&pool, SHA_A, "/srv/originals/a.pdf").await;
-    assert_eq!(violated(absolute), "documents_file_ref_check");
+    assert_eq!(violated(absolute)?, "documents_file_ref_check");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn records_are_unique_per_source_and_external_id(pool: PgPool) {
+async fn records_are_unique_per_source_and_external_id(pool: PgPool) -> anyhow::Result<()> {
     insert_record(&pool, "bank-importer", "tx-1").await.unwrap();
     // Same external id from another source is a different record.
     insert_record(&pool, "card-importer", "tx-1").await.unwrap();
 
     let duplicate = insert_record(&pool, "bank-importer", "tx-1").await;
-    assert_eq!(violated(duplicate), "records_source_external_id_key");
+    assert_eq!(violated(duplicate)?, "records_source_external_id_key");
+    Ok(())
 }
 
 #[sqlx::test]
@@ -129,14 +132,15 @@ async fn records_upsert_on_source_and_external_id_is_idempotent(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn record_amounts_need_a_currency(pool: PgPool) {
+async fn record_amounts_need_a_currency(pool: PgPool) -> anyhow::Result<()> {
     let result = sqlx::query(
         "INSERT INTO records (kind, source, external_id, occurred_on, amount)
          VALUES ('transaction', 'bank-importer', 'tx-9', DATE '2026-01-01', 10)",
     )
     .execute(&pool)
     .await;
-    assert_eq!(violated(result), "records_amount_has_currency");
+    assert_eq!(violated(result)?, "records_amount_has_currency");
+    Ok(())
 }
 
 #[sqlx::test]
@@ -158,7 +162,7 @@ async fn updated_at_moves_on_update(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn record_periods_are_optional_and_ordered(pool: PgPool) {
+async fn record_periods_are_optional_and_ordered(pool: PgPool) -> anyhow::Result<()> {
     let insert = |start: &'static str, end: &'static str, id: &'static str| {
         let pool = pool.clone();
         async move {
@@ -176,9 +180,10 @@ async fn record_periods_are_optional_and_ordered(pool: PgPool) {
     insert("2026-02-01", "2026-02-28", "feb").await.unwrap();
     insert("2026-03-01", "2026-03-01", "one-day").await.unwrap();
     assert_eq!(
-        violated(insert("2026-03-31", "2026-03-01", "backwards").await),
+        violated(insert("2026-03-31", "2026-03-01", "backwards").await)?,
         "records_period_order"
     );
+    Ok(())
 }
 
 /// The migration before `documents.description` existed.
@@ -205,7 +210,9 @@ async fn the_description_migration_keeps_existing_documents_without_one(pool: Pg
 }
 
 #[sqlx::test]
-async fn a_stored_description_is_non_blank_and_at_most_2000_characters(pool: PgPool) {
+async fn a_stored_description_is_non_blank_and_at_most_2000_characters(
+    pool: PgPool,
+) -> anyhow::Result<()> {
     let id = insert_document(&pool, SHA_A, "aa/aaaa.pdf").await.unwrap();
     let set = |value: String| {
         let pool = pool.clone();
@@ -223,6 +230,7 @@ async fn a_stored_description_is_non_blank_and_at_most_2000_characters(pool: PgP
     set("é".repeat(2000)).await.unwrap();
 
     for bad in [String::new(), " \n\t ".into(), "é".repeat(2001)] {
-        assert_eq!(violated(set(bad).await), "documents_description_check");
+        assert_eq!(violated(set(bad).await)?, "documents_description_check");
     }
+    Ok(())
 }

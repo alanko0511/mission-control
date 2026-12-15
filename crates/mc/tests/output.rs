@@ -1,16 +1,14 @@
 //! Output format flags that apply to every command.
 
-mod common;
-
-use common::Server;
 use sqlx::PgPool;
+use test_support::mc::Server;
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn output_is_pretty_by_default_and_one_line_with_compact(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+async fn output_is_pretty_by_default_and_one_line_with_compact(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
 
-    let pretty = server.mc(&token).run(["accounts", "list"]).await;
+    let pretty = server.mc(&token).run(["accounts", "list"]).await?;
     pretty.assert_code(0);
     assert!(
         pretty.stdout().starts_with("{\n  \""),
@@ -22,7 +20,7 @@ async fn output_is_pretty_by_default_and_one_line_with_compact(db: PgPool) {
         ["--compact", "accounts", "list"],
         ["accounts", "list", "--compact"],
     ] {
-        let compact = server.mc(&token).run(args).await;
+        let compact = server.mc(&token).run(args).await?;
         compact.assert_code(0);
         assert_eq!(
             compact.stdout(),
@@ -30,14 +28,15 @@ async fn output_is_pretty_by_default_and_one_line_with_compact(db: PgPool) {
             "{args:?}"
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn compact_also_applies_to_dry_run_output() {
+async fn compact_also_applies_to_dry_run_output() -> anyhow::Result<()> {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("bill.pdf"), b"%PDF-1.4 test").unwrap();
 
-    let out = common::Mc::new(home.path())
+    let out = test_support::mc::Mc::new(home.path())
         .run([
             "--compact",
             "upload",
@@ -46,10 +45,11 @@ async fn compact_also_applies_to_dry_run_output() {
             "A test bill.",
             "--dry-run",
         ])
-        .await;
+        .await?;
 
     out.assert_code(0);
     let stdout = out.stdout();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
-    assert_eq!(out.json()["dry_run"], true);
+    assert_eq!(out.json()?["dry_run"], true);
+    Ok(())
 }

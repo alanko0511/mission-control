@@ -1,27 +1,26 @@
 //! `mc upload` against a real server, and `--dry-run` without one.
 
-mod common;
-
-use common::{Mc, Server};
+use anyhow::Context;
 use mission_control::tokens::Scope;
 use serde_json::json;
 use sqlx::PgPool;
+use test_support::mc::{Mc, Server};
 
 const SECRET: &str = "mc_dry_run_token_that_must_never_be_printed";
 /// SHA-256 of `%PDF-1.4 march` (from `sha256sum`).
 const MARCH_SHA256: &str = "f9b98f03797fcc03bd25f39e20d5b5223c2f8aa5bff3742d2b83036ab3f47c2b";
 
-fn file(server: &Server, name: &str, bytes: &[u8]) -> String {
+fn file(server: &Server, name: &str, bytes: &[u8]) -> anyhow::Result<String> {
     let path = server.home.path().join(name);
-    std::fs::write(&path, bytes).unwrap();
-    path.to_str().unwrap().to_owned()
+    std::fs::write(&path, bytes)?;
+    Ok(path.to_str().context("temp path is not UTF-8")?.to_owned())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn upload_sends_the_file_with_its_metadata(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    let path = file(&server, "march.pdf", b"%PDF-1.4 march");
+async fn upload_sends_the_file_with_its_metadata(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    let path = file(&server, "march.pdf", b"%PDF-1.4 march")?;
 
     let out = server
         .mc(&token)
@@ -51,9 +50,9 @@ async fn upload_sends_the_file_with_its_metadata(db: PgPool) {
             "--currency",
             "CAD",
         ])
-        .await;
+        .await?;
 
-    let body = out.assert_code(0).json();
+    let body = out.assert_code(0).json()?;
     assert_eq!(body["duplicate"], false);
     let document = &body["document"];
     assert_eq!(body["id"], document["id"]);
@@ -81,39 +80,41 @@ async fn upload_sends_the_file_with_its_metadata(db: PgPool) {
     let out = server
         .mc(&token)
         .run(["upload", &path, "--description", "Again."])
-        .await;
-    let again = out.assert_code(0).json();
+        .await?;
+    let again = out.assert_code(0).json()?;
     assert_eq!(again["duplicate"], true);
     assert_eq!(again["id"], body["id"]);
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn upload_server_errors(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    let reader = server.token("reader-bot", &[Scope::Read]).await;
-    let small = file(&server, "a.txt", b"hello");
+async fn upload_server_errors(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    let reader = server.token("reader-bot", &[Scope::Read]).await?;
+    let small = file(&server, "a.txt", b"hello")?;
     let big = file(
         &server,
         "big.bin",
-        &vec![b'x'; common::MAX_UPLOAD_BYTES + 1],
-    );
+        &vec![b'x'; test_support::mc::MAX_UPLOAD_BYTES + 1],
+    )?;
 
     server
         .mc(&reader)
         .run(["upload", &small, "--description", "A note."])
-        .await
+        .await?
         .assert_code(5);
     let out = server
         .mc(&token)
         .run(["upload", &big, "--description", "Too big."])
-        .await;
+        .await?;
     out.assert_code(7);
     assert!(out.stderr.contains("payload_too_large"), "{}", out.stderr);
+    Ok(())
 }
 
 #[tokio::test]
-async fn upload_rejects_bad_input_locally() {
+async fn upload_rejects_bad_input_locally() -> anyhow::Result<()> {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("a.pdf");
     std::fs::write(&path, b"%PDF-1.4 a").unwrap();
@@ -161,14 +162,15 @@ async fn upload_rejects_bad_input_locally() {
             "31/03/2026",
         ],
     ] {
-        let out = mc().run(&args).await;
+        let out = mc().run(&args).await?;
         out.assert_code(2).assert_hides(SECRET);
         assert!(out.stdout.is_empty(), "{args:?}");
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn dry_run_prints_the_request_without_sending_it() {
+async fn dry_run_prints_the_request_without_sending_it() -> anyhow::Result<()> {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("march.pdf");
     std::fs::write(&path, b"%PDF-1.4 march").unwrap();
@@ -190,10 +192,10 @@ async fn dry_run_prints_the_request_without_sending_it() {
             "2026-03-31",
             "--dry-run",
         ])
-        .await;
+        .await?;
 
     out.assert_code(0).assert_hides(SECRET);
-    let body = out.json();
+    let body = out.json()?;
     assert_eq!(body["dry_run"], true);
     assert_eq!(body["method"], "POST");
     assert_eq!(body["path"], "/api/v1/documents");
@@ -207,4 +209,5 @@ async fn dry_run_prints_the_request_without_sending_it() {
         body["fields"]["amounts"],
         json!([{"label": "due", "amount": "61.20", "currency": "CAD"}])
     );
+    Ok(())
 }

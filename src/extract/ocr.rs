@@ -231,9 +231,8 @@ mod tests {
             language: OcrLanguage::English,
             ort_dylib: std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
         });
-        let pdf = crate::extract::test_pdf::with_pages(&[crate::extract::test_pdf::Page::Text(
-            "Invoice total 42.50",
-        )]);
+        let pdf =
+            test_support::pdf::with_pages(&[test_support::pdf::Page::Text("Invoice total 42.50")]);
         let mut text = String::new();
         crate::extract::pdf::for_each_page(&pdf, |_, page| {
             text = ocr.recognize(page)?;

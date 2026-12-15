@@ -1,26 +1,24 @@
 //! The inbox watcher against a real Postgres and a temp directory.
 
-mod common;
-
 use std::fs;
 
-use common::Harness;
 use mission_control::documents::{self, ListFilter};
 use mission_control::inbox::{FAILED, Inbox, PROCESSED, ScanStats};
 use sqlx::PgPool;
+use test_support::Harness;
 
-fn names(dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+fn names(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
     names.sort();
-    names
+    Ok(names)
 }
 
 #[sqlx::test]
-async fn settled_files_are_ingested_and_moved(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn settled_files_are_ingested_and_moved(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let dir = tempfile::tempdir().unwrap();
     let mut inbox = Inbox::new(dir.path(), harness.ingestor.clone(), 1024);
 
@@ -51,13 +49,13 @@ async fn settled_files_are_ingested_and_moved(db: PgPool) {
         }
     );
 
-    assert_eq!(names(dir.path()), [".partial.pdf", FAILED, PROCESSED]);
+    assert_eq!(names(dir.path())?, [".partial.pdf", FAILED, PROCESSED]);
     assert_eq!(
-        names(&dir.path().join(PROCESSED)),
+        names(&dir.path().join(PROCESSED))?,
         ["bill.pdf", "copy of bill.pdf"]
     );
     assert_eq!(
-        names(&dir.path().join(FAILED)),
+        names(&dir.path().join(FAILED))?,
         [
             "empty.pdf",
             "empty.pdf.error.txt",
@@ -76,11 +74,12 @@ async fn settled_files_are_ingested_and_moved(db: PgPool) {
             .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.as_deref(), Some("inbox"));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn changing_files_wait_and_name_clashes_are_kept(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn changing_files_wait_and_name_clashes_are_kept(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let dir = tempfile::tempdir().unwrap();
     let mut inbox = Inbox::new(dir.path(), harness.ingestor.clone(), 1024);
     let file = dir.path().join("scan.pdf");
@@ -95,18 +94,19 @@ async fn changing_files_wait_and_name_clashes_are_kept(db: PgPool) {
     fs::write(&file, b"%PDF-1.4 another scan").unwrap();
     inbox.scan().await.unwrap();
     assert_eq!(inbox.scan().await.unwrap().processed, 1);
-    let processed = names(&dir.path().join(PROCESSED));
+    let processed = names(&dir.path().join(PROCESSED))?;
     assert_eq!(processed.len(), 2);
     assert!(processed.contains(&"scan.pdf".to_owned()));
     assert!(
         processed.iter().any(|name| name.ends_with("-scan.pdf")),
         "{processed:?}"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn inbox_documents_have_no_description_until_one_is_set(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn inbox_documents_have_no_description_until_one_is_set(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let dir = tempfile::tempdir().unwrap();
     let mut inbox = Inbox::new(dir.path(), harness.ingestor.clone(), 1024);
     fs::write(dir.path().join("scan.pdf"), b"%PDF-1.4 scanned letter").unwrap();
@@ -119,4 +119,5 @@ async fn inbox_documents_have_no_description_until_one_is_set(db: PgPool) {
     assert_eq!(found.len(), 1);
     // No placeholder text: a bot or the operator adds one later.
     assert_eq!(found[0].description, None);
+    Ok(())
 }

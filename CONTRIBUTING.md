@@ -28,7 +28,8 @@ scripts/check-config.sh
 
 Each integration test gets its own throwaway database (`#[sqlx::test]`).
 Search and text extraction are faked in tests (`MemoryIndex`, fake
-extractors in `tests/common`); tests needing a real Meilisearch or real
+extractors in `crates/test-support`, the helpers both test suites share;
+they return `Result` and tests use `?`); tests needing a real Meilisearch or real
 OCR models are `#[ignore]`d, see the README. `scripts/check-config.sh`
 uses Python 3 with PyYAML, bash and git, and also runs `docker compose
 config`, actionlint and shellcheck when they are installed (CI requires

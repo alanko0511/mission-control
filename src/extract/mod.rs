@@ -9,9 +9,6 @@ mod email;
 mod local;
 pub mod ocr;
 mod pdf;
-#[cfg(test)]
-#[path = "../../tests/common/pdf.rs"]
-mod test_pdf;
 
 use std::path::Path;
 

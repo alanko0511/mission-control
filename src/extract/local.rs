@@ -106,7 +106,7 @@ mod tests {
     use image::RgbImage;
 
     use super::*;
-    use crate::extract::test_pdf::{self, Page};
+    use test_support::pdf::{self as test_pdf, Page};
 
     /// Returns "page text N" for the Nth call and records image sizes.
     #[derive(Default)]
