@@ -24,17 +24,19 @@ use super::upload_form::{self, Fields, UploadForm};
 use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::operations::{
-    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentList, DocumentView, SearchParams,
-    SearchView,
+    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentList, DocumentView, SearchFailed,
+    SearchParams, SearchView,
 };
 use crate::records::{self, AccountList, RecordList};
 use crate::reports::{self, Balances, Monthly, Spending};
+use crate::tokens::Scope;
 use error::V1Error;
-use extract::{Path, Query, Read, Write};
+use extract::{AnyToken, Path, Query, Read, Write};
 
 /// `upload_limit` caps the whole multipart body of an upload.
 pub fn routes(upload_limit: usize) -> Router<AppState> {
     Router::new()
+        .route("/whoami", get(whoami))
         .route("/search", get(search))
         .route(
             "/documents",
@@ -62,9 +64,30 @@ async fn not_found() -> V1Error {
     V1Error::NotFound("no such endpoint".into())
 }
 
+#[derive(Debug, Serialize)]
+struct WhoAmI {
+    /// The bot's configured name (never the token).
+    name: String,
+    /// "read", "write" or "read/write".
+    scope: String,
+    scopes: Vec<&'static str>,
+}
+
+/// `GET /api/v1/whoami`: the calling token's bot name and scopes. Any
+/// valid token may ask, whatever its scopes.
+async fn whoami(AnyToken(bot): AnyToken) -> Json<WhoAmI> {
+    // Stored sorted, so "read" comes before "write".
+    let scopes: Vec<&'static str> = bot.scopes.iter().copied().map(Scope::as_str).collect();
+    Json(WhoAmI {
+        name: bot.name,
+        scope: scopes.join("/"),
+        scopes,
+    })
+}
+
 /// `GET /api/v1/search`: full-text search with its parameters in
 /// the query string (`query`, `target`, `type`, `source`, `date_from`,
-/// `date_to`, `amount_min`, `amount_max`, `limit`).
+/// `date_to`, `amount_min`, `amount_max`, `limit` 1 to 500).
 async fn search(
     State(state): State<AppState>,
     _: Read,
@@ -73,7 +96,10 @@ async fn search(
     operations::search(&state, params)
         .await
         .map(Json)
-        .map_err(V1Error::internal)
+        .map_err(|e| match e {
+            SearchFailed::Invalid(e) => e.into(),
+            other => V1Error::internal(other),
+        })
 }
 
 /// `GET /api/v1/documents/{id}`: metadata, description, Markdown, linked

@@ -21,6 +21,24 @@ fn assert_contains(text: &str, needles: &[&str]) {
 }
 
 #[tokio::test]
+async fn help_shows_the_version_and_the_version_flag() {
+    let version = format!("mc {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--help", "-h"] {
+        let home = tempfile::tempdir().unwrap();
+        let out = Mc::new(home.path()).run([flag]).await;
+        out.assert_code(0);
+        let text = out.stdout();
+        assert!(text.starts_with(&version), "{flag}:\n{text}");
+        assert_contains(&text, &["-V, --version", "--compact"]);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let out = Mc::new(home.path()).run(["--version"]).await;
+    out.assert_code(0);
+    assert_eq!(out.stdout().trim(), version);
+}
+
+#[tokio::test]
 async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
     let text = help(&[]).await;
 
@@ -50,6 +68,7 @@ async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
             "--description",
             "--amount AMT[:CUR[:LABEL]]",
             "mc get",
+            "mc whoami",
             "mc records list",
             "mc accounts list",
             "mc report spending",
@@ -91,9 +110,11 @@ async fn search_help() {
             "records",
             "YYYY-MM-DD",
             "--min-amount",
-            "1 to 100 (default 20)",
+            "1 to 500 (default 20)",
             "\"documents\"",
             "\"records\"",
+            "\"data\"",
+            "Amounts are exact decimal strings",
             "5 auth error",
         ],
     )
@@ -109,6 +130,7 @@ async fn get_help() {
             "\"markdown\"",
             "\"records\"",
             "\"url\"",
+            "as mc records list prints them",
             "6 not found",
         ],
     )
@@ -151,6 +173,22 @@ async fn upload_help() {
             "what the document is",
             "2 usage error",
             "7 invalid request",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn whoami_help() {
+    command_help(
+        &["whoami"],
+        &[
+            "\"name\"",
+            "\"scope\"",
+            "\"scopes\"",
+            "read/write",
+            "never the token",
+            "5 auth error",
         ],
     )
     .await;
@@ -230,12 +268,20 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "YYYY-MM-DD",
             "\"documents\"",
             "\"count\"",
+            "--correspondent matches any correspondent containing the text",
+            "case-insensitive",
         ],
     )
     .await;
     command_help(
         &["report", "spending"],
-        &["YYYY-MM-DD", "default", "\"counterparties\"", "\"totals\""],
+        &[
+            "YYYY-MM-DD",
+            "default",
+            "\"counterparties\"",
+            "\"totals\"",
+            "no counterparty are grouped by their description",
+        ],
     )
     .await;
     let mut monthly = vec!["YYYY-MM-DD", "\"months\"", "\"month\"", "transaction"];

@@ -55,6 +55,7 @@ Typical workflow:
          --amount 61.20:CAD:due
   3. Verify what was stored (metadata, extracted text, linked records):
        mc get <id>
+  Check which bot the token belongs to and what it may do with: mc whoami
   Fix a description later with: mc describe <id> \"...\"
 
 Questions about money:
@@ -66,7 +67,7 @@ Questions about money:
   Add new records with: mc records add FILE.json
 
 Output:
-  JSON on stdout (pretty-printed), errors on stderr as
+  JSON on stdout (pretty-printed; one line with --compact), errors on stderr as
   \"mc: HTTP <status> <code>: <message>\". `mc download --out -` writes the
   file's bytes to stdout instead.
 
@@ -79,6 +80,7 @@ Output:
 #[command(
     name = "mc",
     version,
+    help_template = "{name} {version}\n{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     about = ABOUT,
     long_about = LONG_ABOUT,
     after_long_help = after_long_help(),
@@ -93,12 +95,18 @@ pub struct Cli {
     /// lines are visible to other users.
     #[arg(long, global = true, value_name = "PATH", display_order = 901)]
     pub token_file: Option<std::path::PathBuf>,
+    /// Print JSON on a single line instead of pretty-printed.
+    #[arg(long, global = true, display_order = 902)]
+    pub compact: bool,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Show which bot the token belongs to and its scopes.
+    #[command(long_about = help::WHOAMI, after_long_help = help::whoami())]
+    Whoami,
     /// Full-text search over documents and records.
     #[command(long_about = help::SEARCH, after_long_help = help::search())]
     Search(SearchArgs),
@@ -301,9 +309,9 @@ pub struct SearchArgs {
     /// Largest amount.
     #[arg(long, value_name = "AMOUNT", allow_hyphen_values = true)]
     pub max_amount: Option<f64>,
-    /// Hits per index: 1 to 100 (default 20).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
-    pub limit: Option<u32>,
+    /// Hits per index: 1 to 500 (default 20).
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..=MAX_LIMIT))]
+    pub limit: Option<i64>,
 }
 
 impl SearchArgs {
@@ -358,7 +366,8 @@ pub const RECORD_SORTS: [(&str, &str); 4] = [
     ),
 ];
 
-/// Largest `--limit` of the list commands; the default is 50.
+/// Largest `--limit` of the list commands (default 50) and of search
+/// (default 20).
 pub const MAX_LIMIT: i64 = 500;
 
 fn kinds() -> clap::builder::PossibleValuesParser {
@@ -447,8 +456,9 @@ pub struct DocumentsListArgs {
     /// Document type, exact (e.g. bill, statement, receipt).
     #[arg(long, value_name = "TYPE")]
     pub doc_type: Option<String>,
-    /// Correspondent, exact (e.g. "Example Utility").
-    #[arg(long, value_name = "NAME")]
+    /// Text the correspondent contains, case-insensitive (e.g. utility
+    /// matches "Example Utility").
+    #[arg(long, value_name = "TEXT")]
     pub correspondent: Option<String>,
     /// Tags the document must all have: comma-separated and/or repeated,
     /// e.g. --tags power,house.

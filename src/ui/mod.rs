@@ -21,8 +21,8 @@ use crate::http::AppState;
 use crate::http::original::{self, Disposition};
 use crate::http::upload_form::{self, Fields, UploadForm};
 use crate::ingest::{IngestError, Upload};
-use crate::records;
-use crate::search::{DocumentHit, RecordEntry, SearchRequest, Target};
+use crate::records::{self, Record};
+use crate::search::{DocumentHit, SearchRequest, Target};
 
 /// The UI routes, behind basic auth if configured in `state`.
 /// `upload_limit` caps the `/upload` request body.
@@ -180,33 +180,19 @@ struct RecordRow {
     source: String,
 }
 
-impl From<RecordEntry> for RecordRow {
-    fn from(r: RecordEntry) -> Self {
+impl From<Record> for RecordRow {
+    fn from(r: Record) -> Self {
         Self {
-            occurred_on: r.occurred_on,
+            occurred_on: r.occurred_on.format("%Y-%m-%d").to_string(),
             kind: r.kind,
-            amount: r.amount.map(|amount| {
-                format!(
-                    "{} {}",
-                    money(amount),
-                    r.currency.as_deref().unwrap_or_default()
-                )
-            }),
+            amount: r
+                .amount
+                .map(|amount| format!("{amount} {}", r.currency.as_deref().unwrap_or_default())),
             counterparty: r.counterparty,
             description: r.description,
             account: r.account,
             source: r.source,
         }
-    }
-}
-
-/// At least two decimals, up to the four Postgres stores: `-12.50`, `0.1234`.
-fn money(amount: f64) -> String {
-    let full = format!("{amount:.4}");
-    let trimmed = full.trim_end_matches('0');
-    match trimmed.split_once('.') {
-        Some((_, fraction)) if fraction.len() < 2 => format!("{amount:.2}"),
-        _ => trimmed.to_owned(),
     }
 }
 

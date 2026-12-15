@@ -8,8 +8,20 @@ use serde::de::DeserializeOwned;
 
 use super::error::V1Error;
 use crate::http::AppState;
-use crate::http::auth::{Authorized, ReadAccess, WriteAccess};
+use crate::http::auth::{Authenticated, Authorized, ReadAccess, WriteAccess};
 use crate::tokens::Bot;
+
+/// A bot with any valid token, whatever its scopes (401 otherwise).
+pub struct AnyToken(pub Bot);
+
+impl FromRequestParts<AppState> for AnyToken {
+    type Rejection = V1Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, V1Error> {
+        let Authenticated(bot) = Authenticated::from_request_parts(parts, state).await?;
+        Ok(AnyToken(bot))
+    }
+}
 
 /// A bot whose token has the `read` scope (401 / 403 otherwise).
 pub struct Read;

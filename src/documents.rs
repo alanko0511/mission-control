@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::description::Description;
-use crate::listing::{ListError, Page, check_range, text};
+use crate::listing::{ListError, Page, check_range, contains_pattern, text};
 use crate::search::{self, DocumentHit, SearchIndex};
 
 /// A document with its metadata and extracted text.
@@ -56,6 +56,7 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<Option<Document>, sqlx::Error
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ListFilter {
     pub doc_type: Option<String>,
+    /// Text the correspondent contains, case-insensitive.
     pub correspondent: Option<String>,
     /// Person name.
     pub owner: Option<String>,
@@ -99,7 +100,8 @@ pub struct ListParams {
     /// Document type, exact (e.g. "bill").
     #[serde(default)]
     pub doc_type: Option<String>,
-    /// Correspondent, exact.
+    /// Text the correspondent contains, case-insensitive ("telecom"
+    /// matches "Example Telecom Canada"); `%` and `_` are literal.
     #[serde(default)]
     pub correspondent: Option<String>,
     /// The owning person's name, exact.
@@ -216,7 +218,7 @@ pub async fn list_sorted(
                 d.extraction_status, d.created_at, d.updated_at
          FROM documents d LEFT JOIN people p ON p.id = d.owner_id
          WHERE ($1::text IS NULL OR d.doc_type = $1)
-           AND ($2::text IS NULL OR d.correspondent = $2)
+           AND ($2::text IS NULL OR d.correspondent ILIKE $2 ESCAPE '\\')
            AND ($3::text IS NULL OR p.name = $3)
            AND ($4::date IS NULL OR d.doc_date >= $4)
            AND ($5::date IS NULL OR d.doc_date <= $5)
@@ -227,7 +229,7 @@ pub async fn list_sorted(
         sort.order_by()
     )))
     .bind(&filter.doc_type)
-    .bind(&filter.correspondent)
+    .bind(filter.correspondent.as_deref().map(contains_pattern))
     .bind(&filter.owner)
     .bind(filter.date_from)
     .bind(filter.date_to)

@@ -36,10 +36,28 @@ fn with(codes: &[Exit], more: &[Exit]) -> Vec<Exit> {
     all
 }
 
+pub const WHOAMI: &str = "\
+Show the bot the configured token belongs to and its scopes. The name is the
+bot's configured name, never the token. The scope is read (search, get,
+download, list, report), write (upload, describe, records add) or
+read/write. Any valid token may ask.";
+
+pub fn whoami() -> String {
+    page(
+        "mc whoami",
+        r#"
+{"name": "example-bot", "scope": "read" | "write" | "read/write",
+ "scopes": ["read", "write"]}
+"#,
+        READ,
+    )
+}
+
 pub const SEARCH: &str = "\
 Typo-tolerant full-text search over document text and metadata and over
 records. Use it before uploading, to check the document is not stored yet.
-Filters narrow both indexes; the query may be empty to list by filter only.";
+Filters narrow both indexes; the query may be empty to list by filter only.
+--limit is hits per index, 1 to 500 (default 20, max 500), as in the lists.";
 
 pub fn search() -> String {
     page(
@@ -52,8 +70,12 @@ mc search --type transaction --from 2026-03-01 --to 2026-03-31 --min-amount -100
   "correspondent", "doc_type", "doc_date", "owner", "tags", "source",
   "snippet", "url"}, ...],
  "records": [{"id", "kind", "source", "external_id", "occurred_on",
-  "amount", "currency", "account", "counterparty", "description",
-  "document_id", ...}, ...]}
+  "period_start", "period_end", "amount", "currency", "account_id",
+  "account", "document_id", "counterparty", "description", "data",
+  "created_at", "updated_at"}, ...]}
+Records have the same fields as in mc records list; "data" holds any other
+values the record was stored with. Amounts are exact decimal strings, e.g.
+"-12.50".
 "#,
         READ,
     )
@@ -72,6 +94,8 @@ pub fn get() -> String {
  "amounts": [{"label", "amount", "currency"}], "tags", "markdown",
  "extraction_status", "source", "created_at", "updated_at", "url",
  "records": [...]}
+"records" are the linked records, as mc records list prints them (amounts
+as exact decimal strings).
 "#,
         &with(READ, &[Exit::NotFound]),
     )
@@ -235,13 +259,16 @@ pub fn accounts_list() -> String {
 
 pub const DOCUMENTS_LIST: &str = "\
 List document metadata (no text), newest document date first by default.
-Filters are exact and combine with AND. --limit is 1 to 500 (default 50,
-max 500); page with --offset. For words inside documents use mc search.";
+Filters combine with AND and are exact, except:
+--correspondent matches any correspondent containing the text,
+case-insensitive (\"utility\" finds \"Example Utility\"; % and _ are plain
+characters). --limit is 1 to 500 (default 50, max 500); page with --offset.
+For words inside documents use mc search.";
 
 pub fn documents_list() -> String {
     page(
         r#"
-mc documents list --doc-type bill --correspondent "Example Utility"
+mc documents list --doc-type bill --correspondent utility
 mc documents list --tags power,house --from 2026-01-01 --sort created_desc
 "#,
         r#"
@@ -258,7 +285,10 @@ mc documents list --tags power,house --from 2026-01-01 --sort created_desc
 pub const SPENDING: &str = "\
 Money out (transaction records with a negative amount) per counterparty and
 currency between two dates, largest first. Dates are YYYY-MM-DD; by default
-the period is the current month up to today.";
+the period is the current month up to today.
+Records with no counterparty are grouped by their description instead
+(imports often carry the payee only there); \"counterparty\" is null only
+when both are missing.";
 
 pub fn spending() -> String {
     page(

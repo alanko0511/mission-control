@@ -27,6 +27,7 @@ mission-control revoke-token --name example-bot
 |---|---|
 | `read` | `GET` search, documents (list, one, file), records list, accounts, reports |
 | `write` | `POST /documents`, `PUT /documents/{id}/description`, `POST /records` |
+| any | `GET /whoami` |
 
 A write token does not include read: give both scopes to a bot that
 does both. A missing, unknown or revoked token is a **401** (with
@@ -62,10 +63,15 @@ such document" from "the document's file is lost" by status alone.
 
 - Dates are `YYYY-MM-DD`. Date ranges (`from`, `to`) are inclusive, and
   `from` after `to` is a 400.
-- Amounts in lists and reports are **exact decimal strings** with at
-  least two decimals (`"-12.50"`, `"80.00"`, `"1.2345"`); negative is
-  money out. Totals are per currency and never mix currencies. (Search
-  hits come from the search index, where amounts are numbers.)
+- Amounts in search hits, lists and reports are **exact decimal strings**
+  with at least two decimals (`"-12.50"`, `"80.00"`, `"1.2345"`); negative
+  is money out. Totals are per currency and never mix currencies.
+- A record has the same fields wherever it appears (records list, search
+  hits, a document's linked records): `{"id", "kind", "source",
+  "external_id", "occurred_on", "period_start", "period_end", "amount",
+  "currency", "account_id", "account", "document_id", "counterparty",
+  "description", "data", "created_at", "updated_at"}`. `data` is the JSON
+  object of any other values the record was stored with.
 - Paged lists take `limit` (1 to 500, default 50) and `offset` (default
   0). A larger `limit` is a 400, not silently clamped. Each page reports
   `count` (rows in this page), `limit` and `offset`: a page with
@@ -79,6 +85,7 @@ such document" from "the document's file is lost" by status alone.
 
 | method and path | scope | what it does |
 |---|---|---|
+| [`GET /api/v1/whoami`](#get-apiv1whoami) | any | the calling token's bot name and scopes |
 | [`GET /api/v1/search`](#get-apiv1search) | read | full-text search over documents and records |
 | [`GET /api/v1/documents`](#get-apiv1documents) | read | document metadata, filtered, sorted and paged |
 | [`GET /api/v1/documents/{id}`](#get-apiv1documentsid) | read | one document with its text and linked records |
@@ -91,6 +98,20 @@ such document" from "the document's file is lost" by status alone.
 | [`GET /api/v1/reports/spending`](#get-apiv1reportsspending) | read | money out per counterparty |
 | [`GET /api/v1/reports/monthly`](#get-apiv1reportsmonthly) | read | one record kind's totals per month |
 | [`GET /api/v1/reports/balances`](#get-apiv1reportsbalances) | read | latest balance per account |
+
+### `GET /api/v1/whoami`
+
+Which bot the calling token belongs to. Any valid token may ask, whatever
+its scopes; a missing or unknown token is a 401.
+
+200: `{"name": "example-bot", "scope": "read/write", "scopes": ["read",
+"write"]}`. `name` is the bot name the token was created with (never the
+token itself); `scope` is `read`, `write` or `read/write`, and `scopes`
+the same as a list.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" https://mc.example.com/api/v1/whoami
+```
 
 ### `GET /api/v1/search`
 
@@ -105,7 +126,7 @@ Query parameters, all optional:
 | `source` | who supplied it: a bot name, `inbox` or `ui` |
 | `date_from`, `date_to` | document date / record date range |
 | `amount_min`, `amount_max` | records: the amount; documents: any of their amounts |
-| `limit` | hits per index, 1 to 100 (default 20) |
+| `limit` | hits per index, 1 to 500 (default 20); outside that range is a 400, as in the lists (earlier versions silently capped it at 100) |
 
 200:
 
@@ -116,10 +137,18 @@ Query parameters, all optional:
                  "owner": null, "tags": ["power"], "source": "example-bot",
                  "snippet": "...", "url": "https://mc.example.com/documents/42"}],
   "records": [{"id": 7, "kind": "transaction", "source": "example-bot", "external_id": "tx-1001",
-               "occurred_on": "2026-03-02", "amount": -12.5, "currency": "CAD",
-               "account": "Example Bank / Chequing", "counterparty": "Example Grocer", ...}]
+               "occurred_on": "2026-03-02", "amount": "-12.50", "currency": "CAD",
+               "account": "Example Bank / Chequing", "counterparty": "Example Grocer",
+               "data": {}, ...}]
 }
 ```
+
+Record hits are found in the search index but returned from Postgres, in
+the index's order, with the same fields as `GET /api/v1/records` (see
+[Conventions](#conventions)): `amount` is an exact decimal string.
+Earlier versions returned record `amount`s here (and in a document's
+linked records) as JSON numbers, with an internal `occurred_on_ts` field;
+amounts are now strings and that field is gone.
 
 If the search index is unreachable: 500 `internal`.
 
@@ -134,7 +163,8 @@ Document metadata without the extracted text, read from Postgres.
 
 | parameter | meaning |
 |---|---|
-| `doc_type`, `correspondent`, `owner`, `source` | exact match |
+| `doc_type`, `owner`, `source` | exact match |
+| `correspondent` | case-insensitive partial match: `utility` finds `Example Utility`; `%` and `_` are plain characters, not wildcards (earlier versions matched exactly) |
 | `tags` | comma-separated; a document must have all of them |
 | `from`, `to` | document date range (undated documents never match a date filter) |
 | `sort` | `doc_date_desc` (default; undated last), `doc_date_asc`, `created_desc`, `created_asc` |
@@ -160,7 +190,8 @@ records and its page URL.
 "owner", "amounts": [{"label", "amount", "currency"}], "tags",
 "markdown", "extraction_method", "extraction_status",
 "extraction_error", "source", "extra", "created_at", "updated_at",
-"url", "records": [...]}`. 404 `not_found` for an unknown id; 400 for an
+"url", "records": [...]}`, `records` being the linked records with the
+same fields as `GET /api/v1/records` (exact decimal amounts). 404 `not_found` for an unknown id; 400 for an
 id that is not a number.
 
 ```sh
@@ -335,8 +366,10 @@ counterparty and currency.
 200: `{"from", "to", "counterparties": [{"counterparty", "currency",
 "total", "count"}, ...], "count", "limit", "totals": [{"currency",
 "total", "count"}, ...]}`. Counterparties come largest total first;
-`total` is a positive decimal string; `counterparty` is `null` for
-spending without one. `totals` cover all counterparties, not only the
+`total` is a positive decimal string. Records without a counterparty
+(null or blank) are grouped by their description instead, since imported
+records often carry the payee only there; `counterparty` is `null` only
+for spending with neither. `totals` cover all counterparties, not only the
 rows returned.
 
 ```sh

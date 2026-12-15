@@ -98,19 +98,21 @@ chmod 600 ~/.config/mc/token
 
 There is no `--token` flag, since command lines are visible to other
 users, and `mc` never prints the token. The precedence details are in
-`mc --help`.
+`mc --help`. `mc whoami` checks the setup: it prints the bot name and
+scope of the token in use.
 
 ## Commands
 
 | command | scope | what it does |
 |---|---|---|
+| `mc whoami` | any | the token's bot name and scope (`read`, `write` or `read/write`), never the token |
 | `mc search [QUERY]` | read | full-text search over documents and records |
 | `mc get ID` | read | one document: metadata, description, text, linked records |
 | `mc download ID` | read | the original file, verified against its SHA-256 |
-| `mc documents list` | read | document metadata, filtered, sorted, paged |
+| `mc documents list` | read | document metadata, filtered, sorted, paged (`--correspondent` is a case-insensitive partial match) |
 | `mc records list` | read | records, filtered, sorted, paged |
 | `mc accounts list` | read | accounts with record counts and dates |
-| `mc report spending` | read | money out per counterparty |
+| `mc report spending` | read | money out per counterparty (or description, when there is none) |
 | `mc report monthly` | read | one record kind's totals per month |
 | `mc report balances` | read | latest balance per account |
 | `mc upload FILE --description TEXT` | write | upload a document (`--dry-run` checks it locally) |
@@ -129,10 +131,17 @@ mc report spending --from 2026-03-01 --to 2026-03-31
 
 ## Output and exit codes
 
-Results are pretty-printed JSON on stdout (`mc download --out -` writes
-the file's bytes instead). Errors go to stderr as
+Results are pretty-printed JSON on stdout, or single-line JSON with the
+global `--compact` flag (`mc --compact search ...` or `mc search ...
+--compact`); `mc download --out -` writes the file's bytes instead. Errors go to stderr as
 `mc: HTTP <status> <code>: <message>`, using the API's
 [error codes](api.md#errors).
+
+Amounts are exact decimal strings (`"-12.50"`) in every command's output,
+including the records `mc search` and `mc get` print; a record has the
+same fields everywhere, `data` holding any other values it was stored
+with (see [Conventions](api.md#conventions)). Earlier versions printed
+search amounts as JSON numbers plus an internal `occurred_on_ts` field.
 
 | exit code | meaning |
 |---|---|
@@ -149,7 +158,8 @@ the file's bytes instead). Errors go to stderr as
 
 ## For AI agents
 
-Point the agent at `mc --help`. It explains what mission-control holds,
+Point the agent at `mc --help`. It starts with the client's version
+(also printed by `mc --version`) and explains what mission-control holds,
 the configuration, the upload workflow (search first, always write a
 description, add every amount) and the exit codes; each
 `mc <command> --help` lists the flags, examples and output fields. The

@@ -52,7 +52,10 @@ async fn get_document_returns_metadata_text_records_and_page_url(db: PgPool) {
         body["url"],
         format!("https://records.example.com/documents/{id}")
     );
-    assert_eq!(body["records"][0]["external_id"], "power-2026-03");
+    let record = &body["records"][0];
+    assert_eq!(record["external_id"], "power-2026-03");
+    assert_eq!(record["amount"], "61.20", "exact decimal string: {record}");
+    assert!(record.get("occurred_on_ts").is_none(), "{record}");
     assert!(
         body.get("file_ref").is_none(),
         "internal path is not exposed"
@@ -76,6 +79,38 @@ async fn read_endpoints_reject_missing_bad_and_unscoped_tokens(db: PgPool) {
     let reply = api.get(Some(&writer), &path).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.error_code(), "forbidden");
+}
+
+#[sqlx::test]
+async fn whoami_shows_the_token_name_and_scopes_never_the_token(db: PgPool) {
+    let api = Api::new(db);
+    for (name, scopes, scope) in [
+        ("reader-bot", vec![Scope::Read], "read"),
+        ("writer-bot", vec![Scope::Write], "write"),
+        ("example-bot", vec![Scope::Write, Scope::Read], "read/write"),
+    ] {
+        let token = api.token(name, &scopes).await;
+
+        let reply = api.get(Some(&token), "/api/v1/whoami").await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{name}");
+        assert_eq!(
+            reply.json(),
+            json!({"name": name, "scope": scope, "scopes": scope.split('/').collect::<Vec<_>>()})
+        );
+        assert!(!String::from_utf8_lossy(&reply.bytes).contains(&token));
+    }
+
+    let reply = api.get(None, "/api/v1/whoami").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.error_code(), "unauthorized");
+    let reply = api
+        .get(
+            Some("mc_0000000000000000000000000000000000000000000000000000000000000000"),
+            "/api/v1/whoami",
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
 #[sqlx::test]
@@ -167,6 +202,74 @@ async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
 
     let limited = api.get(Some(&token), "/api/v1/search?limit=1").await.json();
     assert_eq!(limited["documents"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test]
+async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let mut precise = transaction("tx-1", "-12.3456");
+    precise["data"] = json!({"memo": "split bill"});
+    api.add_records(json!([precise, transaction("tx-2", "-80")]))
+        .await;
+
+    let found = api
+        .get(
+            Some(&token),
+            "/api/v1/search?query=cafe&target=records&amount_min=-50",
+        )
+        .await
+        .json();
+
+    let hit = &found["records"][0];
+    assert_eq!(found["records"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(hit["amount"], "-12.3456", "exact decimal string: {hit}");
+    assert_eq!(hit["occurred_on"], "2026-02-10");
+    assert_eq!(hit["data"], json!({"memo": "split bill"}));
+    assert!(
+        hit.get("occurred_on_ts").is_none(),
+        "internal sort field is not exposed: {hit}"
+    );
+    let listed = api
+        .get(Some(&token), "/api/v1/records?q=cafe&min_amount=-50")
+        .await
+        .json();
+    assert_eq!(hit, &listed["records"][0], "same shape as records list");
+
+    let rounded = api
+        .get(Some(&token), "/api/v1/search?query=cafe&amount_max=-50")
+        .await
+        .json();
+    assert_eq!(rounded["records"][0]["amount"], "-80.00");
+}
+
+#[sqlx::test]
+async fn search_limit_is_1_to_500_like_the_lists_and_defaults_to_20(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let many: Vec<Value> = (0..150)
+        .map(|i| transaction(&format!("tx-{i}"), "-1.00"))
+        .collect();
+    api.add_records(Value::Array(many)).await;
+    let hits = |body: Value| body["records"].as_array().unwrap().len();
+
+    let default = api.get(Some(&token), "/api/v1/search").await.json();
+    assert_eq!(hits(default), 20);
+    let most = api
+        .get(Some(&token), "/api/v1/search?limit=500")
+        .await
+        .json();
+    assert_eq!(hits(most), 150);
+
+    for limit in ["0", "501"] {
+        let reply = api
+            .get(Some(&token), &format!("/api/v1/search?limit={limit}"))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "limit={limit}");
+        assert_eq!(reply.error_code(), "invalid_request");
+        let message = reply.json()["error"]["message"].to_string();
+        assert!(message.contains("between 1 and 500"), "{message}");
+    }
 }
 
 #[sqlx::test]

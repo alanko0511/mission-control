@@ -1,5 +1,5 @@
 //! Read-only reports over records (`/api/v1/reports/*`): spending by
-//! counterparty, monthly totals and latest balances, with fixed,
+//! counterparty (or description), monthly totals and latest balances, with fixed,
 //! parameterized SQL.
 //!
 //! Amounts are exact decimal strings with at least two decimals
@@ -30,7 +30,8 @@ pub struct SpendingParams {
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct CounterpartySpending {
-    /// `null` groups spending without a counterparty.
+    /// The counterparty or, for records without one (null or blank), their
+    /// description; `null` groups spending with neither.
     pub counterparty: Option<String>,
     pub currency: Option<String>,
     /// Money out, as a positive decimal.
@@ -61,7 +62,9 @@ pub struct Spending {
 }
 
 /// Spending: `transaction` records with a negative amount, between `from`
-/// and `to` (inclusive), per counterparty and currency.
+/// and `to` (inclusive), per counterparty and currency. Records without a
+/// counterparty (null or blank) are grouped by their description instead,
+/// since imports often carry the payee only there.
 pub async fn spending(pool: &PgPool, params: SpendingParams) -> Result<Spending, ListError> {
     let page = Page::new(params.limit, None)?;
     let (from, to): (NaiveDate, NaiveDate) = sqlx::query_as(
@@ -77,10 +80,11 @@ pub async fn spending(pool: &PgPool, params: SpendingParams) -> Result<Spending,
     const SPENT: &str = "kind = 'transaction' AND amount < 0
                          AND occurred_on BETWEEN $1::date AND $2::date";
     let counterparties: Vec<CounterpartySpending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT counterparty, currency, {total} AS total, count(*) AS count
+        "SELECT coalesce(nullif(trim(counterparty), ''), description) AS counterparty,
+                currency, {total} AS total, count(*) AS count
          FROM records WHERE {SPENT}
-         GROUP BY counterparty, currency
-         ORDER BY sum(amount), counterparty, currency
+         GROUP BY 1, currency
+         ORDER BY sum(amount), 1, currency
          LIMIT $3",
         total = money("(-sum(amount))"),
     )))
