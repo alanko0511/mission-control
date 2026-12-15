@@ -710,3 +710,152 @@ async fn a_wrong_method_is_method_not_allowed_in_the_error_shape(db: PgPool) {
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(reply.error_code(), "method_not_allowed");
 }
+
+fn batch() -> Value {
+    json!({"records": [
+        {
+            "kind": "transaction", "external_id": "tx-1", "occurred_on": "2026-02-10",
+            "amount": "-4.50", "currency": "cad", "counterparty": "Example Cafe",
+            "account": {"institution": "Example Bank", "name": "Chequing"}
+        },
+        {
+            "kind": "balance", "source": "example-bank", "external_id": "bal-2026-02",
+            "occurred_on": "2026-02-28", "amount": 1520.75, "currency": "CAD"
+        }
+    ]})
+}
+
+#[sqlx::test]
+async fn add_records_upserts_a_batch_idempotently(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.writer().await;
+
+    let reply = api
+        .send_json("POST", Some(&token), "/api/v1/records", &batch())
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["source"], "writer-bot", "defaults to the bot");
+    assert_eq!(records[0]["external_id"], "tx-1");
+    assert_eq!(records[0]["status"], "inserted");
+    assert_eq!(records[1]["source"], "example-bank");
+    assert_eq!(records[1]["status"], "inserted");
+    let ids = [records[0]["id"].clone(), records[1]["id"].clone()];
+
+    let again = api
+        .send_json("POST", Some(&token), "/api/v1/records", &batch())
+        .await
+        .json();
+    assert_eq!(again["records"][0]["status"], "unchanged");
+    assert_eq!(again["records"][1]["status"], "unchanged");
+    assert_eq!(
+        [
+            again["records"][0]["id"].clone(),
+            again["records"][1]["id"].clone()
+        ],
+        ids
+    );
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    let found = api
+        .get(
+            Some(&api.reader().await),
+            "/api/v1/search?query=cafe&target=records",
+        )
+        .await
+        .json();
+    assert_eq!(
+        found["records"][0]["external_id"], "tx-1",
+        "indexed: {found}"
+    );
+}
+
+#[sqlx::test]
+async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.writer().await;
+    let mut bad = batch();
+    bad["records"].as_array_mut().unwrap().push(json!({
+        "kind": "transaction", "external_id": "tx-bad", "occurred_on": "2026-02-11",
+        "amount": "12.00"
+    }));
+
+    let reply = api
+        .send_json("POST", Some(&token), "/api/v1/records", &bad)
+        .await;
+
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.error_code(), "invalid_request");
+    let message = reply.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.starts_with("records[2]: "), "{message}");
+    assert!(message.contains("currency"), "{message}");
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM records")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test]
+async fn add_records_rejects_bad_bodies_and_tokens(db: PgPool) {
+    let api = Api::new(db);
+    let writer = api.writer().await;
+    let reader = api.reader().await;
+
+    for token in [None, Some("mc_not_a_real_token")] {
+        let reply = api
+            .send_json("POST", token, "/api/v1/records", &batch())
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error_code(), "unauthorized");
+    }
+    let reply = api
+        .send_json("POST", Some(&reader), "/api/v1/records", &batch())
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.error_code(), "forbidden");
+
+    let too_many: Vec<Value> = (0..1001)
+        .map(|i| transaction(&format!("tx-{i}"), "-1.00"))
+        .collect();
+    for body in [
+        json!([]),
+        json!({"records": [{"kind": "transaction"}]}),
+        json!({"records": [{"kind": "spaceship", "external_id": "x", "occurred_on": "2026-01-01"}]}),
+        json!({"records": [], "sql": "select 1"}),
+        json!({"records": too_many}),
+    ] {
+        let reply = api
+            .send_json("POST", Some(&writer), "/api/v1/records", &body)
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json());
+        assert_eq!(reply.error_code(), "invalid_request");
+    }
+}
+
+#[sqlx::test]
+async fn add_records_rejects_a_link_to_an_unknown_document(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.writer().await;
+    let body = json!({"records": [{
+        "kind": "bill", "external_id": "b-1", "occurred_on": "2026-03-31",
+        "document_id": 999999
+    }]});
+    let reply = api
+        .send_json("POST", Some(&token), "/api/v1/records", &body)
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.error_code(), "invalid_request");
+}

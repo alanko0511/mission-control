@@ -25,10 +25,11 @@ use crate::documents;
 use crate::http::AppState;
 use crate::ingest::{IngestError, Metadata};
 use crate::operations::{
-    self, BotUpload, DocumentView, SearchParams, SearchView, Uploaded, document_url,
+    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentView, SearchParams, SearchView,
+    Uploaded, document_url,
 };
 use crate::query::{self, Preset, QueryError, QueryResult};
-use crate::records::{self, NewRecord, RecordsError, Upserted};
+use crate::records::RecordsError;
 use crate::tokens::{Bot, Scope};
 
 /// Settings for the `/mcp` endpoint.
@@ -162,19 +163,6 @@ pub struct SetDescriptionResult {
     pub url: String,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AddRecordsParams {
-    /// Up to 1000 records. Each is upserted by (source, external_id).
-    pub records: Vec<NewRecord>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct AddRecordsResult {
-    /// One entry per submitted record, in order.
-    pub records: Vec<Upserted>,
-}
-
 #[tool_router]
 impl Tools {
     pub fn new(state: Arc<AppState>) -> Self {
@@ -261,9 +249,8 @@ impl Tools {
         Parameters(params): Parameters<AddRecordsParams>,
     ) -> Result<Json<AddRecordsResult>, String> {
         let bot = authorize(&parts, Scope::Write)?;
-        let state = &self.state;
-        match records::upsert(&state.db, state.search.as_ref(), &bot.name, params.records).await {
-            Ok(records) => Ok(Json(AddRecordsResult { records })),
+        match operations::add_records(&self.state, &bot, params).await {
+            Ok(result) => Ok(Json(result)),
             Err(RecordsError::Invalid(message)) => Err(message),
             Err(e) => Err(internal(e)),
         }

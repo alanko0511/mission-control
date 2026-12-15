@@ -30,6 +30,7 @@ use serde::Serialize;
 use crate::http::error::ApiError;
 use crate::http::upload_form::FormError;
 use crate::ingest::IngestError;
+use crate::records::RecordsError;
 
 #[derive(Debug)]
 pub enum V1Error {
@@ -153,6 +154,15 @@ impl From<IngestError> for V1Error {
         match e {
             IngestError::Invalid(message) => V1Error::invalid(message),
             other => V1Error::internal(other),
+        }
+    }
+}
+
+impl From<RecordsError> for V1Error {
+    fn from(e: RecordsError) -> Self {
+        match e {
+            RecordsError::Invalid(message) => V1Error::invalid(message),
+            RecordsError::Database(e) => e.into(),
         }
     }
 }

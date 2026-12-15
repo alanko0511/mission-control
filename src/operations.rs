@@ -9,7 +9,7 @@ use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Ingested, Metadata, Upload};
-use crate::records;
+use crate::records::{self, NewRecord, RecordsError, Upserted};
 use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
 use crate::tokens::Bot;
 
@@ -168,4 +168,29 @@ pub async fn upload_document(
         .await?
         .ok_or(IngestError::Database(sqlx::Error::RowNotFound))?;
     Ok(Uploaded { ingested, document })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddRecordsParams {
+    /// Up to 1000 records. Each is upserted by (source, external_id).
+    pub records: Vec<NewRecord>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AddRecordsResult {
+    /// One entry per submitted record, in order.
+    pub records: Vec<Upserted>,
+}
+
+/// Upsert a batch of records (all-or-nothing, idempotent on
+/// `source + external_id`); `source` defaults to the bot's name.
+pub async fn add_records(
+    state: &AppState,
+    bot: &Bot,
+    params: AddRecordsParams,
+) -> Result<AddRecordsResult, RecordsError> {
+    let records =
+        records::upsert(&state.db, state.search.as_ref(), &bot.name, params.records).await?;
+    Ok(AddRecordsResult { records })
 }

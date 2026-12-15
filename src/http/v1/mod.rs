@@ -19,7 +19,9 @@ use super::original::{self, Disposition, OriginalError};
 use super::upload_form::{self, Fields, UploadForm};
 use crate::description::Description;
 use crate::documents::{self, Document};
-use crate::operations::{self, BotUpload, DocumentView, SearchParams, SearchView};
+use crate::operations::{
+    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentView, SearchParams, SearchView,
+};
 use error::V1Error;
 use extract::{Path, Query, Read, Write};
 
@@ -34,6 +36,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/documents/{id}", get(get_document))
         .route("/documents/{id}/file", get(download))
         .route("/documents/{id}/description", put(set_description))
+        .route("/records", axum::routing::post(add_records))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }
@@ -192,4 +195,18 @@ async fn set_description(
         .await?
         .map(Json)
         .ok_or_else(|| V1Error::document_not_found(id))
+}
+
+/// `POST /api/v1/records`, JSON `{"records": [...]}`: the MCP
+/// `add_records` batch (at most 1000 records, all-or-nothing, idempotent
+/// on `source + external_id`). Returns one `{id, source, external_id,
+/// status}` per record, in order; `status` is inserted, updated or
+/// unchanged. An invalid record is 400 `invalid_request` naming
+/// `records[<index>]`, and nothing is written.
+async fn add_records(
+    State(state): State<AppState>,
+    Write(bot): Write,
+    extract::Json(params): extract::Json<AddRecordsParams>,
+) -> Result<Json<AddRecordsResult>, V1Error> {
+    Ok(Json(operations::add_records(&state, &bot, params).await?))
 }
