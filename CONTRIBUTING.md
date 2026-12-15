@@ -7,7 +7,7 @@ Postgres as the source of truth, everything else derived or optional.
 
 Every change in behaviour starts with a failing test:
 
-1. Write one test through a public interface (the HTTP router, `/mcp`,
+1. Write one test through a public interface (the HTTP router, `/api/v1`,
    a service function, the CLI) and watch it fail for the right reason.
 2. Make it pass with the smallest change.
 3. Refactor with the tests green.

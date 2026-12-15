@@ -969,7 +969,7 @@ async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
 }
 
 #[sqlx::test]
-async fn basic_auth_leaves_health_api_and_mcp_to_their_own_auth(db: PgPool) {
+async fn basic_auth_leaves_health_and_the_apis_to_their_own_auth(db: PgPool) {
     let ui = Ui::with_basic_auth(db.clone(), "operator", "correct horse");
     let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
     let token = tokens::create(&db, "reader-bot", &[Scope::Read])
@@ -991,22 +991,13 @@ async fn basic_auth_leaves_health_api_and_mcp_to_their_own_auth(db: PgPool) {
     assert_eq!(api.status, StatusCode::UNAUTHORIZED);
     assert_eq!(api.header(header::WWW_AUTHENTICATE), "Bearer");
 
-    let initialize = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "test-client", "version": "1.0"}
-        }
-    });
-    let mcp = Request::post("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::AUTHORIZATION, &bearer)
-        .body(Body::from(initialize.to_string()))
-        .unwrap();
-    assert_eq!(ui.send(mcp).await.status, StatusCode::OK);
+    let v1 = ui
+        .send(get_with(
+            &format!("/api/v1/documents/{id}"),
+            &[("Authorization", &bearer)],
+        ))
+        .await;
+    assert_eq!(v1.status, StatusCode::OK);
 }
 
 #[sqlx::test]

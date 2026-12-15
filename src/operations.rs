@@ -1,8 +1,8 @@
-//! Operations shared by the bot interfaces: the MCP tools (`crate::mcp`)
-//! and the REST API under `/api/v1` (`crate::http::v1`). Both are thin
-//! adapters over these functions, so they return the same data.
+//! Operations behind the bot-facing REST API: `/api/v1`
+//! (`crate::http::v1`, used by the `mc` client) and the original
+//! `/api/documents` endpoints. The handlers are thin adapters over these
+//! functions, so they return the same data.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::description::Description;
@@ -15,7 +15,7 @@ use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target
 use crate::tokens::Bot;
 
 /// A document with its linked records and its page in the web UI.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct DocumentView {
     #[serde(flatten)]
     pub document: Document,
@@ -46,7 +46,7 @@ pub async fn get_document(state: &AppState, id: i64) -> Result<Option<DocumentVi
 /// Most hits per index a search may ask for.
 const MAX_SEARCH_LIMIT: usize = 100;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchParams {
     /// Words to look for (typo-tolerant). Empty matches everything.
@@ -78,7 +78,7 @@ pub struct SearchParams {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct DocumentHitView {
     #[serde(flatten)]
     pub hit: DocumentHit,
@@ -86,7 +86,7 @@ pub struct DocumentHitView {
     pub url: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct SearchView {
     pub documents: Vec<DocumentHitView>,
     pub records: Vec<RecordEntry>,
@@ -124,7 +124,7 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
     })
 }
 
-/// A file uploaded by a bot (HTTP upload, `/api/v1`, MCP `upload_document`).
+/// A file uploaded by a bot (`POST /api/documents` or `/api/v1/documents`).
 pub struct BotUpload {
     pub filename: String,
     pub bytes: Vec<u8>,
@@ -171,14 +171,14 @@ pub async fn upload_document(
     Ok(Uploaded { ingested, document })
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddRecordsParams {
     /// Up to 1000 records. Each is upserted by (source, external_id).
     pub records: Vec<NewRecord>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
 pub struct AddRecordsResult {
     /// One entry per submitted record, in order.
     pub records: Vec<Upserted>,

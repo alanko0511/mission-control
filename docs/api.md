@@ -1,9 +1,9 @@
 # REST API (`/api/v1`)
 
-The JSON API for bots, scripts and the [`mc` client](cli.md). It serves
-the same data as the [MCP tools](mcp.md): the v1 handlers and the MCP
-tools are thin adapters over the same services, so a search, a document
-or a record batch looks the same through either.
+The JSON API for bots, scripts and the [`mc` client](cli.md). The v1
+handlers are thin adapters over the same services as the older
+`/api/documents` endpoints, so an upload or a document looks the same
+through either.
 
 There is deliberately **no SQL endpoint**. Every list and report runs
 fixed, parameterized SQL; if a question needs SQL, the API is missing an
@@ -15,7 +15,7 @@ and `mc_example_token` for a token.
 ## Authentication and scopes
 
 Every request needs `Authorization: Bearer <token>`. These are the same
-per-bot tokens as `/api` and `/mcp`:
+per-bot tokens as the older `/api` endpoints:
 
 ```sh
 mission-control create-token --name example-bot --scope read            # read-only
@@ -95,7 +95,7 @@ such document" from "the document's file is lost" by status alone.
 ### `GET /api/v1/search`
 
 Typo-tolerant full-text search (Meilisearch) over documents and records,
-the MCP `search` tool. Query parameters, all optional:
+Query parameters, all optional:
 
 | parameter | meaning |
 |---|---|
@@ -153,7 +153,7 @@ curl -sS -H "Authorization: Bearer mc_example_token" \
 ### `GET /api/v1/documents/{id}`
 
 One document: metadata, description, the extracted Markdown, linked
-records and its page URL (the MCP `get_document` result).
+records and its page URL.
 
 200: `{"id", "sha256", "mime", "original_filename", "size_bytes",
 "title", "description", "correspondent", "doc_type", "doc_date",
@@ -197,8 +197,8 @@ curl -sS -fOJ -H "Authorization: Bearer mc_example_token" \
 ### `POST /api/v1/documents`
 
 Upload a document as `multipart/form-data`, through the same ingest
-pipeline as `POST /api/documents`, the inbox and the MCP
-`upload_document` tool. Extraction runs during the request.
+pipeline as `POST /api/documents`, the web UI and the inbox. Extraction
+runs during the request.
 
 | field | |
 |---|---|
@@ -276,7 +276,7 @@ curl -sS -H "Authorization: Bearer mc_example_token" \
 
 ### `POST /api/v1/records`
 
-Add or update a batch of records, the MCP `add_records` tool. Body
+Add or update a batch of records. Body
 (JSON): `{"records": [...]}`, at most 1000 records. Record fields:
 
 | field | |
@@ -377,6 +377,46 @@ without an account last), then currency.
 curl -sS -H "Authorization: Bearer mc_example_token" \
   "https://mc.example.com/api/v1/reports/balances?as_of=2026-03-31"
 ```
+
+## Bot contract: document descriptions
+
+Every document a bot uploads carries a **description**: a short plain-text
+summary, written by the bot, of what the file is about ("March power bill,
+due April 15", "Signed lease renewal, 2026-2027"). It is searchable
+(ranked right after the title), returned with the document and shown in
+the web UI. Write it for a person skimming a list: what the document is,
+who it is from or about, and the period or date if that matters. No
+Markdown or HTML; it is shown as text.
+
+Rules, the same on every entry point (`POST /api/v1/documents`,
+`PUT /api/v1/documents/{id}/description`, the older `POST /api/documents`
+and `PATCH /api/documents/{id}`, the web UI):
+
+- trimmed of surrounding whitespace before it is stored;
+- required and must not be blank after trimming;
+- at most 2000 characters after trimming (characters, not bytes; the
+  constant is `MAX_DESCRIPTION_CHARS` in `src/description.rs`, and a
+  database CHECK enforces the same limit).
+
+Error messages (400 `invalid_request` on `/api/v1`, 400
+`{"error": "<text>"}` on the older endpoints):
+
+| case | message |
+|---|---|
+| missing (or JSON `null`) | `description is required: a short plain-text summary of the file` |
+| blank or only whitespace | `description must not be blank` |
+| too long | `description is 2001 characters long; the maximum is 2000` (with the actual length) |
+
+Duplicates: re-uploading bytes that are already stored still needs a valid
+description. The existing document is returned unchanged (`duplicate:
+true`) and its description is **not** overwritten; the one exception is a
+document that has no description yet (an inbox drop, or one stored before
+descriptions existed), which takes the uploaded one. Use
+`PUT /api/v1/documents/{id}/description` to change an existing
+description.
+
+Documents without a description (inbox drops, older documents) show
+`null` in the API and nothing in the web UI; nothing invents a placeholder.
 
 ## Older endpoints
 

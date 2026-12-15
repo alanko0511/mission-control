@@ -1,7 +1,7 @@
 # Data model (PROPOSAL)
 
 > Status: **proposal**. This is the initial schema shipped in `migrations/`.
-> It is expected to evolve as ingestion, MCP tools and the UI are built;
+> It is expected to evolve as ingestion, the REST API and the UI are built;
 > changes always land as new migrations, never by editing applied ones.
 
 Postgres is the source of truth. Meilisearch holds a derived index that
@@ -10,7 +10,7 @@ Postgres is the source of truth. Meilisearch holds a derived index that
 ## Conventions
 
 - Primary keys are `bigint GENERATED ALWAYS AS IDENTITY`: compact, ordered,
-  readable in URLs (`/documents/42`). The UI and MCP endpoint are private, so
+  readable in URLs (`/documents/42`). The UI and API are private, so
   id enumeration is not a concern; idempotency for external producers comes
   from natural keys (`sha256`, `source + external_id`), not from ids.
 - Every table has `created_at`; mutable tables also have `updated_at`, kept
@@ -28,7 +28,7 @@ Postgres is the source of truth. Meilisearch holds a derived index that
 ## Tables
 
 ### `people`
-Household members that documents, accounts and records can belong to.
+People that documents, accounts and records can belong to.
 `name` is unique.
 
 ### `accounts`
@@ -45,7 +45,7 @@ One row per distinct original file.
 | `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
 | `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. New files are stored as `<aa>/<sha256>` (content only, no extension, so the same bytes under another name never make a second file); older refs with an extension stay valid. |
 | `mime`, `original_filename`, `size_bytes` | as uploaded / detected (`message/rfc822` for emails). `reextract` re-detects `mime` and re-runs extraction. |
-| `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, MCP, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with MCP `set_description` or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
+| `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, `/api/v1`, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with `PUT /api/v1/documents/{id}/description` (`mc describe`) or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
 | `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
 | `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
 | `tags` | `text[]` with a GIN index. |
@@ -87,8 +87,8 @@ hashing needed). `scopes ⊆ {read, write}`, non-empty. At most one
 `last_used_at` is updated on use.
 
 ### `ingestion_jobs`
-One row per ingestion attempt (HTTP upload, MCP `upload_document`, inbox
-file): `status ∈ {queued, running, succeeded, failed}`, `error` (required
+One row per ingestion attempt (HTTP upload, `/api/v1` upload, web UI,
+inbox file): `status ∈ {queued, running, succeeded, failed}`, `error` (required
 when failed), `attempts`, timing columns and an optional `document_id`.
 
 Lifecycle today: ingestion runs inline, so a job is inserted as `running`
@@ -115,7 +115,7 @@ Dates are indexed as `YYYY-MM-DD` strings and as Unix-second `*_ts`
 numbers (Meilisearch filters ranges and sorts only on numbers). Record
 amounts are floats in the index; Postgres keeps the exact decimal.
 Documents also carry `amount_values`, the numeric values of their
-`amounts`, so the `search` tool's amount filter matches a document when
+`amounts`, so the search amount filter (`amount_min`, `amount_max`) matches a document when
 any of its amounts is in range. After upgrading, run `reindex` once so the
 new filterable attribute is applied.
 
@@ -134,8 +134,8 @@ is needed for the data itself.
   `ingestion_jobs`. A lookup table would force bots to register a source
   before writing and adds a join for no current benefit. Revisit if per-source
   settings are needed.
-- **Full-text search columns** (`tsvector`): search is Meilisearch's job; the
-  `query` MCP tool covers ad-hoc SQL.
+- **Full-text search columns** (`tsvector`): search is Meilisearch's job;
+  lists and reports in `/api/v1` run fixed, parameterized SQL.
 - **Soft deletes**: not needed yet.
 
 ## Decisions

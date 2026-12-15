@@ -1,6 +1,5 @@
 //! Document ingestion: the one entry point used by the HTTP uploads
-//! (`/api/documents`, `/api/v1/documents`, web UI), the inbox watcher and
-//! the MCP `upload_document` tool.
+//! (`/api/documents`, `/api/v1/documents`, web UI) and the inbox watcher.
 //!
 //! [`Ingestor::ingest`] validates the metadata, then, tracked by an
 //! `ingestion_jobs` row: deduplicates by SHA-256, stores the original,
@@ -31,7 +30,7 @@ const CONCURRENT_EXTRACTIONS: usize = 2;
 const MAX_FILENAME_CHARS: usize = 255;
 
 /// Metadata supplied with an upload. Every field is optional.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Metadata {
     pub title: Option<String>,
@@ -46,7 +45,7 @@ pub struct Metadata {
 
 /// One amount on a document, e.g. `{"label": "total", "amount": "42.50", "currency": "CAD"}`.
 /// `amount` is a decimal string so no precision is lost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Amount {
     #[serde(default, skip_serializing_if = "Option::is_none")]

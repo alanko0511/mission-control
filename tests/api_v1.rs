@@ -113,7 +113,7 @@ fn dated(doc_type: &str, date: &str) -> Metadata {
 }
 
 #[sqlx::test]
-async fn search_finds_documents_and_records_with_the_mcp_filters(db: PgPool) {
+async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
     let api = Api::new(db);
     let token = api.reader().await;
     for (name, doc_type, date) in [
@@ -707,4 +707,15 @@ async fn add_records_rejects_a_link_to_an_unknown_document(db: PgPool) {
         .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.error_code(), "invalid_request");
+}
+
+#[sqlx::test]
+async fn bots_reach_the_server_only_through_the_rest_api(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.writer().await;
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+
+    let reply = api.send_json("POST", Some(&token), "/mcp", &ping).await;
+
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }

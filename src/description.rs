@@ -2,8 +2,8 @@
 //! is about, written by whoever uploads it.
 //!
 //! [`Description`] is the only way to get a description into the
-//! database, so every entry point (HTTP upload and `PATCH`, MCP
-//! `upload_document` and `set_description`, the web UI form) applies the
+//! database, so every entry point (HTTP upload and `PATCH`, `/api/v1`
+//! upload and description update, the web UI form) applies the
 //! same rules: trimmed, not blank, at most [`MAX_DESCRIPTION_CHARS`]
 //! characters.
 

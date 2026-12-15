@@ -1,7 +1,6 @@
 //! Structured records (transactions, balances, bills, usage, orders, tax
 //! room): idempotent batch upsert keyed by `source + external_id`, used by
-//! the MCP `add_records` tool and `POST /api/v1/records` (via
-//! `crate::operations::add_records`).
+//! `POST /api/v1/records` (via `crate::operations::add_records`).
 //!
 //! A batch is all-or-nothing: every record is validated first, then all are
 //! written in one transaction, then indexed. Re-sending a record with the
@@ -12,7 +11,6 @@
 //! records with exact decimal amounts) and [`accounts`].
 
 use chrono::{DateTime, NaiveDate, Utc};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -33,7 +31,7 @@ pub const KINDS: [&str; 6] = [
 ];
 
 /// One record as supplied by a bot.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewRecord {
     /// transaction, balance, bill, usage, order or tax_room.
@@ -72,7 +70,7 @@ pub struct NewRecord {
 }
 
 /// An account, identified by institution and account name.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountRef {
     /// Bank, card issuer, utility or shop, e.g. "Example Bank".
@@ -82,7 +80,7 @@ pub struct AccountRef {
 }
 
 /// A decimal given as a JSON string or number.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum Decimal {
     Text(String),
@@ -98,7 +96,7 @@ impl Decimal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Inserted,
@@ -108,7 +106,7 @@ pub enum Status {
 }
 
 /// The outcome for one submitted record, in submission order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Upserted {
     pub id: i64,
     pub source: String,

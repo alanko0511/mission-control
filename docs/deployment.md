@@ -90,6 +90,8 @@ second job on `ubuntu-24.04` and merge both into one manifest.
   healthy Postgres and Meilisearch. Its port is published on
   `${BIND_IP:-127.0.0.1}:${MC_PORT:-8080}`: loopback unless the env file
   sets `BIND_IP` to the host's private-network address. Never 0.0.0.0.
+  Its `environment` passes only variables the server reads; a setting
+  removed from the server is removed from compose and `.env.example` too.
 - `postgres` (17) and `meilisearch` (pinned `v1.60.1`) are **not published**
   to the host at all; only the app reaches them on the compose network.
   Use `docker compose exec postgres psql -U mission_control` for a shell.
@@ -160,7 +162,7 @@ Meilisearch was unreachable when the app started, the log says so; run
 ### Admin commands
 
 Some maintenance is for the operator on the host only: these commands
-have no HTTP route, UI action or MCP tool, so no bot token can run them.
+have no HTTP route or UI action, so no bot token can run them.
 Run them in the app container, against the same configuration as the
 server (`DATABASE_URL`, `ORIGINALS_DIR`, `MEILI_URL`, `MEILI_MASTER_KEY`):
 
@@ -418,9 +420,9 @@ and `cifs-utils` installed). Paths match the defaults at the top of
    At least `POSTGRES_PASSWORD` (URL-safe, e.g. `openssl rand -hex 24`),
    `MEILI_MASTER_KEY`, `MC_SMB_HOST`, `MC_SMB_SHARE`, `MC_SMB_USER`,
    `MC_SMB_PASS`, `BIND_IP=100.x.y.z` (the host's private address),
-   `PUBLIC_BASE_URL` and `MCP_ALLOWED_HOSTS` (the name bots use), and
-   optionally `UI_BASIC_AUTH_*`, `QUERY_ROLE`, `MC_IMAGE` (if your image
-   path differs from the default).
+   `PUBLIC_BASE_URL` (the address bots and people use), and optionally
+   `UI_BASIC_AUTH_*` and `MC_IMAGE` (if your image path differs from the
+   default).
 
 4. **The deploy command.** Review `deploy/deploy.sh` (an example), then
    install a copy; it is not run from the checkout, so a commit cannot
@@ -472,8 +474,7 @@ and `cifs-utils` installed). Paths match the defaults at the top of
    as `DEPLOY_KNOWN_HOSTS`.
 
 8. **First start.** Push to `main` (or run `/usr/local/bin/deploy deploy
-   <sha of origin/main>` as the deploy user). Then create bot tokens and,
-   recommended, the read-only query role (see [mcp.md](mcp.md)):
+   <sha of origin/main>` as the deploy user). Then create bot tokens:
 
    ```sh
    docker compose -f /srv/mission-control/compose.yaml --env-file /etc/mission-control/host.env \

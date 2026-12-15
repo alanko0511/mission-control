@@ -1,9 +1,9 @@
-//! Bearer-token authentication for bot endpoints.
+//! Bearer-token authentication for the bot endpoints (`/api` and
+//! `/api/v1`).
 //!
 //! Handlers take [`ReadAccess`] or [`WriteAccess`] as an extractor: a
 //! missing or unknown token is rejected with 401, a valid token without
-//! the scope with 403. [`authenticate`] is the same check for code that is
-//! not an axum handler (middleware in front of the MCP endpoint).
+//! the scope with 403.
 
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
@@ -16,7 +16,7 @@ use super::error::ApiError;
 use crate::tokens::{self, Bot, Scope};
 
 /// Resolve the `Authorization: Bearer <token>` header to a bot.
-pub async fn authenticate(db: &PgPool, headers: &HeaderMap) -> Result<Bot, ApiError> {
+async fn authenticate(db: &PgPool, headers: &HeaderMap) -> Result<Bot, ApiError> {
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

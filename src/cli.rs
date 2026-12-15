@@ -12,9 +12,7 @@ use crate::extract::LocalExtractor;
 use crate::extract::ocr::OarOcr;
 use crate::inbox::Inbox;
 use crate::ingest::Ingestor;
-use crate::mcp::McpSettings;
 use crate::originals::OriginalsStore;
-use crate::query::Sandbox;
 use crate::search::{self, Meili, SearchIndex};
 use crate::tokens::{self, Scope};
 use crate::{admin, db, healthcheck, http};
@@ -29,9 +27,6 @@ pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_REFUSED: u8 = 3;
 pub const EXIT_INCOMPLETE: u8 = 4;
 
-/// Cap on the JSON size of one `query` result.
-const QUERY_MAX_BYTES: usize = 1024 * 1024;
-
 #[derive(Debug, Parser)]
 #[command(name = "mission-control", version, about)]
 pub struct Cli {
@@ -41,7 +36,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the HTTP server (web UI, MCP endpoint, health checks). Applies
+    /// Run the HTTP server (web UI, REST API, health checks). Applies
     /// pending migrations first.
     Serve,
     /// Apply pending database migrations and exit.
@@ -255,16 +250,6 @@ pub async fn app_state(
         ingestor,
         max_upload_bytes: config.max_upload_bytes,
         public_base_url: config.public_base_url.clone(),
-        sandbox: Sandbox {
-            timeout: config.query_timeout,
-            max_rows: config.query_max_rows,
-            max_bytes: QUERY_MAX_BYTES,
-            role: config.query_role.clone(),
-        },
-        mcp: McpSettings {
-            allowed_hosts: config.mcp_allowed_hosts.clone(),
-            max_body_bytes: config.mcp_max_body_bytes,
-        },
         ui_basic_auth: config.ui_basic_auth.clone(),
     })
 }

@@ -2,7 +2,7 @@
 //!
 //! Same bearer tokens and scopes as the rest of the bot API (see
 //! [`super::auth`]); every error has the shape in [`error`]. Handlers are
-//! thin adapters over [`crate::operations`], which the MCP tools share,
+//! thin adapters over [`crate::operations`] (shared with `/api/documents`)
 //! and over the read-only list and report services ([`crate::records`],
 //! [`crate::documents`], [`crate::reports`]; paging in [`crate::listing`]).
 //! There is deliberately no SQL endpoint: those services run fixed,
@@ -62,7 +62,7 @@ async fn not_found() -> V1Error {
     V1Error::NotFound("no such endpoint".into())
 }
 
-/// `GET /api/v1/search`: the MCP `search` tool with its parameters in
+/// `GET /api/v1/search`: full-text search with its parameters in
 /// the query string (`query`, `target`, `type`, `source`, `date_from`,
 /// `date_to`, `amount_min`, `amount_max`, `limit`).
 async fn search(
@@ -77,7 +77,7 @@ async fn search(
 }
 
 /// `GET /api/v1/documents/{id}`: metadata, description, Markdown, linked
-/// records and page URL (the MCP `get_document` result).
+/// records and page URL.
 async fn get_document(
     State(state): State<AppState>,
     _: Read,
@@ -210,8 +210,8 @@ async fn set_description(
         .ok_or_else(|| V1Error::document_not_found(id))
 }
 
-/// `POST /api/v1/records`, JSON `{"records": [...]}`: the MCP
-/// `add_records` batch (at most 1000 records, all-or-nothing, idempotent
+/// `POST /api/v1/records`, JSON `{"records": [...]}`: one
+/// batch (at most 1000 records, all-or-nothing, idempotent
 /// on `source + external_id`). Returns one `{id, source, external_id,
 /// status}` per record, in order; `status` is inserted, updated or
 /// unchanged. An invalid record is 400 `invalid_request` naming

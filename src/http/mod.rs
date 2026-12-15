@@ -10,10 +10,8 @@ pub mod v1;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
-use axum::middleware::{self, Next};
-use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -21,11 +19,8 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 
 use crate::ingest::Ingestor;
-use crate::mcp::{self, McpSettings};
-use crate::query::Sandbox;
 use crate::search::SearchIndex;
 use crate::ui::auth::BasicCredentials;
-use error::ApiError;
 
 /// Room for multipart boundaries and metadata fields on top of the file.
 const MULTIPART_OVERHEAD: usize = 64 * 1024;
@@ -42,9 +37,6 @@ pub struct AppState {
     pub max_upload_bytes: usize,
     /// Base URL for links handed to bots (`PUBLIC_BASE_URL`), no trailing slash.
     pub public_base_url: String,
-    /// Limits and role for the `query` tool.
-    pub sandbox: Sandbox,
-    pub mcp: McpSettings,
     /// Basic-auth credentials for the web UI; `None` leaves it open.
     pub ui_basic_auth: Option<BasicCredentials>,
 }
@@ -64,12 +56,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/documents/{id}/original", get(documents::original))
         .nest("/api/v1", v1::routes(upload_limit))
-        .route_service(
-            "/mcp",
-            tower::ServiceBuilder::new()
-                .layer(middleware::from_fn_with_state(state.clone(), require_bot))
-                .service(mcp::service(state.clone())),
-        )
         .merge(crate::ui::routes(state.clone(), upload_limit))
         .with_state(state)
 }
@@ -79,18 +65,6 @@ pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
-}
-
-/// Authenticate the bearer token (401 if missing or invalid) and hand the
-/// [`Bot`](crate::tokens::Bot) to the MCP tools, which check scopes.
-async fn require_bot(
-    State(state): State<AppState>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let bot = auth::authenticate(&state.db, request.headers()).await?;
-    request.extensions_mut().insert(bot);
-    Ok(next.run(request).await)
 }
 
 /// Liveness: the process is up and serving requests.

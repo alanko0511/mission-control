@@ -8,23 +8,22 @@ originals on a configurable directory (for example a mounted NAS share),
 stores documents and structured records (transactions, balances, bills,
 usage, orders, ...) in Postgres, indexes them into Meilisearch, and exposes
 them to bots and scripts through a REST API (`/api/v1`) with its `mc`
-command-line client and an MCP server, and to people through a small web UI.
+command-line client, and to people through a small web UI.
 
 > **Status: early development.** What works today: configuration, database
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
-> (HTTP upload API, web UI, MCP and an optional inbox directory) with local
+> (HTTP upload API, web UI and an optional inbox directory) with local
 > text extraction and OCR, the originals store, search indexing with
-> `reindex`, the REST API under `/api/v1` and the `mc` client, the MCP
-> server with its six tools, the browsing web UI, and a Docker image,
-> compose stack and CI/CD pipeline.
+> `reindex`, the REST API under `/api/v1` and the `mc` client, the
+> browsing web UI, and a Docker image, compose stack and CI/CD pipeline.
 
 ## Architecture
 
 ```
             private network only (loopback or BIND_IP)
  people ──► web UI ─┐
- bots ────► /mcp ───┼─► mission-control (one Rust binary, uid 1000)
- bots ────► /api ───┘     │  ingest ─► extraction (anydoc, local OCR: ONNX Runtime + PP-OCRv5)
+ bots, mc ► /api ───┴─► mission-control (one Rust binary, uid 1000)
+                          │  ingest ─► extraction (anydoc, local OCR: ONNX Runtime + PP-OCRv5)
  inbox dir ───────────────┤
                           ├─► Postgres 17   source of truth: documents, records, tokens
                           ├─► Meilisearch   search index, rebuilt from Postgres by `reindex`
@@ -40,14 +39,14 @@ command-line client and an MCP server, and to people through a small web UI.
 ```
 HTTP upload ─┐                                   ┌─► originals store (ORIGINALS_DIR/<aa>/<sha256>)
 UI upload  ──┤
-inbox dir  ──┼─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, email, OCR fallback (local)
-MCP upload ──┘   ingestion_jobs row              ├─► documents row in Postgres (source of truth)
+inbox dir  ──┴─► ingest: dedupe by SHA-256 ──────┼─► extraction: anydoc, email, OCR fallback (local)
+                 ingestion_jobs row              ├─► documents row in Postgres (source of truth)
                                                  └─► Meilisearch index (rebuildable with `reindex`)
 ```
 
 Extraction details, crate versions and known gaps: [docs/extraction.md](docs/extraction.md).
 
-**Extraction runs inline:** an upload (API, web UI or MCP) returns once the text
+**Extraction runs inline:** an upload (API or web UI) returns once the text
 is extracted, so a large scan that needs OCR makes that request slow (at
 most two extractions run at once). This keeps the system simple and the
 result immediate. A background queue (the reserved `queued` state of
@@ -67,7 +66,7 @@ build step and no CDN. Everything works without JavaScript too.
 | `GET /documents/{id}/file` | the original. PDF, PNG and JPEG are served inline with their type; everything else as an `application/octet-stream` attachment |
 | `GET /upload`, `POST /upload` | upload form (file and a required description, plus title, correspondent, type, date, owner, tags); shows the new document, the existing one for a duplicate, or why it failed. Source is `ui`. |
 
-The `<PUBLIC_BASE_URL>/documents/{id}` links that MCP tools hand to bots
+The `<PUBLIC_BASE_URL>/documents/{id}` links that the API hands to bots
 open the document page.
 
 ## REST API and the `mc` client
@@ -96,27 +95,6 @@ Install and configuration: [docs/cli.md](docs/cli.md). For everything
 else, people and agents alike should run **`mc --help`** and
 `mc <command> --help`: the help is the authoritative, tested reference.
 
-## MCP server
-
-Bots connect to `POST /mcp` (MCP streamable HTTP, stateless, JSON
-responses) with `Authorization: Bearer <token>`. Tools:
-
-| tool | scope | what it does |
-|---|---|---|
-| `search` | read | full-text search over documents and records, filtered by type, source, date range and amount range |
-| `get_document` | read | a document's description, Markdown, tags, metadata, linked records and the URL of its page |
-| `query` | read | read-only SQL (one statement, read-only transaction, timeout, row cap) or named presets such as `spending_by_counterparty` |
-| `add_records` | write | idempotent batch upsert of records keyed by `source` + `external_id` |
-| `upload_document` | write | base64 file, a required `description` and optional metadata, through the same ingest pipeline as uploads |
-| `set_description` | write | set or replace a stored document's description (`document_id`, `description`) and re-index it |
-
-A missing or invalid token gets 401; a token without the tool's scope gets
-an error result. Bots usually reach the server by a name other than
-`localhost`, so set `MCP_ALLOWED_HOSTS` (rmcp rejects unknown `Host`
-headers with 403) and `PUBLIC_BASE_URL` (used in document links). Tool
-schemas, client configuration and the `query` guard rails, including the
-recommended `QUERY_ROLE`: [docs/mcp.md](docs/mcp.md).
-
 ## Security
 
 The web UI is meant for a **private network** only. It has no user
@@ -127,7 +105,7 @@ constant time). Without TLS in front, basic auth sends the password in
 clear text on every request, so use it on a trusted network or behind a
 TLS reverse proxy (which may also do the authentication instead). The
 default bind address is loopback (`127.0.0.1:8080`). `/healthz`, `/readyz`,
-`/api` and `/mcp` are not affected by basic auth.
+and `/api` (including `/api/v1`) are not affected by basic auth.
 
 Hardening of the UI:
 
@@ -159,13 +137,12 @@ environment's secrets, and its SSH key can only run the deploy command,
 which refuses any commit not on `origin/main`. See
 [docs/deployment.md](docs/deployment.md).
 
-The bot API (`/api/...`) and the MCP endpoint (`/mcp`) require a per-bot
-bearer token with the right scope. Only a SHA-256 of each token is stored; `revoke-token` disables one.
-Extraction and OCR run locally: document contents are never sent to an
-outside service. The MCP `query` tool runs bot SQL read-only with a
-timeout; in production also set `QUERY_ROLE` to a SELECT-only role and
-never connect the app as a Postgres superuser (see
-[docs/mcp.md](docs/mcp.md#query-read)).
+The bot API (`/api/...`, including `/api/v1`) requires a per-bot bearer
+token with the right scope. Only a SHA-256 of each token is stored;
+`revoke-token` disables one. Bots cannot run their own SQL: every list
+and report runs fixed, parameterized SQL. Extraction and OCR run locally:
+document contents are never sent to an outside service. Never connect
+the app as a Postgres superuser.
 
 ## Quick start (development)
 
@@ -215,8 +192,8 @@ curl -H "Authorization: Bearer $TOKEN" -F file=@statement.pdf \
 | `reextract --id N` | detect the type of a stored document again and re-extract its text from the original (metadata is kept) |
 | `healthcheck` | exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200 (the container health check; needs no other settings) |
 
-`delete-document` and `reextract` run on the host only (no HTTP route or
-MCP tool can delete or re-extract a document). Exit codes: 0 done, 1 failed, 2 invalid arguments, 3 refused
+`delete-document` and `reextract` run on the host only (no HTTP route
+can delete or re-extract a document). Exit codes: 0 done, 1 failed, 2 invalid arguments, 3 refused
 (linked records), 4 done in Postgres but the index or file cleanup failed
 (run `reindex`). See [docs/deployment.md](docs/deployment.md#admin-commands).
 
@@ -247,9 +224,9 @@ rejected. Files up to `MAX_UPLOAD_BYTES`; larger requests get 413.
 A missing, blank or too-long description is a 400 naming the field, e.g.
 `{"error": "description must not be blank"}`. A duplicate upload still
 needs a valid description; it does not overwrite the stored one, but fills
-it in if the stored document has none. The full bot contract (fields, tool
-arguments, every error message) is in
-[docs/mcp.md](docs/mcp.md#bot-contract-document-descriptions).
+it in if the stored document has none. The full bot contract (rules,
+every error message) is in
+[docs/api.md](docs/api.md#bot-contract-document-descriptions).
 
 Extraction runs during the request. If it fails (unsupported type, OCR not
 configured, ...) the document is still stored, with `extraction_status`
@@ -263,7 +240,8 @@ scans (so files still being copied are left alone), then moved to
 `processed/` (also duplicates), or to `failed/` with a `<name>.error.txt`
 explaining why. Hidden files and subdirectories are ignored. Inbox
 documents have `source = inbox`, no metadata and no description (add one
-with `set_description` or `PATCH /api/documents/{id}`).
+with `mc describe`, `PUT /api/v1/documents/{id}/description` or
+`PATCH /api/documents/{id}`).
 
 ## OCR
 
@@ -294,13 +272,8 @@ The Docker image bundles ONNX Runtime 1.31.1 and both model sets
 | `INBOX_DIR` | unset | optional watched inbox |
 | `INBOX_POLL_SECS` | `30` | inbox scan interval |
 | `BIND_ADDR` | `127.0.0.1:8080` | |
-| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | uploads (HTTP and MCP) and inbox files |
+| `MAX_UPLOAD_BYTES` | `52428800` (50 MiB) | uploads (API and web UI) and inbox files |
 | `PUBLIC_BASE_URL` | `http://<BIND_ADDR>` | base of document page links handed to bots |
-| `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | `Host` values `/mcp` accepts (comma-separated `host` or `host:port`) |
-| `MCP_MAX_BODY_BYTES` | base64 of `MAX_UPLOAD_BYTES` + 1 MiB | largest `/mcp` request |
-| `QUERY_TIMEOUT_SECS` | `5` | `statement_timeout` for the `query` tool |
-| `QUERY_MAX_ROWS` | `500` | row cap for the `query` tool |
-| `QUERY_ROLE` | unset | Postgres role `query` runs as (`SET LOCAL ROLE`); recommended |
 | `UI_BASIC_AUTH_USER` | unset | with `UI_BASIC_AUTH_PASSWORD`: basic auth for the web UI (set both or neither) |
 | `UI_BASIC_AUTH_PASSWORD` | unset | |
 | `OCR_MODELS_DIR` | unset | OCR model directory; unset disables OCR |
@@ -391,7 +364,6 @@ notice if not installed; CI installs them and runs it strictly) and the
 - [docs/extraction.md](docs/extraction.md): extraction pipeline and library research
 - [docs/api.md](docs/api.md): the REST API under `/api/v1`: auth, errors, every endpoint
 - [docs/cli.md](docs/cli.md): installing and configuring `mc` (then see `mc --help`)
-- [docs/mcp.md](docs/mcp.md): MCP endpoint, tools and their schemas, client setup
 - [docs/deployment.md](docs/deployment.md): image, compose, CI/CD, app host setup, backups, rollback
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to work on the code (test-first)
 
