@@ -211,7 +211,7 @@ const DOCUMENT_SELECT: &str = "
            extract(epoch FROM d.created_at)::bigint AS created_at_ts
     FROM documents d LEFT JOIN people p ON p.id = d.owner_id";
 
-pub(crate) const RECORD_SELECT: &str = "
+const RECORD_SELECT: &str = "
     SELECT r.id, r.kind, r.source, r.external_id,
            to_char(r.occurred_on, 'YYYY-MM-DD') AS occurred_on,
            extract(epoch FROM r.occurred_on)::bigint AS occurred_on_ts,

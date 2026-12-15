@@ -10,8 +10,8 @@ use crate::documents::{self, Document, DocumentSummary};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Ingested, Metadata, Upload};
 use crate::listing::{ListError, Page};
-use crate::records::{self, NewRecord, RecordsError, Upserted};
-use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
+use crate::records::{self, NewRecord, Record, RecordsError, Upserted};
+use crate::search::{DocumentHit, SearchError, SearchRequest, Target};
 use crate::tokens::Bot;
 
 /// A document with its linked records and its page in the web UI.
@@ -21,8 +21,8 @@ pub struct DocumentView {
     pub document: Document,
     /// The document's page in the web UI (original file next to its text).
     pub url: String,
-    /// Records linked to this document.
-    pub records: Vec<RecordEntry>,
+    /// Records linked to this document, as `GET /api/v1/records` lists them.
+    pub records: Vec<Record>,
 }
 
 /// Link to a document's page in the web UI.
@@ -89,11 +89,23 @@ pub struct DocumentHitView {
 #[derive(Debug, Serialize)]
 pub struct SearchView {
     pub documents: Vec<DocumentHitView>,
-    pub records: Vec<RecordEntry>,
+    /// Record hits as `GET /api/v1/records` lists them (exact decimal
+    /// amounts), in the index's order.
+    pub records: Vec<Record>,
 }
 
-/// Run a search; document hits get their page URL.
-pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView, SearchError> {
+#[derive(Debug, thiserror::Error)]
+pub enum SearchFailed {
+    #[error(transparent)]
+    Index(#[from] SearchError),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Run a search; document hits get their page URL. Record hits are read
+/// back from Postgres, so they carry the exact decimal amount rather than
+/// the index's float, and none of the index's internal fields.
+pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView, SearchFailed> {
     let request = SearchRequest {
         query: params.query,
         target: params.target,
@@ -111,6 +123,7 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
             .clamp(1, MAX_SEARCH_LIMIT),
     };
     let results = state.search.search(&request).await?;
+    let record_ids: Vec<i64> = results.records.iter().map(|r| r.id).collect();
     Ok(SearchView {
         documents: results
             .documents
@@ -120,7 +133,7 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
                 hit,
             })
             .collect(),
-        records: results.records,
+        records: records::by_ids(&state.db, &record_ids).await?,
     })
 }
 

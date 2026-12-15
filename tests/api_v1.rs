@@ -52,7 +52,10 @@ async fn get_document_returns_metadata_text_records_and_page_url(db: PgPool) {
         body["url"],
         format!("https://records.example.com/documents/{id}")
     );
-    assert_eq!(body["records"][0]["external_id"], "power-2026-03");
+    let record = &body["records"][0];
+    assert_eq!(record["external_id"], "power-2026-03");
+    assert_eq!(record["amount"], "61.20", "exact decimal string: {record}");
+    assert!(record.get("occurred_on_ts").is_none(), "{record}");
     assert!(
         body.get("file_ref").is_none(),
         "internal path is not exposed"
@@ -167,6 +170,45 @@ async fn search_finds_documents_and_records_with_every_filter(db: PgPool) {
 
     let limited = api.get(Some(&token), "/api/v1/search?limit=1").await.json();
     assert_eq!(limited["documents"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test]
+async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let mut precise = transaction("tx-1", "-12.3456");
+    precise["data"] = json!({"memo": "split bill"});
+    api.add_records(json!([precise, transaction("tx-2", "-80")]))
+        .await;
+
+    let found = api
+        .get(
+            Some(&token),
+            "/api/v1/search?query=cafe&target=records&amount_min=-50",
+        )
+        .await
+        .json();
+
+    let hit = &found["records"][0];
+    assert_eq!(found["records"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(hit["amount"], "-12.3456", "exact decimal string: {hit}");
+    assert_eq!(hit["occurred_on"], "2026-02-10");
+    assert_eq!(hit["data"], json!({"memo": "split bill"}));
+    assert!(
+        hit.get("occurred_on_ts").is_none(),
+        "internal sort field is not exposed: {hit}"
+    );
+    let listed = api
+        .get(Some(&token), "/api/v1/records?q=cafe&min_amount=-50")
+        .await
+        .json();
+    assert_eq!(hit, &listed["records"][0], "same shape as records list");
+
+    let rounded = api
+        .get(Some(&token), "/api/v1/search?query=cafe&amount_max=-50")
+        .await
+        .json();
+    assert_eq!(rounded["records"][0]["amount"], "-80.00");
 }
 
 #[sqlx::test]

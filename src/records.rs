@@ -16,7 +16,7 @@ use sqlx::PgPool;
 
 use crate::ingest::is_decimal;
 use crate::listing::{ListError, Page, check_range, money, text};
-use crate::search::{self, RecordEntry, SearchIndex};
+use crate::search::{self, SearchIndex};
 
 /// Most records accepted in one call.
 pub const MAX_BATCH: usize = 1000;
@@ -345,13 +345,10 @@ async fn account_id(
 }
 
 /// Records linked to a document, oldest first.
-pub async fn for_document(
-    pool: &PgPool,
-    document_id: i64,
-) -> Result<Vec<RecordEntry>, sqlx::Error> {
+pub async fn for_document(pool: &PgPool, document_id: i64) -> Result<Vec<Record>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{} WHERE r.document_id = $1 ORDER BY r.occurred_on, r.id",
-        search::RECORD_SELECT
+        record_select()
     )))
     .bind(document_id)
     .fetch_all(pool)
@@ -469,11 +466,7 @@ pub async fn list(pool: &PgPool, params: ListParams) -> Result<RecordList, ListE
     let min_amount = decimal("min_amount", params.min_amount)?;
     let max_amount = decimal("max_amount", params.max_amount)?;
     let records: Vec<Record> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT r.id, r.kind, r.source, r.external_id, r.occurred_on, r.period_start,
-                r.period_end, {amount} AS amount, r.currency, r.account_id,
-                a.institution || ' / ' || a.name AS account, r.document_id, r.counterparty,
-                r.description, r.data, r.created_at, r.updated_at
-         FROM records r LEFT JOIN accounts a ON a.id = r.account_id
+        "{select}
          WHERE ($1::text IS NULL OR r.kind = $1)
            AND ($2::text IS NULL OR r.source = $2)
            AND ($3::bigint IS NULL OR r.document_id = $3)
@@ -488,7 +481,7 @@ pub async fn list(pool: &PgPool, params: ListParams) -> Result<RecordList, ListE
            AND ($10::numeric IS NULL OR r.amount <= $10::numeric)
          ORDER BY {order_by}
          LIMIT $11 OFFSET $12",
-        amount = money("r.amount"),
+        select = record_select(),
         order_by = params.sort.order_by(),
     )))
     .bind(kind)
@@ -510,6 +503,35 @@ pub async fn list(pool: &PgPool, params: ListParams) -> Result<RecordList, ListE
         records,
         page,
     })
+}
+
+/// `SELECT ... FROM records r LEFT JOIN accounts a` producing [`Record`] rows.
+fn record_select() -> String {
+    format!(
+        "SELECT r.id, r.kind, r.source, r.external_id, r.occurred_on, r.period_start,
+                r.period_end, {amount} AS amount, r.currency, r.account_id,
+                a.institution || ' / ' || a.name AS account, r.document_id, r.counterparty,
+                r.description, r.data, r.created_at, r.updated_at
+         FROM records r LEFT JOIN accounts a ON a.id = r.account_id",
+        amount = money("r.amount"),
+    )
+}
+
+/// The records with these ids, in the order given; ids with no record are
+/// left out.
+pub async fn by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Record>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{select}
+         JOIN unnest($1::bigint[]) WITH ORDINALITY AS wanted(id, position) ON wanted.id = r.id
+         ORDER BY wanted.position",
+        select = record_select(),
+    )))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
 }
 
 /// An amount filter: a decimal string like "-12.50", or nothing if blank.

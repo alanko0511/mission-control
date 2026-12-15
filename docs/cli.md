@@ -110,7 +110,7 @@ users, and `mc` never prints the token. The precedence details are in
 | `mc documents list` | read | document metadata, filtered, sorted, paged |
 | `mc records list` | read | records, filtered, sorted, paged |
 | `mc accounts list` | read | accounts with record counts and dates |
-| `mc report spending` | read | money out per counterparty |
+| `mc report spending` | read | money out per counterparty (or description, when there is none) |
 | `mc report monthly` | read | one record kind's totals per month |
 | `mc report balances` | read | latest balance per account |
 | `mc upload FILE --description TEXT` | write | upload a document (`--dry-run` checks it locally) |
@@ -133,6 +133,12 @@ Results are pretty-printed JSON on stdout (`mc download --out -` writes
 the file's bytes instead). Errors go to stderr as
 `mc: HTTP <status> <code>: <message>`, using the API's
 [error codes](api.md#errors).
+
+Amounts are exact decimal strings (`"-12.50"`) in every command's output,
+including the records `mc search` and `mc get` print; a record has the
+same fields everywhere, `data` holding any other values it was stored
+with (see [Conventions](api.md#conventions)). Earlier versions printed
+search amounts as JSON numbers plus an internal `occurred_on_ts` field.
 
 | exit code | meaning |
 |---|---|

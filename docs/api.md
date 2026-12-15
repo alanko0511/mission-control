@@ -62,10 +62,15 @@ such document" from "the document's file is lost" by status alone.
 
 - Dates are `YYYY-MM-DD`. Date ranges (`from`, `to`) are inclusive, and
   `from` after `to` is a 400.
-- Amounts in lists and reports are **exact decimal strings** with at
-  least two decimals (`"-12.50"`, `"80.00"`, `"1.2345"`); negative is
-  money out. Totals are per currency and never mix currencies. (Search
-  hits come from the search index, where amounts are numbers.)
+- Amounts in search hits, lists and reports are **exact decimal strings**
+  with at least two decimals (`"-12.50"`, `"80.00"`, `"1.2345"`); negative
+  is money out. Totals are per currency and never mix currencies.
+- A record has the same fields wherever it appears (records list, search
+  hits, a document's linked records): `{"id", "kind", "source",
+  "external_id", "occurred_on", "period_start", "period_end", "amount",
+  "currency", "account_id", "account", "document_id", "counterparty",
+  "description", "data", "created_at", "updated_at"}`. `data` is the JSON
+  object of any other values the record was stored with.
 - Paged lists take `limit` (1 to 500, default 50) and `offset` (default
   0). A larger `limit` is a 400, not silently clamped. Each page reports
   `count` (rows in this page), `limit` and `offset`: a page with
@@ -116,10 +121,18 @@ Query parameters, all optional:
                  "owner": null, "tags": ["power"], "source": "example-bot",
                  "snippet": "...", "url": "https://mc.example.com/documents/42"}],
   "records": [{"id": 7, "kind": "transaction", "source": "example-bot", "external_id": "tx-1001",
-               "occurred_on": "2026-03-02", "amount": -12.5, "currency": "CAD",
-               "account": "Example Bank / Chequing", "counterparty": "Example Grocer", ...}]
+               "occurred_on": "2026-03-02", "amount": "-12.50", "currency": "CAD",
+               "account": "Example Bank / Chequing", "counterparty": "Example Grocer",
+               "data": {}, ...}]
 }
 ```
+
+Record hits are found in the search index but returned from Postgres, in
+the index's order, with the same fields as `GET /api/v1/records` (see
+[Conventions](#conventions)): `amount` is an exact decimal string.
+Earlier versions returned record `amount`s here (and in a document's
+linked records) as JSON numbers, with an internal `occurred_on_ts` field;
+amounts are now strings and that field is gone.
 
 If the search index is unreachable: 500 `internal`.
 
@@ -160,7 +173,8 @@ records and its page URL.
 "owner", "amounts": [{"label", "amount", "currency"}], "tags",
 "markdown", "extraction_method", "extraction_status",
 "extraction_error", "source", "extra", "created_at", "updated_at",
-"url", "records": [...]}`. 404 `not_found` for an unknown id; 400 for an
+"url", "records": [...]}`, `records` being the linked records with the
+same fields as `GET /api/v1/records` (exact decimal amounts). 404 `not_found` for an unknown id; 400 for an
 id that is not a number.
 
 ```sh

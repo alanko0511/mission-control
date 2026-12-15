@@ -52,8 +52,12 @@ mc search --type transaction --from 2026-03-01 --to 2026-03-31 --min-amount -100
   "correspondent", "doc_type", "doc_date", "owner", "tags", "source",
   "snippet", "url"}, ...],
  "records": [{"id", "kind", "source", "external_id", "occurred_on",
-  "amount", "currency", "account", "counterparty", "description",
-  "document_id", ...}, ...]}
+  "period_start", "period_end", "amount", "currency", "account_id",
+  "account", "document_id", "counterparty", "description", "data",
+  "created_at", "updated_at"}, ...]}
+Records have the same fields as in mc records list; "data" holds any other
+values the record was stored with. Amounts are exact decimal strings, e.g.
+"-12.50".
 "#,
         READ,
     )
@@ -72,6 +76,8 @@ pub fn get() -> String {
  "amounts": [{"label", "amount", "currency"}], "tags", "markdown",
  "extraction_status", "source", "created_at", "updated_at", "url",
  "records": [...]}
+"records" are the linked records, as mc records list prints them (amounts
+as exact decimal strings).
 "#,
         &with(READ, &[Exit::NotFound]),
     )

@@ -94,6 +94,8 @@ async fn search_help() {
             "1 to 100 (default 20)",
             "\"documents\"",
             "\"records\"",
+            "\"data\"",
+            "Amounts are exact decimal strings",
             "5 auth error",
         ],
     )
@@ -109,6 +111,7 @@ async fn get_help() {
             "\"markdown\"",
             "\"records\"",
             "\"url\"",
+            "as mc records list prints them",
             "6 not found",
         ],
     )
