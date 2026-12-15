@@ -2,9 +2,6 @@
 //! `MEILI_URL=http://127.0.0.1:7700 [MEILI_MASTER_KEY=...] cargo test --test meili -- --ignored`.
 //! Uses randomly prefixed indexes and deletes them afterwards.
 
-mod common;
-
-use common::{Harness, ok_extractor};
 use meilisearch_sdk::client::Client;
 use mission_control::description::Description;
 use mission_control::ingest::{Metadata, Upload};
@@ -12,10 +9,11 @@ use mission_control::search::{
     self, DocumentEntry, Meili, MemoryIndex, SearchIndex, SearchRequest,
 };
 use sqlx::PgPool;
+use test_support::{Harness, ok_extractor};
 
 #[sqlx::test]
 #[ignore = "needs a Meilisearch server (MEILI_URL)"]
-async fn reindex_into_meilisearch_and_filter(db: PgPool) {
+async fn reindex_into_meilisearch_and_filter(db: PgPool) -> anyhow::Result<()> {
     let url = std::env::var("MEILI_URL").expect("MEILI_URL must be set for this test");
     let key = std::env::var("MEILI_MASTER_KEY").ok();
     let prefix = format!("test_{}_", &mission_control::tokens::generate()[3..15]);
@@ -23,7 +21,7 @@ async fn reindex_into_meilisearch_and_filter(db: PgPool) {
         .unwrap()
         .with_index_prefix(&prefix);
 
-    let harness = Harness::new(&db, ok_extractor(), MemoryIndex::default());
+    let harness = Harness::new(&db, ok_extractor(), MemoryIndex::default())?;
     for (name, doc_type) in [("a.pdf", "bill"), ("b.pdf", "statement")] {
         harness
             .ingestor
@@ -85,11 +83,14 @@ async fn reindex_into_meilisearch_and_filter(db: PgPool) {
     for uid in ["documents", "records"] {
         let _ = client.index(format!("{prefix}{uid}")).delete().await;
     }
+    Ok(())
 }
 
 #[sqlx::test]
 #[ignore = "needs a Meilisearch server (MEILI_URL)"]
-async fn configure_makes_descriptions_searchable_in_an_existing_index(db: PgPool) {
+async fn configure_makes_descriptions_searchable_in_an_existing_index(
+    db: PgPool,
+) -> anyhow::Result<()> {
     let url = std::env::var("MEILI_URL").expect("MEILI_URL must be set for this test");
     let key = std::env::var("MEILI_MASTER_KEY").ok();
     let prefix = format!("test_{}_", &mission_control::tokens::generate()[3..15]);
@@ -116,7 +117,7 @@ async fn configure_makes_descriptions_searchable_in_an_existing_index(db: PgPool
         .await
         .unwrap();
 
-    let harness = Harness::new(&db, ok_extractor(), MemoryIndex::default());
+    let harness = Harness::new(&db, ok_extractor(), MemoryIndex::default())?;
     harness
         .ingestor
         .ingest(Upload {
@@ -148,4 +149,5 @@ async fn configure_makes_descriptions_searchable_in_an_existing_index(db: PgPool
     for uid in ["documents", "records"] {
         let _ = client.index(format!("{prefix}{uid}")).delete().await;
     }
+    Ok(())
 }

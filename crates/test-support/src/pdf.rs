@@ -1,9 +1,7 @@
 //! Builds tiny PDFs in memory for tests, so no real documents are committed.
 //!
-//! Shared by the unit tests (`#[path]`-included from `src/extract`) and the
-//! integration tests.
-
-#![allow(dead_code)]
+//! Used by the server's unit tests (`src/extract`) and its integration
+//! tests.
 
 /// Page content. Every page is 200 x 100 pt.
 pub enum Page {

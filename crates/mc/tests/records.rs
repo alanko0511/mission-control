@@ -1,16 +1,15 @@
 //! `mc records add|list`, `mc accounts list` and `mc report ...` against a
 //! real server.
 
-mod common;
-
-use common::Server;
+use anyhow::Context;
 use serde_json::json;
 use sqlx::PgPool;
+use test_support::mc::Server;
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn accounts_list_prints_accounts_with_record_counts(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+async fn accounts_list_prints_accounts_with_record_counts(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
     server
         .add_records(json!([
             {"kind": "transaction", "external_id": "t1", "occurred_on": "2026-03-02",
@@ -20,18 +19,19 @@ async fn accounts_list_prints_accounts_with_record_counts(db: PgPool) {
              "amount": "-40.00", "currency": "CAD", "counterparty": "Example Fuel",
              "account": {"institution": "Example Bank", "name": "Chequing"}}
         ]))
-        .await;
+        .await?;
 
-    let out = server.mc(&token).run(["accounts", "list"]).await;
+    let out = server.mc(&token).run(["accounts", "list"]).await?;
 
     out.assert_code(0);
-    let body = out.json();
+    let body = out.json()?;
     assert_eq!(body["count"], 1);
     assert_eq!(body["accounts"][0]["label"], "Example Bank / Chequing");
     assert_eq!(body["accounts"][0]["records"], 2);
+    Ok(())
 }
 
-async fn ledger(server: &Server) {
+async fn ledger(server: &Server) -> anyhow::Result<()> {
     server
         .add_records(json!([
             {"kind": "transaction", "external_id": "t1", "occurred_on": "2026-03-02",
@@ -47,23 +47,29 @@ async fn ledger(server: &Server) {
              "amount": "1830.12", "currency": "CAD",
              "account": {"institution": "Example Bank", "name": "Chequing"}}
         ]))
-        .await;
+        .await?;
+    Ok(())
 }
 
-fn external_ids(body: &serde_json::Value) -> Vec<String> {
+fn external_ids(body: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     body["records"]
         .as_array()
-        .unwrap()
+        .context("no records array")?
         .iter()
-        .map(|r| r["external_id"].as_str().unwrap().to_owned())
+        .map(|r| {
+            let id = r["external_id"]
+                .as_str()
+                .context("record without external_id")?;
+            Ok(id.to_owned())
+        })
         .collect()
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn records_list_filters_sorts_and_pages(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    ledger(&server).await;
+async fn records_list_filters_sorts_and_pages(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    ledger(&server).await?;
 
     let out = server
         .mc(&token)
@@ -89,44 +95,47 @@ async fn records_list_filters_sorts_and_pages(db: PgPool) {
             "--limit",
             "1",
         ])
-        .await;
+        .await?;
     out.assert_code(0);
-    let body = out.json();
-    assert_eq!(external_ids(&body), ["t2"]);
+    let body = out.json()?;
+    assert_eq!(external_ids(&body)?, ["t2"]);
     assert_eq!(body["limit"], 1);
 
     let out = server
         .mc(&token)
         .run(["records", "list", "--text", "grocer", "--offset", "0"])
-        .await;
-    assert_eq!(external_ids(&out.assert_code(0).json()), ["t1"]);
+        .await?;
+    assert_eq!(external_ids(&out.assert_code(0).json()?)?, ["t1"]);
 
     let out = server
         .mc(&token)
         .run(["records", "list", "--q", "fuel"])
-        .await;
-    assert_eq!(external_ids(&out.assert_code(0).json()), ["t2"]);
+        .await?;
+    assert_eq!(external_ids(&out.assert_code(0).json()?)?, ["t2"]);
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn records_list_by_document_and_account_id(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    let id = server.add("march.pdf", b"%PDF-1.4 march", json!({})).await;
-    ledger(&server).await;
+async fn records_list_by_document_and_account_id(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    let id = server
+        .add("march.pdf", b"%PDF-1.4 march", json!({}))
+        .await?;
+    ledger(&server).await?;
     server
         .add_records(json!([{"kind": "bill", "external_id": "power-03",
             "occurred_on": "2026-03-31", "amount": "61.20", "currency": "CAD",
             "document_id": id}]))
-        .await;
+        .await?;
 
     let out = server
         .mc(&token)
         .run(["records", "list", "--document", &id.to_string()])
-        .await;
-    assert_eq!(external_ids(&out.assert_code(0).json()), ["power-03"]);
+        .await?;
+    assert_eq!(external_ids(&out.assert_code(0).json()?)?, ["power-03"]);
 
-    let accounts = server.mc(&token).run(["accounts", "list"]).await.json();
+    let accounts = server.mc(&token).run(["accounts", "list"]).await?.json()?;
     let account = accounts["accounts"][0]["id"].to_string();
     let out = server
         .mc(&token)
@@ -138,12 +147,13 @@ async fn records_list_by_document_and_account_id(db: PgPool) {
             "--kind",
             "balance",
         ])
-        .await;
-    assert_eq!(external_ids(&out.assert_code(0).json()), ["b1"]);
+        .await?;
+    assert_eq!(external_ids(&out.assert_code(0).json()?)?, ["b1"]);
+    Ok(())
 }
 
 #[tokio::test]
-async fn records_list_rejects_bad_values_locally() {
+async fn records_list_rejects_bad_values_locally() -> anyhow::Result<()> {
     let home = tempfile::tempdir().unwrap();
     for args in [
         vec!["records", "list", "--kind", "salary"],
@@ -152,55 +162,63 @@ async fn records_list_rejects_bad_values_locally() {
         vec!["records", "list", "--limit", "501"],
         vec!["records", "list", "--from", "March"],
     ] {
-        common::Mc::new(home.path()).run(&args).await.assert_code(2);
+        test_support::mc::Mc::new(home.path())
+            .run(&args)
+            .await?
+            .assert_code(2);
     }
+    Ok(())
 }
 
 /// The values `mc` offers for `flag`, read from clap's error for a bad one.
-async fn offered(args: &[&str], flag: &str) -> Vec<String> {
-    let home = tempfile::tempdir().unwrap();
+async fn offered(args: &[&str], flag: &str) -> anyhow::Result<Vec<String>> {
+    let home = tempfile::tempdir()?;
     let mut args = args.to_vec();
     args.extend([flag, "not-a-value"]);
-    let out = common::Mc::new(home.path()).run(&args).await;
+    let out = test_support::mc::Mc::new(home.path()).run(&args).await?;
     out.assert_code(2);
     let list = out
         .stderr
         .split("[possible values: ")
         .nth(1)
         .and_then(|rest| rest.split(']').next())
-        .unwrap_or_else(|| panic!("no possible values: {}", out.stderr));
-    list.split(", ").map(str::to_owned).collect()
+        .with_context(|| format!("no possible values: {}", out.stderr))?;
+    Ok(list.split(", ").map(str::to_owned).collect())
 }
 
 /// The variants serde accepts for `T`, read from its error for a bad one.
-fn accepted<T: serde::de::DeserializeOwned + std::fmt::Debug>() -> Vec<String> {
-    let error = serde_json::from_value::<T>(json!("not-a-value")).unwrap_err();
+fn accepted<T: serde::de::DeserializeOwned + std::fmt::Debug>() -> anyhow::Result<Vec<String>> {
+    let Err(error) = serde_json::from_value::<T>(json!("not-a-value")) else {
+        anyhow::bail!("\"not-a-value\" was accepted");
+    };
     let message = error.to_string();
     let list = message
         .split("expected one of ")
         .nth(1)
-        .unwrap_or_else(|| panic!("{message}"));
-    list.split(", ")
+        .with_context(|| format!("no list of variants: {message}"))?;
+    Ok(list
+        .split(", ")
         .map(|v| v.trim().trim_matches('`').to_owned())
-        .collect()
+        .collect())
 }
 
 #[tokio::test]
-async fn records_list_offers_exactly_the_servers_kinds_and_sorts() {
+async fn records_list_offers_exactly_the_servers_kinds_and_sorts() -> anyhow::Result<()> {
     use mission_control::records::{KINDS, RecordSort};
 
-    assert_eq!(offered(&["records", "list"], "--kind").await, KINDS);
+    assert_eq!(offered(&["records", "list"], "--kind").await?, KINDS);
     assert_eq!(
-        offered(&["records", "list"], "--sort").await,
-        accepted::<RecordSort>()
+        offered(&["records", "list"], "--sort").await?,
+        accepted::<RecordSort>()?
     );
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn list_limits_match_the_servers(db: PgPool) {
+async fn list_limits_match_the_servers(db: PgPool) -> anyhow::Result<()> {
     use mission_control::listing::{DEFAULT_LIMIT, MAX_LIMIT};
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
 
     let max = MAX_LIMIT.to_string();
     let over = (MAX_LIMIT + 1).to_string();
@@ -209,36 +227,38 @@ async fn list_limits_match_the_servers(db: PgPool) {
         ["accounts", "list"],
         ["documents", "list"],
     ] {
-        let out = server.mc(&token).run(list).await;
-        assert_eq!(out.assert_code(0).json()["limit"], DEFAULT_LIMIT);
+        let out = server.mc(&token).run(list).await?;
+        assert_eq!(out.assert_code(0).json()?["limit"], DEFAULT_LIMIT);
         let out = server
             .mc(&token)
             .run([list[0], list[1], "--limit", &max])
-            .await;
-        assert_eq!(out.assert_code(0).json()["limit"], MAX_LIMIT);
+            .await?;
+        assert_eq!(out.assert_code(0).json()?["limit"], MAX_LIMIT);
         server
             .mc(&token)
             .run([list[0], list[1], "--limit", &over])
-            .await
+            .await?
             .assert_code(2);
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn documents_list_offers_exactly_the_servers_sorts() {
+async fn documents_list_offers_exactly_the_servers_sorts() -> anyhow::Result<()> {
     use mission_control::documents::DocumentSort;
 
     assert_eq!(
-        offered(&["documents", "list"], "--sort").await,
-        accepted::<DocumentSort>()
+        offered(&["documents", "list"], "--sort").await?,
+        accepted::<DocumentSort>()?
     );
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn report_spending_totals_money_out_per_counterparty(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    ledger(&server).await;
+async fn report_spending_totals_money_out_per_counterparty(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    ledger(&server).await?;
 
     let out = server
         .mc(&token)
@@ -252,20 +272,21 @@ async fn report_spending_totals_money_out_per_counterparty(db: PgPool) {
             "--limit",
             "1",
         ])
-        .await;
+        .await?;
 
-    let body = out.assert_code(0).json();
+    let body = out.assert_code(0).json()?;
     assert_eq!(body["from"], "2026-03-01");
     assert_eq!(body["counterparties"][0]["counterparty"], "Example Fuel");
     assert_eq!(body["counterparties"][0]["total"], "40.00");
     assert_eq!(body["totals"][0]["total"], "52.50");
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn report_monthly_sums_a_kind_per_month(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    ledger(&server).await;
+async fn report_monthly_sums_a_kind_per_month(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    ledger(&server).await?;
 
     let out = server
         .mc(&token)
@@ -279,40 +300,42 @@ async fn report_monthly_sums_a_kind_per_month(db: PgPool) {
             "--to",
             "2026-04-30",
         ])
-        .await;
+        .await?;
 
-    let body = out.assert_code(0).json();
+    let body = out.assert_code(0).json()?;
     assert_eq!(body["kind"], "transaction");
     assert_eq!(body["months"][0]["month"], "2026-03");
     assert_eq!(body["months"][0]["total"], "-52.50");
     assert_eq!(body["months"][1]["month"], "2026-04");
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn report_balances_as_of_a_date(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
-    ledger(&server).await;
+async fn report_balances_as_of_a_date(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    ledger(&server).await?;
 
     let out = server
         .mc(&token)
         .run(["report", "balances", "--as-of", "2026-04-01"])
-        .await;
-    let body = out.assert_code(0).json();
+        .await?;
+    let body = out.assert_code(0).json()?;
     assert_eq!(body["as_of"], "2026-04-01");
     assert_eq!(body["balances"][0]["amount"], "1830.12");
 
     let out = server
         .mc(&token)
         .run(["report", "balances", "--as-of", "2026-03-30"])
-        .await;
-    assert_eq!(out.assert_code(0).json()["balances"], json!([]));
+        .await?;
+    assert_eq!(out.assert_code(0).json()?["balances"], json!([]));
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn server_rejections_are_invalid_request_errors(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+async fn server_rejections_are_invalid_request_errors(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
 
     let out = server
         .mc(&token)
@@ -324,11 +347,12 @@ async fn server_rejections_are_invalid_request_errors(db: PgPool) {
             "--to",
             "2026-03-01",
         ])
-        .await;
+        .await?;
 
     out.assert_code(7);
     assert!(out.stderr.contains("invalid_request"), "{}", out.stderr);
     assert!(out.stderr.contains("after"), "{}", out.stderr);
+    Ok(())
 }
 
 fn batch() -> serde_json::Value {
@@ -339,17 +363,17 @@ fn batch() -> serde_json::Value {
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn records_add_reads_a_file_or_stdin(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+async fn records_add_reads_a_file_or_stdin(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
     let file = server.home.path().join("batch.json");
     std::fs::write(&file, batch().to_string()).unwrap();
 
     let out = server
         .mc(&token)
         .run(["records", "add", file.to_str().unwrap()])
-        .await;
-    let body = out.assert_code(0).json();
+        .await?;
+    let body = out.assert_code(0).json()?;
     assert_eq!(body["records"][0]["external_id"], "t9");
     assert_eq!(body["records"][0]["status"], "inserted");
     assert_eq!(body["records"][0]["source"], "example-bot");
@@ -359,41 +383,42 @@ async fn records_add_reads_a_file_or_stdin(db: PgPool) {
         .mc(&token)
         .stdin(batch().to_string())
         .run(["records", "add", "-"])
-        .await;
+        .await?;
     assert_eq!(
-        out.assert_code(0).json()["records"][0]["status"],
+        out.assert_code(0).json()?["records"][0]["status"],
         "unchanged"
     );
     let out = server
         .mc(&token)
         .stdin(batch()["records"].to_string())
         .run(["records", "add"])
-        .await;
+        .await?;
     assert_eq!(
-        out.assert_code(0).json()["records"][0]["status"],
+        out.assert_code(0).json()?["records"][0]["status"],
         "unchanged"
     );
+    Ok(())
 }
 
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
-async fn records_add_errors(db: PgPool) {
-    let server = Server::start(db).await;
-    let token = server.admin().await;
+async fn records_add_errors(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
     let reader = server
         .token("reader-bot", &[mission_control::tokens::Scope::Read])
-        .await;
+        .await?;
 
     // Malformed JSON and a missing file: local usage errors.
     server
         .mc(&token)
         .stdin("{not json")
         .run(["records", "add"])
-        .await
+        .await?
         .assert_code(2);
     server
         .mc(&token)
         .run(["records", "add", "missing.json"])
-        .await
+        .await?
         .assert_code(2);
 
     let out = server
@@ -402,7 +427,7 @@ async fn records_add_errors(db: PgPool) {
             r#"{"records": [{"kind": "salary", "external_id": "x", "occurred_on": "2026-03-01"}]}"#,
         )
         .run(["records", "add"])
-        .await;
+        .await?;
     out.assert_code(7);
     assert!(out.stderr.contains("records[0]"), "{}", out.stderr);
 
@@ -410,6 +435,7 @@ async fn records_add_errors(db: PgPool) {
         .mc(&reader)
         .stdin(batch().to_string())
         .run(["records", "add"])
-        .await
+        .await?
         .assert_code(5);
+    Ok(())
 }

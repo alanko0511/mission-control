@@ -1,0 +1,24 @@
+[package]
+name = "test-support"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Shared helpers for the mission-control and mc integration tests"
+license = "MIT"
+publish = false
+
+# A dev-dependency of the server and of crates/mc, never part of a release
+# build. As a library its pub helpers are never dead code, whichever subset
+# a test file uses. Helpers return Result; only test functions unwrap.
+[dependencies]
+mission-control = { path = "../.." }
+anyhow = "1"
+axum = "0.8"
+http-body-util = "0.1"
+# Only for the `Ocr` trait's image type (no codecs needed).
+image = { version = "0.25.10", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "process", "rt"] }
+tower = { version = "0.5", features = ["util"] }

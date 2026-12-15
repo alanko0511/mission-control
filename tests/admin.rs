@@ -1,30 +1,24 @@
 //! Admin-only document maintenance (host CLI `delete-document`), against a
 //! real Postgres, a temp originals store and the in-memory index.
 
-mod common;
-
-use std::sync::Arc;
-
-use common::Harness;
 use mission_control::admin::{self, DeleteError};
 use mission_control::documents;
-use mission_control::extract::LocalExtractor;
-use mission_control::extract::ocr::{Ocr, OcrError};
 use mission_control::ingest::{Metadata, ReextractError, Upload};
 use mission_control::search::{self, MemoryIndex};
 use sqlx::PgPool;
+use test_support::Harness;
 
-fn upload(filename: &str, bytes: &[u8]) -> Upload {
-    Upload {
+fn upload(filename: &str, bytes: &[u8]) -> anyhow::Result<Upload> {
+    Ok(Upload {
         filename: filename.into(),
         bytes: bytes.to_vec(),
-        description: Some(
-            mission_control::description::Description::parse("A test document.").unwrap(),
-        ),
+        description: Some(mission_control::description::Description::parse(
+            "A test document.",
+        )?),
         metadata: Metadata::default(),
         source: "test-bot".into(),
         extra: serde_json::Map::new(),
-    }
+    })
 }
 
 async fn delete(
@@ -44,27 +38,27 @@ async fn delete(
 }
 
 #[sqlx::test]
-async fn deleting_an_unknown_id_is_a_clear_error(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn deleting_an_unknown_id_is_a_clear_error(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let err = delete(&harness, &db, 4242, false).await.unwrap_err();
     assert!(matches!(err, DeleteError::NotFound(4242)), "{err:?}");
     assert_eq!(err.to_string(), "no document with id 4242");
+    Ok(())
 }
 
-async fn ingest(harness: &Harness, name: &str, bytes: &[u8]) -> i64 {
-    harness
+async fn ingest(harness: &Harness, name: &str, bytes: &[u8]) -> anyhow::Result<i64> {
+    Ok(harness
         .ingestor
-        .ingest(upload(name, bytes))
-        .await
-        .unwrap()
-        .document_id
+        .ingest(upload(name, bytes)?)
+        .await?
+        .document_id)
 }
 
 #[sqlx::test]
-async fn delete_removes_the_row_and_keeps_ingestion_history(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
-    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await;
+async fn delete_removes_the_row_and_keeps_ingestion_history(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
+    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await?;
 
     let deleted = delete(&harness, &db, id, false).await.unwrap();
     assert_eq!(deleted.id, id);
@@ -87,25 +81,27 @@ async fn delete_removes_the_row_and_keeps_ingestion_history(db: PgPool) {
 
     let again = delete(&harness, &db, id, false).await.unwrap_err();
     assert_eq!(again.to_string(), format!("no document with id {id}"));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn delete_removes_the_search_entry(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
-    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await;
+async fn delete_removes_the_search_entry(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
+    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await?;
 
     let deleted = delete(&harness, &db, id, false).await.unwrap();
     assert!(deleted.problems.is_empty(), "{:?}", deleted.problems);
 
     let indexed: Vec<i64> = harness.index.documents().iter().map(|d| d.id).collect();
     assert_eq!(indexed, [other]);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn an_index_failure_is_reported_after_the_row_is_gone(db: PgPool) {
-    let harness = Harness::new(&db, common::ok_extractor(), MemoryIndex::failing());
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
+async fn an_index_failure_is_reported_after_the_row_is_gone(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::new(&db, test_support::ok_extractor(), MemoryIndex::failing())?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
 
     let deleted = delete(&harness, &db, id, false).await.unwrap();
     assert!(documents::get(&db, id).await.unwrap().is_none());
@@ -115,12 +111,13 @@ async fn an_index_failure_is_reported_after_the_row_is_gone(db: PgPool) {
         "{:?}",
         deleted.problems
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn delete_removes_the_original_file(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
+async fn delete_removes_the_original_file(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
     let doc = documents::get(&db, id).await.unwrap().unwrap();
     let path = harness.ingestor.store().path(&doc.file_ref).unwrap();
     assert!(path.is_file());
@@ -128,12 +125,13 @@ async fn delete_removes_the_original_file(db: PgPool) {
     let deleted = delete(&harness, &db, id, false).await.unwrap();
     assert!(!path.exists(), "the original is removed");
     assert_eq!(deleted.original, admin::OriginalFile::Removed);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn an_already_missing_original_is_fine(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
+async fn an_already_missing_original_is_fine(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
     let doc = documents::get(&db, id).await.unwrap().unwrap();
     std::fs::remove_file(harness.ingestor.store().path(&doc.file_ref).unwrap()).unwrap();
 
@@ -141,11 +139,12 @@ async fn an_already_missing_original_is_fine(db: PgPool) {
     assert_eq!(deleted.original, admin::OriginalFile::AlreadyMissing);
     assert!(deleted.problems.is_empty(), "{:?}", deleted.problems);
     assert!(documents::get(&db, id).await.unwrap().is_none());
+    Ok(())
 }
 
 #[sqlx::test]
-async fn a_file_ref_escaping_the_store_is_never_followed(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn a_file_ref_escaping_the_store_is_never_followed(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let outside =
         tempfile::NamedTempFile::new_in(harness.originals.path().parent().unwrap()).unwrap();
     let name = outside.path().file_name().unwrap().to_str().unwrap();
@@ -172,26 +171,26 @@ async fn a_file_ref_escaping_the_store_is_never_followed(db: PgPool) {
         "{:?}",
         deleted.problems
     );
+    Ok(())
 }
 
-async fn link_record(db: &PgPool, document_id: i64, external_id: &str) -> i64 {
-    sqlx::query_scalar(
+async fn link_record(db: &PgPool, document_id: i64, external_id: &str) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
         "INSERT INTO records (kind, source, external_id, occurred_on, document_id)
          VALUES ('bill', 'test-bot', $1, '2026-01-31', $2) RETURNING id",
     )
     .bind(external_id)
     .bind(document_id)
     .fetch_one(db)
-    .await
-    .unwrap()
+    .await?)
 }
 
 #[sqlx::test]
-async fn linked_records_block_the_delete_without_force(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
-    link_record(&db, id, "bill-1").await;
-    link_record(&db, id, "bill-2").await;
+async fn linked_records_block_the_delete_without_force(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
+    link_record(&db, id, "bill-1").await?;
+    link_record(&db, id, "bill-2").await?;
 
     let err = delete(&harness, &db, id, false).await.unwrap_err();
     assert!(
@@ -212,15 +211,16 @@ async fn linked_records_block_the_delete_without_force(db: PgPool) {
         .unwrap();
     assert!(path.is_file());
     assert_eq!(harness.index.documents().len(), 1);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn force_deletes_and_unlinks_the_records(db: PgPool) {
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
-    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await;
-    let linked = link_record(&db, id, "bill-1").await;
-    let unrelated = link_record(&db, other, "bill-2").await;
+async fn force_deletes_and_unlinks_the_records(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
+    let other = ingest(&harness, "other.pdf", b"%PDF-1.4 other").await?;
+    let linked = link_record(&db, id, "bill-1").await?;
+    let unrelated = link_record(&db, other, "bill-2").await?;
     search::index_records(&db, harness.index.as_ref(), &[linked, unrelated])
         .await
         .unwrap();
@@ -243,18 +243,19 @@ async fn force_deletes_and_unlinks_the_records(db: PgPool) {
         .map(|r| (r.id, r.document_id))
         .collect();
     assert_eq!(indexed, rows, "the records index follows");
+    Ok(())
 }
 
 /// Deleting (and re-extracting) is for the operator on the host only: no
 /// HTTP route, UI route or bot token can do it.
 #[sqlx::test]
-async fn no_http_route_deletes_documents(db: PgPool) {
+async fn no_http_route_deletes_documents(db: PgPool) -> anyhow::Result<()> {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode, header};
     use tower::ServiceExt;
 
-    let harness = Harness::basic(&db);
-    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await;
+    let harness = Harness::basic(&db)?;
+    let id = ingest(&harness, "bill.pdf", b"%PDF-1.4 bill").await?;
     let token = mission_control::tokens::create(
         &db,
         "writer",
@@ -299,16 +300,18 @@ async fn no_http_route_deletes_documents(db: PgPool) {
         );
     }
     assert!(documents::get(&db, id).await.unwrap().is_some());
+    Ok(())
 }
 
 // --- reextract -------------------------------------------------------------
 
 #[sqlx::test]
-async fn reextracting_an_unknown_id_is_a_clear_error(db: PgPool) {
-    let harness = Harness::basic(&db);
+async fn reextracting_an_unknown_id_is_a_clear_error(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
     let err = harness.ingestor.reextract(4242).await.unwrap_err();
     assert!(matches!(err, ReextractError::NotFound(4242)), "{err:?}");
     assert_eq!(err.to_string(), "no document with id 4242");
+    Ok(())
 }
 
 const EML: &str = "From: Example Utility <billing@example.com>\r\n\
@@ -319,19 +322,13 @@ const EML: &str = "From: Example Utility <billing@example.com>\r\n\
     Amount due: 61.20\r\n";
 
 /// A harness with the real extractor (no OCR models).
-fn real_extraction(db: &PgPool, index: MemoryIndex) -> Harness {
-    struct NoOcr;
-    impl Ocr for NoOcr {
-        fn recognize(&self, _: image::RgbImage) -> Result<String, OcrError> {
-            Err(OcrError::NotConfigured)
-        }
-    }
-    Harness::new(db, Arc::new(LocalExtractor::new(NoOcr)), index)
+fn real_extraction(db: &PgPool, index: MemoryIndex) -> anyhow::Result<Harness> {
+    Harness::new(db, test_support::local_extractor(), index)
 }
 
 /// Ingest `EML` with metadata, then make it look like it was stored before
 /// email support: unknown type, unsupported, no text.
-async fn legacy_email(harness: &Harness, db: &PgPool) -> i64 {
+async fn legacy_email(harness: &Harness, db: &PgPool) -> anyhow::Result<i64> {
     let id = harness
         .ingestor
         .ingest(Upload {
@@ -341,10 +338,9 @@ async fn legacy_email(harness: &Harness, db: &PgPool) -> i64 {
                 tags: vec!["bills".into()],
                 ..Metadata::default()
             },
-            ..upload("bill.eml", EML.as_bytes())
+            ..upload("bill.eml", EML.as_bytes())?
         })
-        .await
-        .unwrap()
+        .await?
         .document_id;
     sqlx::query(
         "UPDATE documents SET mime = 'application/octet-stream', markdown = NULL,
@@ -354,15 +350,14 @@ async fn legacy_email(harness: &Harness, db: &PgPool) -> i64 {
     )
     .bind(id)
     .execute(db)
-    .await
-    .unwrap();
-    id
+    .await?;
+    Ok(id)
 }
 
 #[sqlx::test]
-async fn reextract_redetects_the_type_and_keeps_the_metadata(db: PgPool) {
-    let harness = real_extraction(&db, MemoryIndex::default());
-    let id = legacy_email(&harness, &db).await;
+async fn reextract_redetects_the_type_and_keeps_the_metadata(db: PgPool) -> anyhow::Result<()> {
+    let harness = real_extraction(&db, MemoryIndex::default())?;
+    let id = legacy_email(&harness, &db).await?;
 
     let done = harness.ingestor.reextract(id).await.unwrap();
     assert_eq!(done.mime, "message/rfc822");
@@ -390,12 +385,13 @@ async fn reextract_redetects_the_type_and_keeps_the_metadata(db: PgPool) {
     let indexed = harness.index.documents();
     assert_eq!(indexed[0].mime, "message/rfc822");
     assert!(indexed[0].markdown.as_deref().unwrap().contains("61.20"));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn reextract_without_the_original_is_a_clear_error(db: PgPool) {
-    let harness = real_extraction(&db, MemoryIndex::default());
-    let id = legacy_email(&harness, &db).await;
+async fn reextract_without_the_original_is_a_clear_error(db: PgPool) -> anyhow::Result<()> {
+    let harness = real_extraction(&db, MemoryIndex::default())?;
+    let id = legacy_email(&harness, &db).await?;
     let doc = documents::get(&db, id).await.unwrap().unwrap();
     std::fs::remove_file(harness.ingestor.store().path(&doc.file_ref).unwrap()).unwrap();
 
@@ -413,22 +409,26 @@ async fn reextract_without_the_original_is_a_clear_error(db: PgPool) {
     );
     let unchanged = documents::get(&db, id).await.unwrap().unwrap();
     assert_eq!(unchanged.extraction_status, "unsupported");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn reextract_reports_an_index_failure(db: PgPool) {
-    let harness = real_extraction(&db, MemoryIndex::failing());
-    let id = legacy_email(&harness, &db).await;
+async fn reextract_reports_an_index_failure(db: PgPool) -> anyhow::Result<()> {
+    let harness = real_extraction(&db, MemoryIndex::failing())?;
+    let id = legacy_email(&harness, &db).await?;
 
     let done = harness.ingestor.reextract(id).await.unwrap();
     assert!(done.index_problem.is_some());
     let doc = documents::get(&db, id).await.unwrap().unwrap();
     assert_eq!(doc.extraction_method, "email", "Postgres is updated anyway");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn reextract_keeps_the_description_in_postgres_and_the_index(db: PgPool) {
-    let harness = real_extraction(&db, MemoryIndex::default());
+async fn reextract_keeps_the_description_in_postgres_and_the_index(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let harness = real_extraction(&db, MemoryIndex::default())?;
     let id = harness
         .ingestor
         .ingest(Upload {
@@ -438,7 +438,7 @@ async fn reextract_keeps_the_description_in_postgres_and_the_index(db: PgPool) {
                 )
                 .unwrap(),
             ),
-            ..upload("bill.eml", EML.as_bytes())
+            ..upload("bill.eml", EML.as_bytes())?
         })
         .await
         .unwrap()
@@ -457,4 +457,5 @@ async fn reextract_keeps_the_description_in_postgres_and_the_index(db: PgPool) {
         indexed[0].description.as_deref(),
         Some("March utility bill sent by email.")
     );
+    Ok(())
 }

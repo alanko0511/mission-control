@@ -69,7 +69,7 @@ pub fn for_each_page<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract::test_pdf;
+    use test_support::pdf as test_pdf;
 
     #[test]
     fn renders_each_page_on_white() {

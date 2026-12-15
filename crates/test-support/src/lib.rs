@@ -1,20 +1,33 @@
-//! Shared helpers for the integration tests.
-
-#![allow(dead_code)]
+//! Shared helpers for the integration tests of the server (`tests/`) and of
+//! the `mc` client (`crates/mc/tests/`), and the PDF builder the server's
+//! unit tests use.
+//!
+//! - this module: fake extractors, an ingestor [`Harness`], multipart bodies;
+//! - [`api`]: a client for the router in-process, with `/api/v1` replies;
+//! - [`mc`]: a real server on a local port and a runner for the `mc` binary;
+//! - [`pdf`]: tiny PDFs built in memory.
+//!
+//! Helpers return [`anyhow::Result`] instead of panicking; test functions
+//! propagate with `?` (or unwrap, which clippy allows in tests).
 
 pub mod api;
+pub mod mc;
 pub mod pdf;
 
 use std::sync::Arc;
 
+use anyhow::Context;
+use mission_control::description::Description;
 use mission_control::extract::ocr::{Ocr, OcrError};
 use mission_control::extract::{
     ExtractError, Extracted, Extractor, FileKind, LocalExtractor, Method,
 };
 use mission_control::http::AppState;
-use mission_control::ingest::Ingestor;
+use mission_control::ingest::{Ingestor, Metadata, Upload};
 use mission_control::originals::OriginalsStore;
+use mission_control::records::{self, NewRecord};
 use mission_control::search::{MemoryIndex, SearchIndex};
+use serde_json::Value;
 use sqlx::PgPool;
 use tempfile::TempDir;
 
@@ -62,8 +75,12 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub fn new(db: &PgPool, extractor: Arc<dyn Extractor>, index: MemoryIndex) -> Self {
-        let originals = tempfile::tempdir().unwrap();
+    pub fn new(
+        db: &PgPool,
+        extractor: Arc<dyn Extractor>,
+        index: MemoryIndex,
+    ) -> anyhow::Result<Self> {
+        let originals = tempfile::tempdir().context("create the originals temp dir")?;
         let index = Arc::new(index);
         let ingestor = Arc::new(Ingestor::new(
             db.clone(),
@@ -71,14 +88,14 @@ impl Harness {
             extractor,
             index.clone() as Arc<dyn SearchIndex>,
         ));
-        Self {
+        Ok(Self {
             ingestor,
             index,
             originals,
-        }
+        })
     }
 
-    pub fn basic(db: &PgPool) -> Self {
+    pub fn basic(db: &PgPool) -> anyhow::Result<Self> {
         Self::new(db, ok_extractor(), MemoryIndex::default())
     }
 
@@ -91,6 +108,32 @@ impl Harness {
             public_base_url: "https://records.example.com".into(),
             ui_basic_auth: None,
         }
+    }
+
+    /// Ingest `bytes` as `filename` with [`DESCRIPTION`] from `test-bot`;
+    /// returns the document id.
+    pub async fn add(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        metadata: Metadata,
+    ) -> anyhow::Result<i64> {
+        let upload = Upload {
+            filename: filename.into(),
+            bytes: bytes.to_vec(),
+            description: Some(Description::parse(DESCRIPTION)?),
+            metadata,
+            source: "test-bot".into(),
+            extra: serde_json::Map::new(),
+        };
+        Ok(self.ingestor.ingest(upload).await?.document_id)
+    }
+
+    /// Upsert `records` (a JSON array of new records) from `test-bot`.
+    pub async fn add_records(&self, db: &PgPool, records: Value) -> anyhow::Result<()> {
+        let records: Vec<NewRecord> = serde_json::from_value(records)?;
+        records::upsert(db, self.index.as_ref(), "test-bot", records).await?;
+        Ok(())
     }
 }
 

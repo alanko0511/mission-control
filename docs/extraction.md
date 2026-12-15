@@ -52,7 +52,7 @@ bytes + filename ──► FileKind::detect (magic bytes, then extension)
 - **Detection order** (`FileKind::detect`): image magic bytes, then
   anydoc's magic bytes (PDF, office formats, RTF, ...), then email, then
   anydoc's extension list (CSV, ...). So a PDF named `x.eml` stays a PDF.
-- Tests: `tests/common/pdf.rs` builds tiny PDFs in code (a Helvetica text
+- Tests: `crates/test-support/src/pdf.rs` builds tiny PDFs in code (a Helvetica text
   page, a vector box, an image-only "scan"), so no real documents are
   committed. anydoc runs for real in unit tests and in
   `tests/ingest.rs::anydoc_end_to_end`; OCR is faked.

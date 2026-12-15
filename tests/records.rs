@@ -6,11 +6,11 @@ use mission_control::search::MemoryIndex;
 use serde_json::json;
 use sqlx::PgPool;
 
-fn record(value: serde_json::Value) -> NewRecord {
-    serde_json::from_value(value).unwrap()
+fn record(value: serde_json::Value) -> anyhow::Result<NewRecord> {
+    Ok(serde_json::from_value(value)?)
 }
 
-fn coffee() -> NewRecord {
+fn coffee() -> anyhow::Result<NewRecord> {
     record(json!({
         "kind": "transaction",
         "external_id": "tx-1",
@@ -23,10 +23,10 @@ fn coffee() -> NewRecord {
 }
 
 #[sqlx::test]
-async fn new_records_are_inserted_and_indexed(db: PgPool) {
+async fn new_records_are_inserted_and_indexed(db: PgPool) -> anyhow::Result<()> {
     let index = MemoryIndex::default();
 
-    let saved = records::upsert(&db, &index, "bank-bot", vec![coffee()])
+    let saved = records::upsert(&db, &index, "bank-bot", vec![coffee()?])
         .await
         .unwrap();
 
@@ -45,22 +45,23 @@ async fn new_records_are_inserted_and_indexed(db: PgPool) {
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].counterparty.as_deref(), Some("Example Cafe"));
     assert_eq!(indexed[0].amount, Some(-4.5));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn resending_is_idempotent_and_changes_update_in_place(db: PgPool) {
+async fn resending_is_idempotent_and_changes_update_in_place(db: PgPool) -> anyhow::Result<()> {
     let index = MemoryIndex::default();
-    let first = records::upsert(&db, &index, "bank-bot", vec![coffee()])
+    let first = records::upsert(&db, &index, "bank-bot", vec![coffee()?])
         .await
         .unwrap();
 
-    let again = records::upsert(&db, &index, "bank-bot", vec![coffee()])
+    let again = records::upsert(&db, &index, "bank-bot", vec![coffee()?])
         .await
         .unwrap();
     assert_eq!(again[0].status, Status::Unchanged);
     assert_eq!(again[0].id, first[0].id);
 
-    let mut corrected = coffee();
+    let mut corrected = coffee()?;
     corrected.description = Some("coffee and a muffin".into());
     let updated = records::upsert(&db, &index, "bank-bot", vec![corrected])
         .await
@@ -69,7 +70,7 @@ async fn resending_is_idempotent_and_changes_update_in_place(db: PgPool) {
     assert_eq!(updated[0].id, first[0].id);
 
     // The same external_id from another source is another record.
-    let other = records::upsert(&db, &index, "card-bot", vec![coffee()])
+    let other = records::upsert(&db, &index, "card-bot", vec![coffee()?])
         .await
         .unwrap();
     assert_eq!(other[0].status, Status::Inserted);
@@ -86,10 +87,11 @@ async fn resending_is_idempotent_and_changes_update_in_place(db: PgPool) {
         indexed[0].description.as_deref(),
         Some("coffee and a muffin")
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn an_invalid_record_rejects_the_whole_batch(db: PgPool) {
+async fn an_invalid_record_rejects_the_whole_batch(db: PgPool) -> anyhow::Result<()> {
     let index = MemoryIndex::default();
     let cases = [
         (json!({"kind": "gift"}), "kind"),
@@ -111,7 +113,7 @@ async fn an_invalid_record_rejects_the_whole_batch(db: PgPool) {
         for (key, value) in patch.as_object().unwrap() {
             bad[key] = value.clone();
         }
-        let result = records::upsert(&db, &index, "bot", vec![coffee(), record(bad)]).await;
+        let result = records::upsert(&db, &index, "bot", vec![coffee()?, record(bad)?]).await;
         match result {
             Err(records::RecordsError::Invalid(message)) => {
                 assert!(message.starts_with("records[1]"), "{message}");
@@ -126,10 +128,11 @@ async fn an_invalid_record_rejects_the_whole_batch(db: PgPool) {
         .unwrap();
     assert_eq!(count, 0, "nothing from a rejected batch is stored");
     assert!(index.records().is_empty());
+    Ok(())
 }
 
 #[sqlx::test]
-async fn records_link_accounts_documents_and_carry_data(db: PgPool) {
+async fn records_link_accounts_documents_and_carry_data(db: PgPool) -> anyhow::Result<()> {
     let index = MemoryIndex::default();
     let document_id: i64 = sqlx::query_scalar(
         "INSERT INTO documents (sha256, file_ref, mime, original_filename, size_bytes)
@@ -149,7 +152,7 @@ async fn records_link_accounts_documents_and_carry_data(db: PgPool) {
         }))
     };
 
-    let saved = records::upsert(&db, &index, "home-bot", vec![bill("b-1"), bill("b-2")])
+    let saved = records::upsert(&db, &index, "home-bot", vec![bill("b-1")?, bill("b-2")?])
         .await
         .unwrap();
     assert_eq!(saved.len(), 2);
@@ -166,9 +169,9 @@ async fn records_link_accounts_documents_and_carry_data(db: PgPool) {
     assert_eq!(indexed[0].period_end.as_deref(), Some("2026-02-28"));
 
     // An unknown document rolls the whole batch back.
-    let mut dangling = bill("b-3");
+    let mut dangling = bill("b-3")?;
     dangling.document_id = Some(999_999);
-    let result = records::upsert(&db, &index, "home-bot", vec![bill("b-4"), dangling]).await;
+    let result = records::upsert(&db, &index, "home-bot", vec![bill("b-4")?, dangling]).await;
     match result {
         Err(records::RecordsError::Invalid(message)) => {
             assert!(message.contains("document 999999"), "{message}")
@@ -180,18 +183,19 @@ async fn records_link_accounts_documents_and_carry_data(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(count, 2);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn batches_are_capped(db: PgPool) {
+async fn batches_are_capped(db: PgPool) -> anyhow::Result<()> {
     let index = MemoryIndex::default();
     let too_many: Vec<NewRecord> = (0..=records::MAX_BATCH)
         .map(|i| {
-            let mut record = coffee();
+            let mut record = coffee()?;
             record.external_id = format!("tx-{i}");
-            record
+            Ok(record)
         })
-        .collect();
+        .collect::<anyhow::Result<_>>()?;
     let result = records::upsert(&db, &index, "bot", too_many).await;
     assert!(
         matches!(&result, Err(records::RecordsError::Invalid(m)) if m.contains("at most")),
@@ -201,4 +205,5 @@ async fn batches_are_capped(db: PgPool) {
         .await
         .unwrap();
     assert!(empty.is_empty());
+    Ok(())
 }

@@ -1,14 +1,12 @@
 //! The browsing web UI through the router (tower `oneshot`), against
 //! Postgres with a fake extractor and the in-memory search index.
 
-mod common;
-
+use anyhow::Context;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::NaiveDate;
 use std::sync::Arc;
 
-use common::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::description::Description;
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
@@ -18,6 +16,7 @@ use mission_control::search::MemoryIndex;
 use mission_control::tokens::{self, Scope};
 use mission_control::ui::auth::BasicCredentials;
 use sqlx::PgPool;
+use test_support::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use tower::ServiceExt;
 
 const MAX_UPLOAD: usize = 4096;
@@ -47,30 +46,30 @@ impl Extractor for MarkdownExtractor {
 }
 
 impl Ui {
-    fn new(db: PgPool) -> Self {
-        let harness = Harness::basic(&db);
-        Self {
+    fn new(db: PgPool) -> anyhow::Result<Self> {
+        let harness = Harness::basic(&db)?;
+        Ok(Self {
             db,
             harness,
             basic_auth: None,
-        }
+        })
     }
 
-    fn with_basic_auth(db: PgPool, user: &str, password: &str) -> Self {
-        Self {
+    fn with_basic_auth(db: PgPool, user: &str, password: &str) -> anyhow::Result<Self> {
+        Ok(Self {
             basic_auth: Some(BasicCredentials::new(user, password)),
-            ..Self::new(db)
-        }
+            ..Self::new(db)?
+        })
     }
 
-    fn extracting(db: PgPool, markdown: &'static str) -> Self {
+    fn extracting(db: PgPool, markdown: &'static str) -> anyhow::Result<Self> {
         let extractor = Arc::new(MarkdownExtractor(markdown));
-        let harness = Harness::new(&db, extractor, MemoryIndex::default());
-        Self {
+        let harness = Harness::new(&db, extractor, MemoryIndex::default())?;
+        Ok(Self {
             db,
             harness,
             basic_auth: None,
-        }
+        })
     }
 
     fn state(&self) -> AppState {
@@ -80,20 +79,20 @@ impl Ui {
         }
     }
 
-    async fn send(&self, request: Request<Body>) -> Page {
-        let response = router(self.state()).oneshot(request).await.unwrap();
+    async fn send(&self, request: Request<Body>) -> anyhow::Result<Page> {
+        let response = router(self.state()).oneshot(request).await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        Page {
+        let body = response.into_body().collect().await?.to_bytes();
+        Ok(Page {
             status,
             headers,
             body: String::from_utf8_lossy(&body).into_owned(),
-        }
+        })
     }
 
     /// `POST /upload` with a multipart body and extra headers.
-    async fn upload(&self, body: Vec<u8>, headers: &[(&str, &str)]) -> Page {
+    async fn upload(&self, body: Vec<u8>, headers: &[(&str, &str)]) -> anyhow::Result<Page> {
         let mut request = Request::post("/upload").header(
             header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={BOUNDARY}"),
@@ -101,16 +100,15 @@ impl Ui {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        self.send(request.body(Body::from(body)).unwrap()).await
+        self.send(request.body(Body::from(body))?).await
     }
 
-    async fn get(&self, path: &str) -> Page {
-        self.send(Request::get(path).body(Body::empty()).unwrap())
-            .await
+    async fn get(&self, path: &str) -> anyhow::Result<Page> {
+        self.send(Request::get(path).body(Body::empty())?).await
     }
 
     /// Ingest `bytes` as `filename` with `metadata`; returns the document id.
-    async fn add(&self, filename: &str, bytes: &[u8], metadata: Metadata) -> i64 {
+    async fn add(&self, filename: &str, bytes: &[u8], metadata: Metadata) -> anyhow::Result<i64> {
         self.add_described(filename, bytes, Some(DESCRIPTION), metadata)
             .await
     }
@@ -122,20 +120,16 @@ impl Ui {
         bytes: &[u8],
         description: Option<&str>,
         metadata: Metadata,
-    ) -> i64 {
-        self.harness
-            .ingestor
-            .ingest(Upload {
-                filename: filename.into(),
-                bytes: bytes.to_vec(),
-                description: description.map(|d| Description::parse(d).unwrap()),
-                metadata,
-                source: "test-bot".into(),
-                extra: serde_json::Map::new(),
-            })
-            .await
-            .unwrap()
-            .document_id
+    ) -> anyhow::Result<i64> {
+        let upload = Upload {
+            filename: filename.into(),
+            bytes: bytes.to_vec(),
+            description: description.map(Description::parse).transpose()?,
+            metadata,
+            source: "test-bot".into(),
+            extra: serde_json::Map::new(),
+        };
+        Ok(self.harness.ingestor.ingest(upload).await?.document_id)
     }
 }
 
@@ -176,11 +170,11 @@ fn bill() -> Metadata {
 }
 
 #[sqlx::test]
-async fn document_page_shows_metadata_and_extracted_text(db: PgPool) {
-    let ui = Ui::new(db);
-    let id = ui.add("hydro.pdf", b"%PDF-1.4 hydro", bill()).await;
+async fn document_page_shows_metadata_and_extracted_text(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let id = ui.add("hydro.pdf", b"%PDF-1.4 hydro", bill()).await?;
 
-    let page = ui.get(&format!("/documents/{id}")).await;
+    let page = ui.get(&format!("/documents/{id}")).await?;
 
     assert_eq!(page.status, StatusCode::OK);
     assert!(
@@ -207,17 +201,18 @@ async fn document_page_shows_metadata_and_extracted_text(db: PgPool) {
             page.body
         );
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn document_page_escapes_html_in_markdown_and_metadata(db: PgPool) {
+async fn document_page_escapes_html_in_markdown_and_metadata(db: PgPool) -> anyhow::Result<()> {
     let markdown = "# Statement\n\n\
         <script>alert('md')</script>\n\n\
         Inline <img src=\"x\" onerror=\"alert('img')\"> html.\n\n\
         [click](javascript:alert('link')) and [site](https://example.com/a)\n\n\
         ![tracker](https://tracker.example.com/pixel.png)\n\n\
         <div hx-get=\"/upload\" hx-trigger=\"load\">htmx</div>\n";
-    let ui = Ui::extracting(db, markdown);
+    let ui = Ui::extracting(db, markdown)?;
     let metadata = Metadata {
         title: Some("<script>alert('title')</script>".into()),
         correspondent: Some("\"><img src=x onerror=alert('meta')>".into()),
@@ -226,9 +221,9 @@ async fn document_page_escapes_html_in_markdown_and_metadata(db: PgPool) {
     };
     let id = ui
         .add("<svg onload=alert(1)>.pdf", b"%PDF-1.4 xss", metadata)
-        .await;
+        .await?;
 
-    let page = ui.get(&format!("/documents/{id}")).await;
+    let page = ui.get(&format!("/documents/{id}")).await?;
 
     assert_eq!(page.status, StatusCode::OK);
     for injected in [
@@ -265,101 +260,110 @@ async fn document_page_escapes_html_in_markdown_and_metadata(db: PgPool) {
         page.body
             .contains(r#"<a href="https://example.com/a">site</a>"#)
     );
+    Ok(())
 }
 
 impl Page {
-    fn header(&self, name: header::HeaderName) -> &str {
-        self.headers
+    fn header(&self, name: header::HeaderName) -> anyhow::Result<&str> {
+        let value = self
+            .headers
             .get(&name)
-            .unwrap_or_else(|| panic!("no {name} header"))
-            .to_str()
-            .unwrap()
+            .with_context(|| format!("no {name} header"))?;
+        Ok(value.to_str()?)
     }
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR fake image";
 
 #[sqlx::test]
-async fn pdfs_and_images_are_shown_inline_from_the_file_route(db: PgPool) {
-    let ui = Ui::new(db);
-    let pdf = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
-    let png = ui.add("receipt.png", PNG, Metadata::default()).await;
+async fn pdfs_and_images_are_shown_inline_from_the_file_route(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let pdf = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await?;
+    let png = ui.add("receipt.png", PNG, Metadata::default()).await?;
 
-    let page = ui.get(&format!("/documents/{pdf}")).await;
+    let page = ui.get(&format!("/documents/{pdf}")).await?;
     assert!(
         page.body
             .contains(&format!(r#"<iframe src="/documents/{pdf}/file""#)),
         "{}",
         page.body
     );
-    let file = ui.get(&format!("/documents/{pdf}/file")).await;
+    let file = ui.get(&format!("/documents/{pdf}/file")).await?;
     assert_eq!(file.status, StatusCode::OK);
     assert_eq!(file.body, "%PDF-1.4 bill");
-    assert_eq!(file.header(header::CONTENT_TYPE), "application/pdf");
-    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert_eq!(file.header(header::CONTENT_TYPE)?, "application/pdf");
+    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS)?, "nosniff");
     assert!(
-        file.header(header::CONTENT_DISPOSITION)
+        file.header(header::CONTENT_DISPOSITION)?
             .starts_with("inline; filename=\"bill.pdf\"")
     );
 
-    let page = ui.get(&format!("/documents/{png}")).await;
+    let page = ui.get(&format!("/documents/{png}")).await?;
     assert!(
         page.body
             .contains(&format!(r#"<img src="/documents/{png}/file""#))
     );
-    let file = ui.get(&format!("/documents/{png}/file")).await;
-    assert_eq!(file.header(header::CONTENT_TYPE), "image/png");
+    let file = ui.get(&format!("/documents/{png}/file")).await?;
+    assert_eq!(file.header(header::CONTENT_TYPE)?, "image/png");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn other_files_are_offered_as_downloads_only(db: PgPool) {
-    let ui = Ui::new(db);
+async fn other_files_are_offered_as_downloads_only(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let csv = ui
         .add(
             "export.csv",
             b"date,amount\n2026-01-01,5\n",
             Metadata::default(),
         )
-        .await;
+        .await?;
 
-    let page = ui.get(&format!("/documents/{csv}")).await;
+    let page = ui.get(&format!("/documents/{csv}")).await?;
     assert!(!page.body.contains("<iframe"));
     assert!(
         page.body
             .contains(&format!(r#"href="/documents/{csv}/file""#))
     );
 
-    let file = ui.get(&format!("/documents/{csv}/file")).await;
+    let file = ui.get(&format!("/documents/{csv}/file")).await?;
     assert_eq!(file.status, StatusCode::OK);
     assert_eq!(
-        file.header(header::CONTENT_TYPE),
+        file.header(header::CONTENT_TYPE)?,
         "application/octet-stream"
     );
-    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+    assert_eq!(file.header(header::X_CONTENT_TYPE_OPTIONS)?, "nosniff");
     assert!(
-        file.header(header::CONTENT_DISPOSITION)
+        file.header(header::CONTENT_DISPOSITION)?
             .starts_with("attachment; filename=\"export.csv\"")
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn unknown_documents_are_404(db: PgPool) {
-    let ui = Ui::new(db);
-    assert_eq!(ui.get("/documents/999").await.status, StatusCode::NOT_FOUND);
+async fn unknown_documents_are_404(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     assert_eq!(
-        ui.get("/documents/999/file").await.status,
+        ui.get("/documents/999").await?.status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        ui.get("/documents/abc").await.status,
+        ui.get("/documents/999/file").await?.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        ui.get("/documents/abc").await?.status,
         StatusCode::BAD_REQUEST
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn document_page_lists_linked_records(db: PgPool) {
-    let ui = Ui::new(db.clone());
-    let id = ui.add("statement.pdf", b"%PDF-1.4 statement", bill()).await;
+async fn document_page_lists_linked_records(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db.clone())?;
+    let id = ui
+        .add("statement.pdf", b"%PDF-1.4 statement", bill())
+        .await?;
     let records: Vec<mission_control::records::NewRecord> =
         serde_json::from_value(serde_json::json!([
             {"kind": "transaction", "external_id": "t-1", "occurred_on": "2026-03-02",
@@ -375,7 +379,7 @@ async fn document_page_lists_linked_records(db: PgPool) {
         .await
         .unwrap();
 
-    let page = ui.get(&format!("/documents/{id}")).await;
+    let page = ui.get(&format!("/documents/{id}")).await?;
 
     let text = unescape(&page.body);
     for expected in [
@@ -395,12 +399,13 @@ async fn document_page_lists_linked_records(db: PgPool) {
     }
     assert!(!page.body.contains("Example Grocer <b>"), "escaped");
     assert!(!text.contains("Unlinked Shop"));
+    Ok(())
 }
 
 /// Three documents: two utility bills for different owners and a bank
 /// statement.
-async fn library(ui: &Ui) -> [i64; 3] {
-    let march = ui.add("hydro-march.pdf", b"%PDF-1.4 march", bill()).await;
+async fn library(ui: &Ui) -> anyhow::Result<[i64; 3]> {
+    let march = ui.add("hydro-march.pdf", b"%PDF-1.4 march", bill()).await?;
     let april = ui
         .add(
             "hydro-april.pdf",
@@ -412,7 +417,7 @@ async fn library(ui: &Ui) -> [i64; 3] {
                 ..bill()
             },
         )
-        .await;
+        .await?;
     let statement = ui
         .add(
             "statement.pdf",
@@ -425,8 +430,8 @@ async fn library(ui: &Ui) -> [i64; 3] {
                 ..Metadata::default()
             },
         )
-        .await;
-    [march, april, statement]
+        .await?;
+    Ok([march, april, statement])
 }
 
 /// Ids of the documents a results list links to, in order.
@@ -441,9 +446,9 @@ fn linked_ids(html: &str) -> Vec<i64> {
 }
 
 #[sqlx::test]
-async fn search_page_finds_documents_by_text_and_filters(db: PgPool) {
-    let ui = Ui::new(db);
-    let [march, april, statement] = library(&ui).await;
+async fn search_page_finds_documents_by_text_and_filters(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let [march, april, statement] = library(&ui).await?;
 
     let cases: [(&str, Vec<i64>); 8] = [
         ("/", vec![march, april, statement]),
@@ -462,7 +467,7 @@ async fn search_page_finds_documents_by_text_and_filters(db: PgPool) {
         ("/?q=nothing-matches", vec![]),
     ];
     for (path, expected) in cases {
-        let page = ui.get(path).await;
+        let page = ui.get(path).await?;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert!(
             page.body.starts_with("<!doctype html>"),
@@ -470,12 +475,13 @@ async fn search_page_finds_documents_by_text_and_filters(db: PgPool) {
         );
         assert_eq!(linked_ids(&page.body), expected, "{path}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_page_keeps_the_query_in_the_form(db: PgPool) {
-    let ui = Ui::new(db);
-    let page = ui.get("/?q=%22%3E%3Cscript%3E&doc_type=bill").await;
+async fn search_page_keeps_the_query_in_the_form(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let page = ui.get("/?q=%22%3E%3Cscript%3E&doc_type=bill").await?;
     assert!(!page.body.contains("\"><script>"));
     assert!(
         unescape(&page.body).contains(r#"value=""><script>""#),
@@ -483,38 +489,41 @@ async fn search_page_keeps_the_query_in_the_form(db: PgPool) {
         page.body
     );
     assert!(page.body.contains(r#"value="bill""#));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn htmx_search_requests_get_only_the_results(db: PgPool) {
-    let ui = Ui::new(db);
-    let [march, april, _] = library(&ui).await;
+async fn htmx_search_requests_get_only_the_results(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let [march, april, _] = library(&ui).await?;
 
     let request = Request::get("/?q=hydro")
         .header("HX-Request", "true")
         .body(Body::empty())
         .unwrap();
-    let page = ui.send(request).await;
+    let page = ui.send(request).await?;
 
     assert_eq!(page.status, StatusCode::OK);
     assert!(!page.body.contains("<html"), "a fragment:\n{}", page.body);
     assert_eq!(linked_ids(&page.body), [march, april]);
-    assert_eq!(page.header(header::VARY), "HX-Request");
+    assert_eq!(page.header(header::VARY)?, "HX-Request");
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_page_rejects_bad_dates(db: PgPool) {
-    let ui = Ui::new(db);
-    let page = ui.get("/?date_from=31/03/2026").await;
+async fn search_page_rejects_bad_dates(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let page = ui.get("/?date_from=31/03/2026").await?;
     assert_eq!(page.status, StatusCode::BAD_REQUEST);
     assert!(page.body.contains("date_from"), "{}", page.body);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn filters_suggest_known_types_correspondents_and_owners(db: PgPool) {
-    let ui = Ui::new(db);
-    library(&ui).await;
-    let page = ui.get("/").await;
+async fn filters_suggest_known_types_correspondents_and_owners(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    library(&ui).await?;
+    let page = ui.get("/").await?;
     for option in [
         "bill",
         "statement",
@@ -529,15 +538,16 @@ async fn filters_suggest_known_types_correspondents_and_owners(db: PgPool) {
             page.body
         );
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn document_list_filters_newest_first(db: PgPool) {
-    let ui = Ui::new(db);
-    let [march, april, statement] = library(&ui).await;
+async fn document_list_filters_newest_first(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let [march, april, statement] = library(&ui).await?;
     let undated = ui
         .add("note.pdf", b"%PDF-1.4 note", Metadata::default())
-        .await;
+        .await?;
 
     let cases: [(&str, Vec<i64>); 5] = [
         ("/documents", vec![april, statement, march, undated]),
@@ -550,19 +560,20 @@ async fn document_list_filters_newest_first(db: PgPool) {
         ),
     ];
     for (path, expected) in cases {
-        let page = ui.get(path).await;
+        let page = ui.get(path).await?;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(linked_ids(&page.body), expected, "{path}");
     }
     assert_eq!(
-        ui.get("/documents?date_to=soon").await.status,
+        ui.get("/documents?date_to=soon").await?.status,
         StatusCode::BAD_REQUEST
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
-    let ui = Ui::new(db);
+async fn document_list_is_paginated_and_keeps_filters(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let mut ids = Vec::new();
     for n in 1..=27 {
         let metadata = Metadata {
@@ -576,12 +587,12 @@ async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
                 format!("%PDF r{n}").as_bytes(),
                 metadata,
             )
-            .await,
+            .await?,
         );
     }
     ids.reverse(); // newest first
 
-    let first = ui.get("/documents?doc_type=receipt").await;
+    let first = ui.get("/documents?doc_type=receipt").await?;
     assert_eq!(linked_ids(&first.body), ids[..25]);
     assert!(
         unescape(&first.body).contains(r#"href="?doc_type=receipt&page=2""#),
@@ -590,7 +601,7 @@ async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
     );
     assert!(!first.body.contains("page=0"));
 
-    let second = ui.get("/documents?doc_type=receipt&page=2").await;
+    let second = ui.get("/documents?doc_type=receipt&page=2").await?;
     assert_eq!(linked_ids(&second.body), ids[25..]);
     assert!(unescape(&second.body).contains(r#"href="?doc_type=receipt&page=1""#));
     assert!(!second.body.contains("page=3"));
@@ -602,20 +613,21 @@ async fn document_list_is_paginated_and_keeps_filters(db: PgPool) {
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await;
+        .await?;
     assert!(!fragment.body.contains("<html"));
     assert_eq!(linked_ids(&fragment.body), ids[25..]);
 
     assert_eq!(
-        ui.get("/documents?page=0").await.status,
+        ui.get("/documents?page=0").await?.status,
         StatusCode::BAD_REQUEST
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn upload_page_has_a_multipart_form(db: PgPool) {
-    let ui = Ui::new(db);
-    let page = ui.get("/upload").await;
+async fn upload_page_has_a_multipart_form(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let page = ui.get("/upload").await?;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains(r#"enctype="multipart/form-data""#));
     for field in [
@@ -630,11 +642,12 @@ async fn upload_page_has_a_multipart_form(db: PgPool) {
     ] {
         assert!(page.body.contains(&format!(r#"name="{field}""#)), "{field}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
-    let ui = Ui::new(db);
+async fn uploading_stores_the_document_with_its_metadata(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let body = multipart(
         &[
             ("description", DESCRIPTION),
@@ -648,7 +661,7 @@ async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
         Some(("water.pdf", b"%PDF-1.4 water")),
     );
 
-    let page = ui.upload(body, &[]).await;
+    let page = ui.upload(body, &[]).await?;
 
     assert_eq!(page.status, StatusCode::CREATED, "{}", page.body);
     assert!(page.body.starts_with("<!doctype html>"));
@@ -656,7 +669,7 @@ async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
     assert_eq!(ids.len(), 1, "links to the new document:\n{}", page.body);
     assert!(page.body.contains("Stored"));
 
-    let document = ui.get(&format!("/documents/{}", ids[0])).await;
+    let document = ui.get(&format!("/documents/{}", ids[0])).await?;
     for expected in [
         "Water bill",
         "Example Water",
@@ -667,14 +680,17 @@ async fn uploading_stores_the_document_with_its_metadata(db: PgPool) {
     ] {
         assert!(document.body.contains(expected), "{expected:?}");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn uploading_the_same_bytes_again_points_to_the_existing_document(db: PgPool) {
-    let ui = Ui::new(db);
+async fn uploading_the_same_bytes_again_points_to_the_existing_document(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let existing = ui
         .add("first.pdf", b"%PDF-1.4 same", Metadata::default())
-        .await;
+        .await?;
 
     let page = ui
         .upload(
@@ -684,16 +700,17 @@ async fn uploading_the_same_bytes_again_points_to_the_existing_document(db: PgPo
             ),
             &[],
         )
-        .await;
+        .await?;
 
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("already stored"), "{}", page.body);
     assert_eq!(linked_ids(&page.body), [existing]);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn failed_uploads_explain_why(db: PgPool) {
-    let ui = Ui::new(db);
+async fn failed_uploads_explain_why(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
     let cases = [
         (
@@ -729,7 +746,7 @@ async fn failed_uploads_explain_why(db: PgPool) {
         ),
     ];
     for (body, status, reason) in cases {
-        let page = ui.upload(body, &[]).await;
+        let page = ui.upload(body, &[]).await?;
         assert_eq!(page.status, status, "{reason}: {}", page.body);
         assert!(
             page.body.contains("<form"),
@@ -738,11 +755,12 @@ async fn failed_uploads_explain_why(db: PgPool) {
         assert!(page.body.contains(reason), "{reason}: {}", page.body);
         assert!(linked_ids(&page.body).is_empty());
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn htmx_uploads_get_only_the_result(db: PgPool) {
-    let ui = Ui::new(db);
+async fn htmx_uploads_get_only_the_result(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let page = ui
         .upload(
             multipart(
@@ -751,16 +769,17 @@ async fn htmx_uploads_get_only_the_result(db: PgPool) {
             ),
             &[("HX-Request", "true")],
         )
-        .await;
+        .await?;
     assert_eq!(page.status, StatusCode::CREATED);
     assert!(!page.body.contains("<form"), "{}", page.body);
     assert_eq!(linked_ids(&page.body).len(), 1);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn pages_load_the_embedded_htmx_and_stylesheet(db: PgPool) {
-    let ui = Ui::new(db);
-    let page = ui.get("/").await;
+async fn pages_load_the_embedded_htmx_and_stylesheet(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let page = ui.get("/").await?;
 
     for (asset, content_type) in [
         (
@@ -773,28 +792,29 @@ async fn pages_load_the_embedded_htmx_and_stylesheet(db: PgPool) {
             page.body.contains(&format!("\"{asset}\"")),
             "{asset} not referenced"
         );
-        let file = ui.get(asset).await;
+        let file = ui.get(asset).await?;
         assert_eq!(file.status, StatusCode::OK, "{asset}");
-        assert_eq!(file.header(header::CONTENT_TYPE), content_type);
+        assert_eq!(file.header(header::CONTENT_TYPE)?, content_type);
         assert!(!file.body.is_empty());
-        assert!(file.header(header::CACHE_CONTROL).contains("max-age"));
+        assert!(file.header(header::CACHE_CONTROL)?.contains("max-age"));
     }
     assert!(
         ui.get("/static/htmx-2.0.4.min.js")
-            .await
+            .await?
             .body
             .contains("htmx")
     );
     assert_eq!(
-        ui.get("/static/other.js").await.status,
+        ui.get("/static/other.js").await?.status,
         StatusCode::NOT_FOUND
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn ui_responses_carry_security_headers(db: PgPool) {
-    let ui = Ui::new(db);
-    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+async fn ui_responses_carry_security_headers(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await?;
 
     let paths = [
         "/".to_owned(),
@@ -806,25 +826,29 @@ async fn ui_responses_carry_security_headers(db: PgPool) {
         format!("/documents/{id}/file"),
     ];
     for path in &paths {
-        let page = ui.get(path).await;
+        let page = ui.get(path).await?;
         assert_eq!(
-            page.header(header::X_CONTENT_TYPE_OPTIONS),
+            page.header(header::X_CONTENT_TYPE_OPTIONS)?,
             "nosniff",
             "{path}"
         );
-        assert_eq!(page.header(header::X_FRAME_OPTIONS), "SAMEORIGIN", "{path}");
         assert_eq!(
-            page.header(header::REFERRER_POLICY),
+            page.header(header::X_FRAME_OPTIONS)?,
+            "SAMEORIGIN",
+            "{path}"
+        );
+        assert_eq!(
+            page.header(header::REFERRER_POLICY)?,
             "same-origin",
             "{path}"
         );
-        let csp = page.header(header::CONTENT_SECURITY_POLICY);
+        let csp = page.header(header::CONTENT_SECURITY_POLICY)?;
         assert!(csp.contains("frame-ancestors 'self'"), "{path}: {csp}");
     }
 
     // HTML pages: only same-origin scripts, styles, images and frames; no
     // inline script, no plugins.
-    let csp = ui.get("/").await.headers[header::CONTENT_SECURITY_POLICY]
+    let csp = ui.get("/").await?.headers[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .unwrap()
         .to_owned();
@@ -841,11 +865,12 @@ async fn ui_responses_carry_security_headers(db: PgPool) {
         assert!(csp.contains(directive), "{directive} missing from {csp}");
     }
     assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"));
+    Ok(())
 }
 
 #[sqlx::test]
-async fn cross_site_uploads_are_refused(db: PgPool) {
-    let ui = Ui::new(db);
+async fn cross_site_uploads_are_refused(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let host = ("Host", "records.example.com:8080");
     let cases: [(&[(&str, &str)], StatusCode); 8] = [
         (
@@ -881,11 +906,12 @@ async fn cross_site_uploads_are_refused(db: PgPool) {
             &[("description", DESCRIPTION)],
             Some(("x.pdf", b"%PDF-1.4 x")),
         );
-        let page = ui.upload(body, headers).await;
+        let page = ui.upload(body, headers).await?;
         assert_eq!(page.status, status, "{headers:?}: {}", page.body);
     }
-    let listed = linked_ids(&ui.get("/documents").await.body);
+    let listed = linked_ids(&ui.get("/documents").await?.body);
     assert_eq!(listed.len(), 1, "only the same-origin upload is stored");
+    Ok(())
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -894,18 +920,18 @@ fn basic(user: &str, password: &str) -> String {
     format!("Basic {encoded}")
 }
 
-fn get_with(path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+fn get_with(path: &str, headers: &[(&str, &str)]) -> anyhow::Result<Request<Body>> {
     let mut request = Request::get(path);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    request.body(Body::empty()).unwrap()
+    Ok(request.body(Body::empty())?)
 }
 
 #[sqlx::test]
-async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
-    let ui = Ui::with_basic_auth(db, "operator", "correct horse");
-    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::with_basic_auth(db, "operator", "correct horse")?;
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await?;
     let paths = [
         "/".to_owned(),
         "/documents".to_owned(),
@@ -930,19 +956,21 @@ async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
                 .iter()
                 .map(|value| ("Authorization", value.as_str()))
                 .collect();
-            let page = ui.send(get_with(path, &headers)).await;
+            let page = ui.send(get_with(path, &headers)?).await?;
             assert_eq!(
                 page.status,
                 StatusCode::UNAUTHORIZED,
                 "{path} {authorization:?}"
             );
             assert_eq!(
-                page.header(header::WWW_AUTHENTICATE),
+                page.header(header::WWW_AUTHENTICATE)?,
                 r#"Basic realm="mission-control", charset="UTF-8""#
             );
             assert!(!page.body.contains("Hydro"), "{path}: nothing leaks");
         }
-        let page = ui.send(get_with(path, &[("Authorization", &good)])).await;
+        let page = ui
+            .send(get_with(path, &[("Authorization", &good)])?)
+            .await?;
         assert_eq!(page.status, StatusCode::OK, "{path}");
     }
 
@@ -954,7 +982,7 @@ async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
             ),
             &[],
         )
-        .await;
+        .await?;
     assert_eq!(upload.status, StatusCode::UNAUTHORIZED);
     let upload = ui
         .upload(
@@ -964,51 +992,53 @@ async fn basic_auth_guards_every_ui_route_when_configured(db: PgPool) {
             ),
             &[("Authorization", &good)],
         )
-        .await;
+        .await?;
     assert_eq!(upload.status, StatusCode::CREATED);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn basic_auth_leaves_health_and_the_apis_to_their_own_auth(db: PgPool) {
-    let ui = Ui::with_basic_auth(db.clone(), "operator", "correct horse");
-    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await;
+async fn basic_auth_leaves_health_and_the_apis_to_their_own_auth(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::with_basic_auth(db.clone(), "operator", "correct horse")?;
+    let id = ui.add("bill.pdf", b"%PDF-1.4 bill", bill()).await?;
     let token = tokens::create(&db, "reader-bot", &[Scope::Read])
         .await
         .unwrap();
     let bearer = format!("Bearer {token}");
 
-    assert_eq!(ui.get("/healthz").await.status, StatusCode::OK);
-    assert_eq!(ui.get("/readyz").await.status, StatusCode::OK);
+    assert_eq!(ui.get("/healthz").await?.status, StatusCode::OK);
+    assert_eq!(ui.get("/readyz").await?.status, StatusCode::OK);
 
     let api = ui
         .send(get_with(
             &format!("/api/documents/{id}"),
             &[("Authorization", &bearer)],
-        ))
-        .await;
+        )?)
+        .await?;
     assert_eq!(api.status, StatusCode::OK);
-    let api = ui.get(&format!("/api/documents/{id}")).await;
+    let api = ui.get(&format!("/api/documents/{id}")).await?;
     assert_eq!(api.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(api.header(header::WWW_AUTHENTICATE), "Bearer");
+    assert_eq!(api.header(header::WWW_AUTHENTICATE)?, "Bearer");
 
     let v1 = ui
         .send(get_with(
             &format!("/api/v1/documents/{id}"),
             &[("Authorization", &bearer)],
-        ))
-        .await;
+        )?)
+        .await?;
     assert_eq!(v1.status, StatusCode::OK);
+    Ok(())
 }
 
 #[sqlx::test]
-async fn search_page_explains_when_the_index_is_down(db: PgPool) {
-    let harness = Harness::new(&db, common::ok_extractor(), MemoryIndex::failing());
+async fn search_page_explains_when_the_index_is_down(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::new(&db, test_support::ok_extractor(), MemoryIndex::failing())?;
     let ui = Ui {
         db,
         harness,
         basic_auth: None,
     };
-    let page = ui.get("/?q=hydro").await;
+    let page = ui.get("/?q=hydro").await?;
     assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(page.body.contains("Search is unavailable"), "{}", page.body);
     assert!(page.body.contains(r#"href="/documents""#));
@@ -1016,11 +1046,12 @@ async fn search_page_explains_when_the_index_is_down(db: PgPool) {
         page.body.contains("<form"),
         "the search form is still shown"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn document_page_shows_the_full_description(db: PgPool) {
-    let ui = Ui::new(db);
+async fn document_page_shows_the_full_description(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let long = format!(
         "Lease agreement for the flat. {}",
         "Clause text. ".repeat(20)
@@ -1032,43 +1063,45 @@ async fn document_page_shows_the_full_description(db: PgPool) {
             Some(&long),
             Metadata::default(),
         )
-        .await;
+        .await?;
 
-    let page = ui.get(&format!("/documents/{id}")).await;
+    let page = ui.get(&format!("/documents/{id}")).await?;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains(long.trim()), "{}", page.body);
     assert!(
         !page.body.contains('…'),
         "not truncated on the document page"
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn a_document_without_a_description_shows_none(db: PgPool) {
-    let ui = Ui::new(db);
+async fn a_document_without_a_description_shows_none(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let id = ui
         .add_described("scan.pdf", b"%PDF-1.4 scan", None, Metadata::default())
-        .await;
+        .await?;
 
-    let detail = ui.get(&format!("/documents/{id}")).await;
+    let detail = ui.get(&format!("/documents/{id}")).await?;
     assert_eq!(detail.status, StatusCode::OK);
     assert!(
         !detail.body.contains(r#"class="description""#),
         "{}",
         detail.body
     );
-    let list = ui.get("/documents").await;
+    let list = ui.get("/documents").await?;
     assert_eq!(linked_ids(&list.body), [id]);
     assert!(
         !list.body.contains(r#"class="description""#),
         "{}",
         list.body
     );
+    Ok(())
 }
 
 #[sqlx::test]
-async fn lists_show_descriptions_truncated_to_160_characters(db: PgPool) {
-    let ui = Ui::new(db);
+async fn lists_show_descriptions_truncated_to_160_characters(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let long = format!("{} {}", "a".repeat(150), "b".repeat(50));
     // Two-byte characters: cutting at a byte offset would split one.
     let accented = "é".repeat(200);
@@ -1078,26 +1111,26 @@ async fn lists_show_descriptions_truncated_to_160_characters(db: PgPool) {
         Some(&long),
         Metadata::default(),
     )
-    .await;
+    .await?;
     ui.add_described(
         "accented.pdf",
         b"%PDF-1.4 acc",
         Some(&accented),
         Metadata::default(),
     )
-    .await;
+    .await?;
     ui.add_described(
         "short.pdf",
         b"%PDF-1.4 short",
         Some("A short one."),
         Metadata::default(),
     )
-    .await;
+    .await?;
 
     let expected_long = format!("{} {}…", "a".repeat(150), "b".repeat(9));
     let expected_accented = format!("{}…", "é".repeat(160));
     for path in ["/documents", "/?q="] {
-        let page = ui.get(path).await;
+        let page = ui.get(path).await?;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         let text = unescape(&page.body);
         assert!(text.contains(&expected_long), "{path}: {}", page.body);
@@ -1108,22 +1141,23 @@ async fn lists_show_descriptions_truncated_to_160_characters(db: PgPool) {
             "{path}: no ellipsis when it fits"
         );
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn descriptions_are_escaped(db: PgPool) {
-    let ui = Ui::new(db);
+async fn descriptions_are_escaped(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
     let evil = "<script>alert('d')</script><img src=x onerror=alert(1)>";
     let id = ui
         .add_described("x.pdf", b"%PDF-1.4 x", Some(evil), Metadata::default())
-        .await;
+        .await?;
 
     for path in [
         format!("/documents/{id}"),
         "/documents".into(),
         "/?q=".into(),
     ] {
-        let page = ui.get(&path).await;
+        let page = ui.get(&path).await?;
         assert!(
             !page.body.contains("<script>alert"),
             "{path}: {}",
@@ -1132,12 +1166,13 @@ async fn descriptions_are_escaped(db: PgPool) {
         assert!(!page.body.contains("<img src=x"), "{path}: {}", page.body);
         assert!(unescape(&page.body).contains(evil), "{path}: shown as text");
     }
+    Ok(())
 }
 
 #[sqlx::test]
-async fn the_upload_form_requires_a_description(db: PgPool) {
-    let ui = Ui::new(db);
-    let form = ui.get("/upload").await;
+async fn the_upload_form_requires_a_description(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let form = ui.get("/upload").await?;
     let textarea = form
         .body
         .split("<textarea")
@@ -1159,7 +1194,7 @@ async fn the_upload_form_requires_a_description(db: PgPool) {
             "description must not be blank",
         ),
     ] {
-        let page = ui.upload(multipart(&fields, file), &[]).await;
+        let page = ui.upload(multipart(&fields, file), &[]).await?;
         assert_eq!(page.status, StatusCode::BAD_REQUEST, "{}", page.body);
         assert!(page.body.contains("<form"), "the form is shown again");
         assert!(page.body.contains(error), "{error}: {}", page.body);
@@ -1171,13 +1206,14 @@ async fn the_upload_form_requires_a_description(db: PgPool) {
             multipart(&[("description", "  Receipt for the new bike.  ")], file),
             &[],
         )
-        .await;
+        .await?;
     assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.body);
     let id = linked_ids(&stored.body)[0];
-    let page = ui.get(&format!("/documents/{id}")).await;
+    let page = ui.get(&format!("/documents/{id}")).await?;
     assert!(
         page.body.contains(">Receipt for the new bike.<"),
         "{}",
         page.body
     );
+    Ok(())
 }

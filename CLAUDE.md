@@ -36,7 +36,10 @@ scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh, repo hygi
 
 Integration tests use `#[sqlx::test]` (a throwaway database per test),
 `MemoryIndex` instead of Meilisearch and fake extractors from
-`tests/common`. Real-Meilisearch tests are `#[ignore]`d.
+`crates/test-support` (a dev-only workspace crate shared by `tests/` and
+`crates/mc/tests/`; its helpers return `anyhow::Result`, tests use `?`).
+`clippy.toml` allows unwrap/expect/panic in test functions only.
+Real-Meilisearch tests are `#[ignore]`d.
 
 ## Conventions
 
