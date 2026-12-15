@@ -18,6 +18,30 @@ the same rule: add or change a check in `scripts/check_config.py` (or a
 case in `scripts/test-deploy.sh` for the deploy command) before changing
 `compose.yaml`, a workflow, the Dockerfile or `deploy/deploy.sh`.
 
+### Tests-touched check
+
+`scripts/check_tests_touched.py` (run by `scripts/check-config.sh`, so in
+the `config` CI job) fails a change that edits production code without
+touching a test. It compares the pull request (or push) from its merge
+base; locally, `python3 scripts/check_tests_touched.py` checks the branch
+since `origin/main` plus uncommitted work.
+
+- Production code: Rust under `src/` and `crates/*/src/` (not
+  `crates/test-support`), `build.rs`, and `migrations/` (a new migration
+  needs a test too, e.g. a schema test).
+- A test change: anything under `tests/`, `crates/*/tests/`,
+  `crates/test-support/`, `scripts/test-*.sh`, `scripts/e2e*.sh`, or lines
+  inside a `#[cfg(test)]` item or a `#[test]` / `#[tokio::test]` /
+  `#[sqlx::test]` function of a production file.
+- Not counted as production: comment and whitespace changes (doc comments
+  on clap derives are `--help` text and do count), deletions with no added
+  code, renames with identical content.
+
+A refactor that changes production lines needs a touched test too. There
+is no bypass (label, trailer, pull request text or env switch); if the rule
+is wrong for a case, change the checker and its tests
+(`scripts/test-tests-touched.sh`) in a reviewed pull request.
+
 ## Running the checks
 
 ```sh

@@ -23,6 +23,8 @@ setup() {
   cp "$ROOT/compose.yaml" "$ROOT/compose.override.yaml" "$ROOT/compose.ci.yaml" "$ROOT/Dockerfile" \
     "$ROOT/.dockerignore" "$ROOT/.env.example" "$TREE/"
   cp "$ROOT/.github/workflows/pipeline.yml" "$WORKFLOW"
+  mkdir -p "$TREE/scripts"
+  cp "$ROOT/scripts/check-config.sh" "$TREE/scripts/"
   ln -s "$ROOT/src" "$TREE/src"
   ln -s "$ROOT/tests" "$TREE/tests"
   # Cargo manifests are copied (cases edit them), Rust sources linked.
@@ -390,6 +392,37 @@ dockerignore_excluding_a_member_fails() {
   done
 }
 
+config_checkout_without_full_history_fails() {
+  edit .github/workflows/pipeline.yml '          fetch-depth: 0' '          fetch-depth: 1'
+  expect_rule_fails "pipeline.yml: config job checks out the full history (fetch-depth: 0)"
+}
+
+config_step_without_the_commit_range_fails() {
+  local key
+  for key in HYGIENE_BASE_SHA HYGIENE_HEAD_SHA; do
+    setup
+    edit .github/workflows/pipeline.yml "          $key: " "          OTHER_$key: "
+    expect_rule_fails "pipeline.yml: the check-config step gets $key: "
+  done
+}
+
+check_config_without_the_tests_touched_check_fails() {
+  local line
+  for line in "python3 scripts/check_tests_touched.py" "scripts/test-tests-touched.sh"; do
+    setup
+    edit scripts/check-config.sh "$line
+" "# $line
+"
+    expect_rule_fails "scripts/check-config.sh runs scripts/test-tests-touched.sh and python3 scripts/check_tests_touched.py"
+    # Softened is not running it.
+    setup
+    edit scripts/check-config.sh "$line
+" "$line || true
+"
+    expect_rule_fails "scripts/check-config.sh runs scripts/test-tests-touched.sh and python3 scripts/check_tests_touched.py"
+  done
+}
+
 for t in \
   the_repository_config_passes \
   event_data_in_a_run_block_fails \
@@ -425,7 +458,10 @@ for t in \
   e2e_unscanned_evidence_fails \
   e2e_comment_on_fork_pull_requests_fails \
   e2e_comment_without_scan_fails \
-  e2e_third_party_action_fails; do
+  e2e_third_party_action_fails \
+  config_checkout_without_full_history_fails \
+  config_step_without_the_commit_range_fails \
+  check_config_without_the_tests_touched_check_fails; do
   test_case "$t"
 done
 

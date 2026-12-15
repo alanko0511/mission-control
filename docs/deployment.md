@@ -255,9 +255,10 @@ stages: no stage needs them, so they never hold up or block a deploy.
   server in-process) against a Postgres 17 service container, with `Swatinem/rust-cache`;
   `config` runs `scripts/check-config.sh` in strict mode (policy checks,
   `docker compose config`, actionlint, shellcheck, deploy script tests,
-  and the repo hygiene check, see CONTRIBUTING.md). Its checkout has
-  `fetch-depth: 0` so the hygiene check can read the commit messages of
-  the change. Repo hygiene inputs: the check-config step gets
+  the repo hygiene check and the tests-touched check, see CONTRIBUTING.md).
+  Its checkout has `fetch-depth: 0` so the hygiene check can read the
+  commit messages of the change and the tests-touched check can diff it
+  from its merge base, both over `HYGIENE_BASE_SHA`...`HYGIENE_HEAD_SHA`. Repo hygiene inputs: the check-config step gets
   `HYGIENE_DENYLIST` (secret), `HYGIENE_PR_TITLE`, `HYGIENE_PR_BODY`,
   `HYGIENE_BASE_SHA` and `HYGIENE_HEAD_SHA` (the pull request's base and
   head, or the push's before and after) through `env:` only. No workflow

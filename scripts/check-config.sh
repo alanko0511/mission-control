@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Validate the deployment files and the Rust lint policy: policy checks
 # (scripts/check_config.py), then `docker compose config`, actionlint, the
-# shell linter, the deploy.sh tests and the repo hygiene check
-# (scripts/check_hygiene.py). Tools that
+# shell linter, the deploy.sh tests, the repo hygiene check
+# (scripts/check_hygiene.py) and the tests-touched check
+# (scripts/check_tests_touched.py). Tools that
 # are not installed are reported as SKIPPED; set CHECK_CONFIG_STRICT=1 (as
 # CI does) to fail instead.
 set -euo pipefail
@@ -71,6 +72,13 @@ echo "== repo hygiene"
 # this repository; CI passes the private denylist and the PR through env.
 scripts/test-hygiene.sh
 python3 scripts/check_hygiene.py
+
+echo "== tests touched"
+# The checker's tests (synthetic repositories), then the check over the
+# change: HYGIENE_BASE_SHA...HYGIENE_HEAD_SHA in CI, locally the branch
+# since origin/main plus uncommitted work. No bypass (CONTRIBUTING.md).
+scripts/test-tests-touched.sh
+python3 scripts/check_tests_touched.py
 
 if ((${#skipped[@]})); then
   echo "Skipped: ${skipped[*]}"
