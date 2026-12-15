@@ -36,6 +36,23 @@ fn with(codes: &[Exit], more: &[Exit]) -> Vec<Exit> {
     all
 }
 
+pub const WHOAMI: &str = "\
+Show the bot the configured token belongs to and its scopes. The name is the
+bot's configured name, never the token. The scope is read (search, get,
+download, list, report), write (upload, describe, records add) or
+read/write. Any valid token may ask.";
+
+pub fn whoami() -> String {
+    page(
+        "mc whoami",
+        r#"
+{"name": "example-bot", "scope": "read" | "write" | "read/write",
+ "scopes": ["read", "write"]}
+"#,
+        READ,
+    )
+}
+
 pub const SEARCH: &str = "\
 Typo-tolerant full-text search over document text and metadata and over
 records. Use it before uploading, to check the document is not stored yet.

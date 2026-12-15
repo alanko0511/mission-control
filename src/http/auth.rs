@@ -3,7 +3,7 @@
 //!
 //! Handlers take [`ReadAccess`] or [`WriteAccess`] as an extractor: a
 //! missing or unknown token is rejected with 401, a valid token without
-//! the scope with 403.
+//! the scope with 403. [`Authenticated`] takes any valid token.
 
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
@@ -51,5 +51,17 @@ impl<const WRITE: bool> FromRequestParts<AppState> for Authorized<WRITE> {
             )));
         }
         Ok(Self(bot))
+    }
+}
+
+/// A bot with any valid token, whatever its scopes (401 otherwise).
+#[derive(Debug, Clone)]
+pub struct Authenticated(pub Bot);
+
+impl FromRequestParts<AppState> for Authenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        authenticate(&state.db, &parts.headers).await.map(Self)
     }
 }

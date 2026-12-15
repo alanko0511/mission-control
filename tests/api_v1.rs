@@ -82,6 +82,38 @@ async fn read_endpoints_reject_missing_bad_and_unscoped_tokens(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn whoami_shows_the_token_name_and_scopes_never_the_token(db: PgPool) {
+    let api = Api::new(db);
+    for (name, scopes, scope) in [
+        ("reader-bot", vec![Scope::Read], "read"),
+        ("writer-bot", vec![Scope::Write], "write"),
+        ("example-bot", vec![Scope::Write, Scope::Read], "read/write"),
+    ] {
+        let token = api.token(name, &scopes).await;
+
+        let reply = api.get(Some(&token), "/api/v1/whoami").await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{name}");
+        assert_eq!(
+            reply.json(),
+            json!({"name": name, "scope": scope, "scopes": scope.split('/').collect::<Vec<_>>()})
+        );
+        assert!(!String::from_utf8_lossy(&reply.bytes).contains(&token));
+    }
+
+    let reply = api.get(None, "/api/v1/whoami").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.error_code(), "unauthorized");
+    let reply = api
+        .get(
+            Some("mc_0000000000000000000000000000000000000000000000000000000000000000"),
+            "/api/v1/whoami",
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
 async fn unknown_documents_and_paths_are_not_found(db: PgPool) {
     let api = Api::new(db);
     let token = api.reader().await;

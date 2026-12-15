@@ -39,6 +39,7 @@ fn run(cli: Cli) -> Result<()> {
     let client = || Config::load(&flags).map(Client::new);
     let print_json = |value: &Value| print_json(value, cli.compact);
     match cli.command {
+        Command::Whoami => print_json(&client()?.get_json("/whoami", &[])?),
         Command::Search(args) => print_json(&client()?.get_json("/search", &args.query())?),
         Command::Get { id } => {
             let client = client()?;

@@ -55,6 +55,7 @@ Typical workflow:
          --amount 61.20:CAD:due
   3. Verify what was stored (metadata, extracted text, linked records):
        mc get <id>
+  Check which bot the token belongs to and what it may do with: mc whoami
   Fix a description later with: mc describe <id> \"...\"
 
 Questions about money:
@@ -103,6 +104,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Show which bot the token belongs to and its scopes.
+    #[command(long_about = help::WHOAMI, after_long_help = help::whoami())]
+    Whoami,
     /// Full-text search over documents and records.
     #[command(long_about = help::SEARCH, after_long_help = help::search())]
     Search(SearchArgs),

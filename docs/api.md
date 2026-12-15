@@ -27,6 +27,7 @@ mission-control revoke-token --name example-bot
 |---|---|
 | `read` | `GET` search, documents (list, one, file), records list, accounts, reports |
 | `write` | `POST /documents`, `PUT /documents/{id}/description`, `POST /records` |
+| any | `GET /whoami` |
 
 A write token does not include read: give both scopes to a bot that
 does both. A missing, unknown or revoked token is a **401** (with
@@ -84,6 +85,7 @@ such document" from "the document's file is lost" by status alone.
 
 | method and path | scope | what it does |
 |---|---|---|
+| [`GET /api/v1/whoami`](#get-apiv1whoami) | any | the calling token's bot name and scopes |
 | [`GET /api/v1/search`](#get-apiv1search) | read | full-text search over documents and records |
 | [`GET /api/v1/documents`](#get-apiv1documents) | read | document metadata, filtered, sorted and paged |
 | [`GET /api/v1/documents/{id}`](#get-apiv1documentsid) | read | one document with its text and linked records |
@@ -96,6 +98,20 @@ such document" from "the document's file is lost" by status alone.
 | [`GET /api/v1/reports/spending`](#get-apiv1reportsspending) | read | money out per counterparty |
 | [`GET /api/v1/reports/monthly`](#get-apiv1reportsmonthly) | read | one record kind's totals per month |
 | [`GET /api/v1/reports/balances`](#get-apiv1reportsbalances) | read | latest balance per account |
+
+### `GET /api/v1/whoami`
+
+Which bot the calling token belongs to. Any valid token may ask, whatever
+its scopes; a missing or unknown token is a 401.
+
+200: `{"name": "example-bot", "scope": "read/write", "scopes": ["read",
+"write"]}`. `name` is the bot name the token was created with (never the
+token itself); `scope` is `read`, `write` or `read/write`, and `scopes`
+the same as a list.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" https://mc.example.com/api/v1/whoami
+```
 
 ### `GET /api/v1/search`
 

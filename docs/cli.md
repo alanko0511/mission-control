@@ -98,12 +98,14 @@ chmod 600 ~/.config/mc/token
 
 There is no `--token` flag, since command lines are visible to other
 users, and `mc` never prints the token. The precedence details are in
-`mc --help`.
+`mc --help`. `mc whoami` checks the setup: it prints the bot name and
+scope of the token in use.
 
 ## Commands
 
 | command | scope | what it does |
 |---|---|---|
+| `mc whoami` | any | the token's bot name and scope (`read`, `write` or `read/write`), never the token |
 | `mc search [QUERY]` | read | full-text search over documents and records |
 | `mc get ID` | read | one document: metadata, description, text, linked records |
 | `mc download ID` | read | the original file, verified against its SHA-256 |

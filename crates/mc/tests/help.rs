@@ -68,6 +68,7 @@ async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
             "--description",
             "--amount AMT[:CUR[:LABEL]]",
             "mc get",
+            "mc whoami",
             "mc records list",
             "mc accounts list",
             "mc report spending",
@@ -172,6 +173,22 @@ async fn upload_help() {
             "what the document is",
             "2 usage error",
             "7 invalid request",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn whoami_help() {
+    command_help(
+        &["whoami"],
+        &[
+            "\"name\"",
+            "\"scope\"",
+            "\"scopes\"",
+            "read/write",
+            "never the token",
+            "5 auth error",
         ],
     )
     .await;

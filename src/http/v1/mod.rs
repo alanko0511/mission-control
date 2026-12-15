@@ -29,12 +29,14 @@ use crate::operations::{
 };
 use crate::records::{self, AccountList, RecordList};
 use crate::reports::{self, Balances, Monthly, Spending};
+use crate::tokens::Scope;
 use error::V1Error;
-use extract::{Path, Query, Read, Write};
+use extract::{AnyToken, Path, Query, Read, Write};
 
 /// `upload_limit` caps the whole multipart body of an upload.
 pub fn routes(upload_limit: usize) -> Router<AppState> {
     Router::new()
+        .route("/whoami", get(whoami))
         .route("/search", get(search))
         .route(
             "/documents",
@@ -60,6 +62,27 @@ async fn method_not_allowed() -> V1Error {
 
 async fn not_found() -> V1Error {
     V1Error::NotFound("no such endpoint".into())
+}
+
+#[derive(Debug, Serialize)]
+struct WhoAmI {
+    /// The bot's configured name (never the token).
+    name: String,
+    /// "read", "write" or "read/write".
+    scope: String,
+    scopes: Vec<&'static str>,
+}
+
+/// `GET /api/v1/whoami`: the calling token's bot name and scopes. Any
+/// valid token may ask, whatever its scopes.
+async fn whoami(AnyToken(bot): AnyToken) -> Json<WhoAmI> {
+    // Stored sorted, so "read" comes before "write".
+    let scopes: Vec<&'static str> = bot.scopes.iter().copied().map(Scope::as_str).collect();
+    Json(WhoAmI {
+        name: bot.name,
+        scope: scopes.join("/"),
+        scopes,
+    })
 }
 
 /// `GET /api/v1/search`: full-text search with its parameters in
