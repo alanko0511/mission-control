@@ -8,12 +8,14 @@ license = "MIT"
 publish = false
 
 # The server is the root package; `mc`, the command-line client, is a light
-# crate of its own. Plain `cargo build` / `cargo test` cover both.
-# crates/test-support holds the helpers both test suites share; it is only
-# a dev-dependency, so it stays out of default-members (and the image).
+# crate of its own. crates/mc-rules holds the rules both of them apply to
+# new documents and records (std only). Plain `cargo build` / `cargo test`
+# cover all three. crates/test-support holds the helpers both test suites
+# share; it is only a dev-dependency, so it stays out of default-members
+# (and the image).
 [workspace]
-members = [".", "crates/mc", "crates/test-support"]
-default-members = [".", "crates/mc"]
+members = [".", "crates/mc", "crates/mc-rules", "crates/test-support"]
+default-members = [".", "crates/mc", "crates/mc-rules"]
 
 # Enforced in every package ([lints] workspace = true, checked by
 # scripts/check_config.py). clippy.toml lets test code unwrap, expect and
@@ -38,6 +40,8 @@ workspace = true
 [dependencies]
 anyhow = "1"
 anydoc = "0.2.5"
+# The rules shared with the mc client (std only).
+mc-rules = { path = "crates/mc-rules" }
 async-trait = "0.1"
 # Server-rendered UI templates (auto-escaped HTML).
 askama = "0.16"

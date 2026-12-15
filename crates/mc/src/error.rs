@@ -22,6 +22,12 @@ impl Error {
         Self::new(Exit::Usage, message)
     }
 
+    /// A broken server rule, found before sending: a usage error whose
+    /// message starts with the code the server would answer with.
+    pub fn rule(code: mc_rules::Code, message: impl std::fmt::Display) -> Self {
+        Self::usage(format!("{}: {message}", code.as_str()))
+    }
+
     pub fn config(message: impl Into<String>) -> Self {
         Self::new(Exit::Config, message)
     }

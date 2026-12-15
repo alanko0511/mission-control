@@ -177,7 +177,8 @@ unsafe_code = "forbid"' ''
 
 member_without_workspace_lints_fails() {
   local member status
-  for member in Cargo.toml crates/mc/Cargo.toml crates/test-support/Cargo.toml; do
+  for member in Cargo.toml crates/mc/Cargo.toml crates/mc-rules/Cargo.toml \
+    crates/test-support/Cargo.toml; do
     setup
     edit "$member" '[lints]
 workspace = true' ''
@@ -189,8 +190,8 @@ workspace = true' ''
 }
 
 new_member_without_workspace_lints_fails() {
-  edit Cargo.toml 'members = [".", "crates/mc", "crates/test-support"]' \
-    'members = [".", "crates/mc", "crates/test-support", "crates/extra"]'
+  edit Cargo.toml 'members = [".", "crates/mc", "crates/mc-rules", "crates/test-support"]' \
+    'members = [".", "crates/mc", "crates/mc-rules", "crates/test-support", "crates/extra"]'
   mkdir -p "$TREE/crates/extra"
   printf '[package]\nname = "extra"\n' >"$TREE/crates/extra/Cargo.toml"
   local status=0
@@ -346,6 +347,31 @@ e2e_third_party_action_fails() {
   expect_rule_fails "e2e uses only actions/*, docker/* and Swatinem/rust-cache actions"
 }
 
+mc_depending_on_the_server_fails() {
+  edit crates/mc/Cargo.toml '[dependencies]
+' '[dependencies]
+mission-control = { path = "../.." }
+'
+  expect_rule_fails "crates/mc [dependencies] name no workspace crate but mc-rules (mc stays light)"
+}
+
+mc_rules_with_a_dependency_fails() {
+  edit crates/mc-rules/Cargo.toml '[dependencies]
+' '[dependencies]
+serde = "1"
+'
+  expect_rule_fails "crates/mc-rules has no dependencies (std only; mc and the server share it)"
+}
+
+dockerignore_excluding_a_member_fails() {
+  local member
+  for member in crates crates/mc crates/mc-rules; do
+    setup
+    printf '%s\n' "$member" >>"$TREE/.dockerignore"
+    expect_rule_fails ".dockerignore keeps crates/ (cargo resolves every workspace member)"
+  done
+}
+
 for t in \
   the_repository_config_passes \
   event_data_in_a_run_block_fails \
@@ -357,6 +383,9 @@ for t in \
   workspace_lints_table_removed_fails \
   member_without_workspace_lints_fails \
   new_member_without_workspace_lints_fails \
+  mc_depending_on_the_server_fails \
+  mc_rules_with_a_dependency_fails \
+  dockerignore_excluding_a_member_fails \
   ci_compose_port_off_loopback_fails \
   ci_compose_real_looking_secret_fails \
   ci_compose_secret_without_example_default_fails \

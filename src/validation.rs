@@ -1,14 +1,14 @@
-//! What the server requires of uploads and records.
+//! What the server requires of uploads and records: the rules themselves
+//! live in `mc_rules` (shared with the `mc` client); this module gives
+//! them the server's typed [`Rejection`]s and messages.
 
 use crate::description::{Description, DescriptionError};
 use crate::ingest::Metadata;
 
-/// Most digits after the decimal point: `records.amount` is
-/// `numeric(19, 4)`, which would silently round a fifth one.
-pub const MAX_DECIMAL_PLACES: usize = 4;
-/// Most digits before the decimal point (leading zeros not counted):
-/// `numeric(19, 4)` leaves 15, and more would overflow the column.
-pub const MAX_INTEGER_DIGITS: usize = 15;
+use mc_rules::{AmountProblem, DocumentAmount, DocumentProblem};
+pub use mc_rules::{
+    Code, MAX_DECIMAL_PLACES, MAX_INTEGER_DIGITS, currency_code, is_closing_balance, is_decimal,
+};
 
 /// Why an amount is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -21,58 +21,21 @@ pub enum AmountError {
     TooLarge(String),
 }
 
-/// `-?digits(.digits)?`
-pub fn is_decimal(value: &str) -> bool {
-    let (whole, fraction) = split_decimal(value);
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    digits(whole) && fraction.is_none_or(digits)
-}
-
-/// The digits before and after the point, without the sign.
-fn split_decimal(value: &str) -> (&str, Option<&str>) {
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
-    match unsigned.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (unsigned, None),
+impl AmountError {
+    pub fn new(problem: AmountProblem, value: &str) -> Self {
+        let value = value.to_owned();
+        match problem {
+            AmountProblem::NotDecimal => AmountError::NotDecimal(value),
+            AmountProblem::TooPrecise => AmountError::TooPrecise(value),
+            AmountProblem::TooLarge => AmountError::TooLarge(value),
+        }
     }
 }
 
 /// Check a trimmed amount: a decimal number that fits the stored precision
 /// exactly (no rounding, no overflow).
 pub fn check_amount(value: &str) -> Result<(), AmountError> {
-    if !is_decimal(value) {
-        return Err(AmountError::NotDecimal(value.to_owned()));
-    }
-    let (whole, fraction) = split_decimal(value);
-    if fraction.is_some_and(|f| f.len() > MAX_DECIMAL_PLACES) {
-        return Err(AmountError::TooPrecise(value.to_owned()));
-    }
-    if whole.trim_start_matches('0').len() > MAX_INTEGER_DIGITS {
-        return Err(AmountError::TooLarge(value.to_owned()));
-    }
-    Ok(())
-}
-
-/// The stable `code` of a rejection in the `/api/v1` error shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Code {
-    InvalidRequest,
-    DescriptionRequired,
-    AmountsRequired,
-    InvalidAmount,
-    InvalidCurrency,
-}
-
-impl Code {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Code::InvalidRequest => "invalid_request",
-            Code::DescriptionRequired => "description_required",
-            Code::AmountsRequired => "amounts_required",
-            Code::InvalidAmount => "invalid_amount",
-            Code::InvalidCurrency => "invalid_currency",
-        }
-    }
+    mc_rules::check_amount(value).map_err(|problem| AmountError::new(problem, value))
 }
 
 /// Why an upload or a record was refused (HTTP 400). Each variant has
@@ -141,29 +104,6 @@ pub enum CurrencyError {
     Missing,
 }
 
-/// The ISO 4217 code in `raw` (trimmed, upper-cased), if it is one.
-pub fn currency_code(raw: &str) -> Option<String> {
-    let code = raw.trim().to_ascii_uppercase();
-    (code.len() == 3 && code.bytes().all(|c| c.is_ascii_uppercase())).then_some(code)
-}
-
-/// Document types that must carry amounts (matched trimmed, any case).
-const NEEDS_AN_AMOUNT: [&str; 3] = ["bill", "invoice", "receipt"];
-const STATEMENT: &str = "statement";
-/// Labels that mark a statement's closing balance, compared in lower
-/// case with `_`, `-` and runs of whitespace read as one space.
-const CLOSING_BALANCE_LABELS: [&str; 3] = ["balance", "closing balance", "closing"];
-
-/// Whether an amount label names a closing balance.
-pub fn is_closing_balance(label: Option<&str>) -> bool {
-    let Some(label) = label else {
-        return false;
-    };
-    let words = label.to_lowercase().replace(['_', '-'], " ");
-    let normalized = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    CLOSING_BALANCE_LABELS.contains(&normalized.as_str())
-}
-
 /// Check what a new document from a bot or the web UI must carry: a
 /// description; amounts that fit the stored precision; at least one amount
 /// for a bill, invoice or receipt; a closing balance for a statement.
@@ -176,28 +116,27 @@ pub fn check_new_document(
     if let Err(e) = description {
         return Err(Rejection::Description(e.clone()));
     }
-    for amount in &metadata.amounts {
-        check_amount(amount.amount.trim()).map_err(Rejection::InvalidAmount)?;
-    }
-    let doc_type = metadata
-        .doc_type
-        .as_deref()
-        .map(|t| t.trim().to_lowercase())
-        .unwrap_or_default();
-    if NEEDS_AN_AMOUNT.contains(&doc_type.as_str()) && metadata.amounts.is_empty() {
-        return Err(Rejection::AmountsRequired(MissingAmount::Document(
-            doc_type,
-        )));
-    }
-    if doc_type == STATEMENT
-        && !metadata
-            .amounts
-            .iter()
-            .any(|a| is_closing_balance(a.label.as_deref()))
-    {
-        return Err(Rejection::AmountsRequired(MissingAmount::ClosingBalance));
-    }
-    Ok(())
+    let amounts: Vec<DocumentAmount> = metadata
+        .amounts
+        .iter()
+        .map(|a| DocumentAmount {
+            label: a.label.as_deref(),
+            amount: &a.amount,
+        })
+        .collect();
+    mc_rules::check_document_amounts(metadata.doc_type.as_deref(), &amounts).map_err(|problem| {
+        match problem {
+            DocumentProblem::InvalidAmount { amount, problem } => {
+                Rejection::InvalidAmount(AmountError::new(problem, &amount))
+            }
+            DocumentProblem::AmountRequired { doc_type } => {
+                Rejection::AmountsRequired(MissingAmount::Document(doc_type))
+            }
+            DocumentProblem::ClosingBalanceRequired => {
+                Rejection::AmountsRequired(MissingAmount::ClosingBalance)
+            }
+        }
+    })
 }
 
 #[cfg(test)]

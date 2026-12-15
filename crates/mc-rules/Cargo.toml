@@ -1,0 +1,15 @@
+[package]
+name = "mc-rules"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The rules mission-control applies to new documents and records, shared by the server and mc"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+# std only: the server and the light `mc` client both depend on it, so it
+# must never pull anything in.
+[dependencies]

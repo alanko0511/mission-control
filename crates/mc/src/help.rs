@@ -141,12 +141,32 @@ what the document is, who it is from, the date or period it covers and
 anything notable (amount due, deadline, account). At most 2000 characters.
 
 Add every amount on the document with --amount AMT[:CUR[:LABEL]] (repeat the
-flag for each): AMT is a decimal (negative for money out), CUR a 3-letter
-currency code, LABEL a short word like total, due, tax or balance. CUR may
-be left out when --currency gives a default.
+flag for each): AMT is a decimal (negative for money out) with at most 4 decimal
+places and 15 digits before the point, CUR a 3-letter currency code, LABEL a
+short word like total, due, tax or balance. CUR may be left out when
+--currency gives a default. LABEL balance marks a statement's closing balance
+(\"closing balance\" and \"closing\" work too).
+
+The server's rules for a new document, which mc checks itself first: a broken
+rule is exit 2 before anything is sent, with the server's code first in the
+message (e.g. \"mc: amounts_required: a bill needs at least one --amount\").
+  description_required  --description is missing or blank
+  invalid_amount        AMT is not a decimal like -12.50, or has more than 4
+                        decimal places (1.00000 counts as 5) or more than 15
+                        digits before the point
+  invalid_currency      CUR is not a 3-letter code, or there is no CUR and
+                        no --currency
+  amounts_required      bill, invoice and receipt need at least one --amount;
+                        a statement needs its closing balance, written
+                        --amount AMT:CUR:balance (e.g. 2726.46:CAD:balance)
+--doc-type is matched trimmed and in any case. Whatever the server refuses on
+its own (e.g. an empty file) comes back as exit 7 with its code and message.
+mc checks every upload, even of bytes already stored (the server returns such
+a duplicate without these checks).
 
 --dry-run checks everything locally (file readable, description, dates,
-amounts) and prints the request instead of sending it; it needs no server.";
+amounts, the rules above) and prints the request instead of sending it; it
+needs no server.";
 
 pub fn upload() -> String {
     page(
@@ -197,7 +217,18 @@ Record fields:
   counterparty, description, period_start, period_end (YYYY-MM-DD),
   account       {\"institution\": \"Example Bank\", \"name\": \"Chequing\"}
   document_id   id of the stored document the record comes from
-  data          any other values, as a JSON object";
+  data          any other values, as a JSON object
+
+transaction, balance, bill, order and tax_room need an amount and a currency;
+usage does not. mc checks the server's money rules itself first: a broken
+rule is exit 2 before anything is sent, with the server's code first in the
+message (e.g. \"mc: amounts_required: records[0]: ...\"):
+  amounts_required   a record of those kinds has no amount
+  invalid_amount     not a decimal like \"-12.50\", or more than 4 decimal
+                     places or 15 digits before the point
+  invalid_currency   not a 3-letter code, or an amount without a currency
+Everything else (kinds, ids, dates, document ids) the server checks: exit 7
+with its code and message.";
 
 pub fn records_add() -> String {
     page(

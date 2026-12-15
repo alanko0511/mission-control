@@ -877,7 +877,7 @@ def check_docker():
     for entry in ("target", ".git", ".env", "data"):
         check(any(line.strip("/") == entry for line in ignored), f".dockerignore excludes {entry}")
     check(
-        not any(line.strip("/") in ("crates", "crates/mc") for line in ignored),
+        not any(line.strip("/") in ("crates", "crates/mc", "crates/mc-rules") for line in ignored),
         ".dockerignore keeps crates/ (cargo resolves every workspace member)",
     )
 
@@ -914,6 +914,31 @@ WORKSPACE_LINTS = {
 # place instead of fixed.
 SUPPRESSION = re.compile(r"#!?\[\s*(?:cfg_attr\s*\(.*\b)?(?:allow|expect)\s*\(")
 NOT_SOURCE = {".git", "target"}
+
+
+def check_light_client():
+    """mc is a light client: at run time it may share only the std-only
+    rules crate with the server, never the server crate itself."""
+    try:
+        mc = tomllib.loads(text("crates/mc/Cargo.toml"))
+        rules = tomllib.loads(text("crates/mc-rules/Cargo.toml"))
+    except tomllib.TOMLDecodeError as e:
+        failures.append(f"crates/mc and crates/mc-rules have valid Cargo.toml files ({e})")
+        return
+    local = sorted(
+        name
+        for name, spec in mc.get("dependencies", {}).items()
+        if isinstance(spec, dict) and "path" in spec and name != "mc-rules"
+    )
+    check(
+        not local and "mission-control" not in mc.get("dependencies", {}),
+        "crates/mc [dependencies] name no workspace crate but mc-rules (mc stays light)"
+        + (f": {', '.join(local)}" if local else ""),
+    )
+    check(
+        not rules.get("dependencies") and not rules.get("build-dependencies"),
+        "crates/mc-rules has no dependencies (std only; mc and the server share it)",
+    )
 
 
 def check_rust_lints():
@@ -966,6 +991,7 @@ def main():
     check_docker()
     check_env_example()
     check_rust_lints()
+    check_light_client()
     for rule in failures:
         print(f"FAIL: {rule}")
     if failures:

@@ -7,6 +7,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use mc_rules::{AmountProblem, Code, DocumentAmount, DocumentProblem};
+
 use crate::cli::{UploadArgs, join_tags};
 use crate::error::{Error, Result};
 
@@ -20,22 +22,41 @@ pub struct Amount {
 }
 
 /// `AMT[:CUR[:LABEL]]`, the currency defaulting to `default_currency`.
+/// Checks what the server checks of every amount before anything else:
+/// AMT is a decimal (`invalid_amount`), CUR an ISO code (`invalid_currency`).
+/// Whether AMT fits the stored precision is checked later, in
+/// [`Prepared::new`], where the server checks it.
 pub fn parse_amount(value: &str, default_currency: Option<&str>) -> Result<Amount> {
     let mut parts = value.splitn(3, ':');
     let amount = parts.next().unwrap_or_default().trim();
-    crate::cli::decimal(amount).map_err(|e| Error::usage(format!("--amount {value:?}: {e}")))?;
+    if !mc_rules::is_decimal(amount) {
+        return Err(Error::rule(
+            Code::InvalidAmount,
+            format!(
+                "--amount {value:?}: {}",
+                amount_problem(amount, AmountProblem::NotDecimal)
+            ),
+        ));
+    }
     let currency = parts
         .next()
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .or(default_currency)
         .ok_or_else(|| {
-            Error::usage(format!(
-                "--amount {value:?} has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency"
-            ))
+            Error::rule(
+                Code::InvalidCurrency,
+                format!(
+                    "--amount {value:?} has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency"
+                ),
+            )
         })?;
-    let currency =
-        currency_code(currency).map_err(|e| Error::usage(format!("--amount {value:?}: {e}")))?;
+    let currency = mc_rules::currency_code(currency).ok_or_else(|| {
+        Error::rule(
+            Code::InvalidCurrency,
+            format!("--amount {value:?}: currency {currency:?} is not a 3-letter code like CAD"),
+        )
+    })?;
     let label = parts
         .next()
         .map(str::trim)
@@ -48,16 +69,63 @@ pub fn parse_amount(value: &str, default_currency: Option<&str>) -> Result<Amoun
     })
 }
 
-/// An ISO 4217 code, uppercased.
-pub fn currency_code(value: &str) -> std::result::Result<String, String> {
-    let code = value.trim().to_ascii_uppercase();
-    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) {
-        Ok(code)
-    } else {
-        Err(format!(
-            "currency {value:?} is not a 3-letter code like CAD"
-        ))
+/// Why `amount` is unusable, in mc's words.
+pub fn amount_problem(amount: &str, problem: AmountProblem) -> String {
+    match problem {
+        AmountProblem::NotDecimal => format!("{amount:?} is not a decimal number like -12.50"),
+        AmountProblem::TooPrecise => format!(
+            "{amount:?} has more than {} decimal places",
+            mc_rules::MAX_DECIMAL_PLACES
+        ),
+        AmountProblem::TooLarge => format!(
+            "{amount:?} has more than {} digits before the decimal point",
+            mc_rules::MAX_INTEGER_DIGITS
+        ),
     }
+}
+
+/// The server's rules for a new document's description and amounts, in
+/// its order (amount and currency formats come first, in
+/// [`parse_amount`]).
+fn check_document(args: &UploadArgs, amounts: &[Amount]) -> Result<String> {
+    let description = args.description.as_deref().ok_or_else(|| {
+        Error::rule(
+            Code::DescriptionRequired,
+            "--description is required: one or two plain sentences saying what the document is",
+        )
+    })?;
+    let description = mc_rules::check_description(description)
+        .map_err(|problem| Error::rule(problem.code(), crate::cli::description_problem(problem)))?;
+    let checked: Vec<DocumentAmount> = amounts
+        .iter()
+        .map(|a| DocumentAmount {
+            label: a.label.as_deref(),
+            amount: &a.amount,
+        })
+        .collect();
+    mc_rules::check_document_amounts(args.doc_type.as_deref(), &checked).map_err(|problem| {
+        let message = match &problem {
+            DocumentProblem::InvalidAmount { amount, problem } => {
+                format!("--amount {}", amount_problem(amount, *problem))
+            }
+            DocumentProblem::AmountRequired { doc_type } => {
+                let article = if doc_type.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                format!(
+                    "{article} {doc_type} needs at least one --amount, e.g. --amount 42.50:CAD:total"
+                )
+            }
+            DocumentProblem::ClosingBalanceRequired => "a statement needs its closing balance: \
+                 an --amount labelled balance, e.g. --amount 2726.46:CAD:balance \
+                 (\"closing balance\" and \"closing\" work too)"
+                .to_owned(),
+        };
+        Error::rule(problem.code(), message)
+    })?;
+    Ok(description.to_owned())
 }
 
 /// A validated upload, ready to send or to show.
@@ -79,7 +147,8 @@ impl Prepared {
         let bytes = std::fs::read(&args.file)
             .map_err(|e| Error::usage(format!("cannot read {}: {e}", args.file.display())))?;
         let filename = file_name(&args.file)?;
-        let mut fields = vec![("description", args.description.clone())];
+        let description = check_document(args, &amounts)?;
+        let mut fields = vec![("description", description)];
         let optional = [
             ("title", args.title.clone()),
             ("doc_type", args.doc_type.clone()),

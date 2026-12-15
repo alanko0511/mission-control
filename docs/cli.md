@@ -157,8 +157,42 @@ search amounts as JSON numbers plus an internal `occurred_on_ts` field.
 | 9 | download failed its SHA-256 check; the partial file is deleted |
 
 On a server rejection, stderr carries the status and the server's code and
-message, e.g. `mc: HTTP 400 amounts_required: doc_type "bill" needs at least
-one amount, ...`; the codes are listed in [api.md](api.md#errors).
+message, e.g. `mc: HTTP 400 invalid_request: the file is empty`; the codes
+are listed in [api.md](api.md#errors).
+
+## Rules checked before sending
+
+`mc upload` (also with `--dry-run`) and `mc records add` check the
+server's rules for new documents and records themselves, before reading
+the token or making any request. A broken rule is exit 2, with the
+server's code first in the message:
+
+```
+mc: amounts_required: a bill needs at least one --amount, e.g. --amount 42.50:CAD:total
+mc: invalid_amount: --amount "12,50": "12,50" is not a decimal number like -12.50
+mc: amounts_required: records[0]: kind "balance" needs an "amount" and a "currency", ...
+```
+
+| code | `mc upload` | `mc records add` |
+|---|---|---|
+| `description_required` | `--description` missing or blank | |
+| `amounts_required` | `--doc-type` `bill`, `invoice` or `receipt` (trimmed, any case) without an `--amount`; `statement` without its closing balance, written `--amount AMT:CUR:balance` (`closing balance` and `closing` work too) | a `transaction`, `balance`, `bill`, `order` or `tax_room` record without `amount` (`usage` needs none) |
+| `invalid_amount` | AMT not a decimal like `-12.50`, or more than 4 decimal places (`1.00000` counts as 5) or 15 digits before the point | the same for `amount` |
+| `invalid_currency` | CUR not a 3-letter code, or no CUR and no `--currency` | `currency` not a 3-letter code, or an `amount` without one |
+
+The rules are not a copy: mc and the server both call the `mc-rules`
+crate (`crates/mc-rules`), in the server's order, so a request breaking
+several rules gets the same code from both (`crates/mc/tests/parity.rs`
+checks this against the real server). The server stays authoritative:
+it checks every request again, and what it refuses on its own (an empty
+file, an unknown record kind, a bad date) still comes back as exit 7.
+Two differences are deliberate: the server does not apply these rules to
+inbox drops or to a re-upload of bytes it already stores (it returns the
+existing document), but mc cannot know what is stored, so it checks every
+upload; and in a batch with several broken records, mc and the server may
+name different ones first when one of them breaks a rule mc does not
+check. mc has no flag to skip its checks; to send such a request anyway,
+use the API directly ([api.md](api.md)).
 
 ## For AI agents
 
