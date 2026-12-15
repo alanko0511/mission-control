@@ -83,6 +83,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # The repo hygiene check reads the commit messages of the range.
+          fetch-depth: 0
       - name: Install actionlint
         run: |
           set -euo pipefail
@@ -110,9 +112,18 @@ jobs:
         run: |
           actionlint --version | head -n 1
           shellcheck --version | grep '^version:'
-      - name: Compose, workflows, shell scripts and deploy.sh tests
+      - name: Compose, workflows, shell scripts, deploy.sh tests and repo hygiene
+        # Pull request text and commit shas reach the script only through
+        # env: (never expanded inside run:). On push the PR fields are empty
+        # and the range is before..after. The hygiene check prints locations
+        # and pattern numbers only, never what matched (run logs are public).
         env:
           CHECK_CONFIG_STRICT: "1"
+          HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
+          HYGIENE_PR_TITLE: ${{ github.event.pull_request.title }}
+          HYGIENE_PR_BODY: ${{ github.event.pull_request.body }}
+          HYGIENE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HYGIENE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: scripts/check-config.sh
 
   # Pull requests: a dry run (build the image, no GHCR login, no push).

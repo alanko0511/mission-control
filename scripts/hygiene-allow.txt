@@ -1,0 +1,24 @@
+# Exceptions to the repo hygiene check (scripts/check_hygiene.py).
+#
+# One entry per line:   <path-glob> <selector> <reason>
+#   path-glob  a path from the repository root; fnmatch syntax, `*` also
+#              matches `/`. An entry exempts only the files it matches.
+#   selector   a public pattern name (rfc1918-ip, cgnat-ip, tailnet-host,
+#              private-hostname, home-path, email, ssh-url, github-token,
+#              tailscale-key, private-key), private:N for line N of the
+#              private denylist, or private:* for all private patterns.
+#   reason     why the exception is safe; required. Never describe what a
+#              private pattern matches.
+# Blank lines and lines starting with # are ignored. A malformed line, a
+# missing reason or an entry for a public pattern that no longer exempts
+# anything fails the check. There is no inline or global way to disable it.
+
+migrations/20261213000001_people_accounts.sql private:* applied migration, checksummed by sqlx, cannot be edited
+
+# The checker's own tests need synthetic examples of what it flags.
+scripts/test-hygiene.sh rfc1918-ip synthetic test fixtures for the hygiene check
+scripts/test-hygiene.sh cgnat-ip synthetic test fixtures for the hygiene check
+scripts/test-hygiene.sh tailnet-host synthetic test fixtures for the hygiene check
+scripts/test-hygiene.sh private-hostname synthetic test fixtures for the hygiene check
+scripts/test-hygiene.sh home-path synthetic test fixtures for the hygiene check
+scripts/test-hygiene.sh email synthetic test fixtures for the hygiene check

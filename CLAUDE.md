@@ -1,4 +1,4 @@
-# mission-control: notes for Claude Code
+# mission-control: notes for coding agents
 
 ## We work test-first
 
@@ -22,14 +22,16 @@ only personal name is the copyright line in `LICENSE`. Real hostnames,
 IPs, usernames, bot names and secrets live outside the repo; only
 `.env.example` is committed. The one exception is the default image path
 `ghcr.io/alanko0511/mission-control` in `compose.yaml` and the docs;
-workflows use `ghcr.io/${{ github.repository }}`.
+workflows use `ghcr.io/${{ github.repository }}`. `scripts/check_hygiene.py`
+enforces this (public patterns plus a private denylist in CI); exceptions
+go in `scripts/hygiene-allow.txt` with a reason, see CONTRIBUTING.md.
 
 ## Checks
 
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres  # role that can CREATE DATABASE
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh; CI runs it with CHECK_CONFIG_STRICT=1
+scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh, repo hygiene; CI runs it with CHECK_CONFIG_STRICT=1
 ```
 
 Integration tests use `#[sqlx::test]` (a throwaway database per test),
