@@ -200,3 +200,22 @@ fn endpoint_url(raw: &str) -> Result<String> {
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_redacted_in_debug_and_display() {
+        let config = Config {
+            endpoint: "https://mc.example.com".into(),
+            token: Token::new("  mc_secret_value \n").unwrap(),
+        };
+        assert_eq!(config.token.expose(), "mc_secret_value");
+        for shown in [format!("{config:?}"), format!("{}", config.token)] {
+            assert!(!shown.contains("mc_secret_value"), "{shown}");
+            assert!(shown.contains("redacted"), "{shown}");
+        }
+        assert!(Token::new(" \n").is_none());
+    }
+}

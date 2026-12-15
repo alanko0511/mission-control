@@ -6,6 +6,7 @@ mod config;
 mod download;
 mod error;
 mod exit;
+mod help;
 mod upload;
 
 use std::io::Write;

@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::exit;
+use crate::{exit, help};
 
 const ABOUT: &str = "Client for a mission-control server: a self-hosted warehouse of \
 documents and financial records";
@@ -86,12 +86,12 @@ Output:
 pub struct Cli {
     /// Server base URL, e.g. https://mc.example.com (overrides MC_ENDPOINT
     /// and the config file).
-    #[arg(long, global = true, value_name = "URL")]
+    #[arg(long, global = true, value_name = "URL", display_order = 900)]
     pub endpoint: Option<String>,
     /// File holding the API token (overrides MC_TOKEN, MC_TOKEN_FILE and
     /// the config file). There is no flag for the token itself: command
     /// lines are visible to other users.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH", display_order = 901)]
     pub token_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub command: Command,
@@ -100,26 +100,32 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Full-text search over documents and records.
+    #[command(long_about = help::SEARCH, after_long_help = help::search())]
     Search(SearchArgs),
     /// Print one document: metadata, description, text and linked records.
+    #[command(long_about = help::GET, after_long_help = help::get())]
     Get {
         /// Document id.
         id: i64,
     },
     /// Download a document's original file, verified by SHA-256.
+    #[command(long_about = help::DOWNLOAD, after_long_help = help::download())]
     Download {
         /// Document id.
         id: i64,
-        /// File or directory to write to, or - for stdout.
+        /// File or existing directory to write to (default: the server's file
+        /// name in the current directory), or - for stdout.
         #[arg(long, value_name = "PATH")]
         out: Option<std::path::PathBuf>,
-        /// Overwrite an existing file.
+        /// Overwrite an existing file (without it, mc refuses and exits 2).
         #[arg(long)]
         force: bool,
     },
     /// Upload a document file with a description and metadata.
+    #[command(long_about = help::UPLOAD, after_long_help = help::upload())]
     Upload(UploadArgs),
     /// Replace a document's description.
+    #[command(long_about = help::DESCRIBE, after_long_help = help::describe())]
     Describe {
         /// Document id.
         id: i64,
@@ -152,40 +158,48 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum RecordsCommand {
     /// Add or update a batch of records from a JSON file or stdin.
+    #[command(long_about = help::RECORDS_ADD, after_long_help = help::records_add())]
     Add {
-        /// JSON file; "-" or nothing reads stdin.
+        /// JSON file with {"records": [...]} or an array; - or nothing reads
+        /// stdin.
         #[arg(value_name = "FILE")]
         file: Option<std::path::PathBuf>,
     },
     /// List stored records, filtered, sorted and paged.
+    #[command(long_about = help::RECORDS_LIST, after_long_help = help::records_list())]
     List(Box<RecordsListArgs>),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum DocumentsCommand {
     /// List document metadata (no text), filtered, sorted and paged.
+    #[command(long_about = help::DOCUMENTS_LIST, after_long_help = help::documents_list())]
     List(DocumentsListArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ReportCommand {
     /// Money out per counterparty and currency over a period.
+    #[command(long_about = help::SPENDING, after_long_help = help::spending())]
     Spending(SpendingArgs),
     /// One record kind's totals per month and currency.
+    #[command(long_about = help::MONTHLY, after_long_help = help::monthly())]
     Monthly(MonthlyArgs),
     /// The latest balance per account and currency as of a date.
+    #[command(long_about = help::BALANCES, after_long_help = help::balances())]
     Balances(BalancesArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AccountsCommand {
     /// List accounts with their record counts and first and last record dates.
+    #[command(long_about = help::ACCOUNTS_LIST, after_long_help = help::accounts_list())]
     List(Paging),
 }
 
 #[derive(Debug, clap::Args)]
 pub struct Paging {
-    /// Rows to return, 1 to 500 (default 50).
+    /// Rows to return: 1 to 500 (default 50, max 500).
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..=MAX_LIMIT))]
     pub limit: Option<i64>,
     /// Rows to skip, for the next page (default 0).
@@ -280,13 +294,14 @@ pub struct SearchArgs {
     /// Latest document or record date, YYYY-MM-DD (inclusive).
     #[arg(long, value_parser = date, value_name = "YYYY-MM-DD")]
     pub to: Option<String>,
-    /// Smallest amount.
+    /// Smallest amount, e.g. -100 (documents match if any of their amounts
+    /// does).
     #[arg(long, value_name = "AMOUNT", allow_hyphen_values = true)]
     pub min_amount: Option<f64>,
     /// Largest amount.
     #[arg(long, value_name = "AMOUNT", allow_hyphen_values = true)]
     pub max_amount: Option<f64>,
-    /// Hits per index.
+    /// Hits per index: 1 to 100 (default 20).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub limit: Option<u32>,
 }
@@ -435,7 +450,8 @@ pub struct DocumentsListArgs {
     /// Correspondent, exact (e.g. "Example Utility").
     #[arg(long, value_name = "NAME")]
     pub correspondent: Option<String>,
-    /// Tags the document must all have: comma-separated and/or repeated.
+    /// Tags the document must all have: comma-separated and/or repeated,
+    /// e.g. --tags power,house.
     #[arg(long, value_name = "TAG[,TAG...]")]
     pub tags: Vec<String>,
     /// Who supplied it: a bot name, inbox or ui, exact.
@@ -563,7 +579,9 @@ pub fn description(value: &str) -> Result<String, String> {
 pub struct UploadArgs {
     /// The file to upload.
     pub file: std::path::PathBuf,
-    /// What the document is: required, plain text, at most 2000 characters.
+    /// Required. One or two plain sentences: what the document is, who it
+    /// is from, the date or period it covers, anything notable. At most
+    /// 2000 characters.
     #[arg(long, value_parser = description, value_name = "TEXT")]
     pub description: String,
     /// Title.
@@ -578,10 +596,15 @@ pub struct UploadArgs {
     /// Who the document is from or about, e.g. "Example Utility".
     #[arg(long, value_name = "NAME")]
     pub correspondent: Option<String>,
-    /// Tags: comma-separated and/or repeated.
+    /// Tags: comma-separated and/or repeated, e.g. --tags power,house or
+    /// --tags power --tags house.
     #[arg(long, value_name = "TAG[,TAG...]")]
     pub tags: Vec<String>,
-    /// An amount on the document, AMT[:CUR[:LABEL]]; repeatable.
+    /// An amount on the document, AMT[:CUR[:LABEL]]; repeat the flag for
+    /// each amount. AMT is a decimal (negative for money out), CUR a
+    /// 3-letter code (default: --currency), LABEL a word like total, due or
+    /// tax. Examples: --amount 61.20:CAD:due, --amount -5.00:CAD:refund,
+    /// --amount 42.50 --currency CAD.
     #[arg(long, value_name = "AMT[:CUR[:LABEL]]", allow_hyphen_values = true)]
     pub amount: Vec<String>,
     /// Currency for --amount values that give none, e.g. CAD.

@@ -59,3 +59,29 @@ pub fn table() -> String {
     }
     out
 }
+/// A short list of the codes one command can return (0 and 1 are implied).
+pub fn summary(codes: &[Exit]) -> String {
+    let list: Vec<String> = codes
+        .iter()
+        .map(|exit| format!("{} {}", exit.code(), short(*exit)))
+        .collect();
+    format!(
+        "Exit codes: 0 ok, {}; 1 unexpected error (full table: mc --help).",
+        list.join(", ")
+    )
+}
+
+fn short(exit: Exit) -> &'static str {
+    match exit {
+        Exit::Ok => "ok",
+        Exit::Other => "unexpected error",
+        Exit::Usage => "usage error",
+        Exit::Config => "config error",
+        Exit::Network => "network error",
+        Exit::Auth => "auth error (401/403)",
+        Exit::NotFound => "not found",
+        Exit::Invalid => "invalid request",
+        Exit::Server => "server error",
+        Exit::Checksum => "SHA-256 mismatch",
+    }
+}
