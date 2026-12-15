@@ -30,6 +30,7 @@ use serde::Serialize;
 use crate::http::error::ApiError;
 use crate::http::upload_form::FormError;
 use crate::ingest::IngestError;
+use crate::listing::ListError;
 use crate::records::RecordsError;
 
 #[derive(Debug)]
@@ -170,5 +171,14 @@ impl From<RecordsError> for V1Error {
 impl From<sqlx::Error> for V1Error {
     fn from(e: sqlx::Error) -> Self {
         V1Error::Internal(format!("database: {e}"))
+    }
+}
+
+impl From<ListError> for V1Error {
+    fn from(e: ListError) -> Self {
+        match e {
+            ListError::Invalid(message) => V1Error::invalid(message),
+            ListError::Database(e) => e.into(),
+        }
     }
 }

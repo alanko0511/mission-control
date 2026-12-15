@@ -12,6 +12,7 @@ pub mod healthcheck;
 pub mod http;
 pub mod inbox;
 pub mod ingest;
+pub mod listing;
 pub mod mcp;
 pub mod operations;
 pub mod originals;

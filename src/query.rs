@@ -12,6 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::listing::money;
+
 type Row = serde_json::Map<String, serde_json::Value>;
 
 /// Limits and privileges for bot queries.
@@ -83,15 +85,6 @@ pub enum Preset {
 
 fn default_kind() -> String {
     "transaction".to_owned()
-}
-
-/// `numeric` as text with at least two decimals and no trailing zeros
-/// beyond them: 80 -> "80.00", 1.2345 -> "1.2345".
-fn money(expr: &str) -> String {
-    format!(
-        "CASE WHEN scale(trim_scale({expr})) <= 2 THEN round({expr}, 2) \
-         ELSE trim_scale({expr}) END::text"
-    )
 }
 
 /// Run a preset.

@@ -22,6 +22,7 @@ use crate::documents::{self, Document};
 use crate::operations::{
     self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentView, SearchParams, SearchView,
 };
+use crate::records::{self, RecordList};
 use error::V1Error;
 use extract::{Path, Query, Read, Write};
 
@@ -36,7 +37,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/documents/{id}", get(get_document))
         .route("/documents/{id}/file", get(download))
         .route("/documents/{id}/description", put(set_description))
-        .route("/records", axum::routing::post(add_records))
+        .route("/records", get(list_records).post(add_records))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }
@@ -209,4 +210,14 @@ async fn add_records(
     extract::Json(params): extract::Json<AddRecordsParams>,
 ) -> Result<Json<AddRecordsResult>, V1Error> {
     Ok(Json(operations::add_records(&state, &bot, params).await?))
+}
+
+/// `GET /api/v1/records`: stored records, filtered and paged (see
+/// [`records::ListParams`]).
+async fn list_records(
+    State(state): State<AppState>,
+    _: Read,
+    Query(params): Query<records::ListParams>,
+) -> Result<Json<RecordList>, V1Error> {
+    Ok(Json(records::list(&state.db, params).await?))
 }

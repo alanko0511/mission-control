@@ -1,0 +1,308 @@
+//! The read-only list and report endpoints under `/api/v1` (records,
+//! accounts, documents, spending, monthly, balances) through the router.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::api::Api;
+use mission_control::ingest::Metadata;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+fn record(kind: &str, external_id: &str, date: &str, amount: &str) -> Value {
+    json!({
+        "kind": kind, "external_id": external_id, "occurred_on": date,
+        "amount": amount, "currency": "CAD"
+    })
+}
+
+/// Records of `body` by `external_id`, in order.
+fn ids(body: &Value, list: &str) -> Vec<String> {
+    body[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list}: {body}"))
+        .iter()
+        .map(|r| r["external_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test]
+async fn records_lists_every_field_newest_first(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let document = api
+        .add("feb.pdf", b"%PDF-1.4 feb", Metadata::default())
+        .await;
+    api.add_records(json!([
+        record("transaction", "tx-old", "2026-01-05", "-4.5"),
+        {
+            "kind": "transaction", "external_id": "tx-new", "occurred_on": "2026-02-10",
+            "period_start": "2026-02-01", "period_end": "2026-02-28",
+            "amount": "-12.3456", "currency": "CAD", "counterparty": "Example Cafe",
+            "description": "coffee", "document_id": document,
+            "account": {"institution": "Example Bank", "name": "Chequing"},
+            "data": {"category": "food"}
+        }
+    ]))
+    .await;
+
+    let reply = api.get(Some(&token), "/api/v1/records").await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(ids(&body, "records"), ["tx-new", "tx-old"]);
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["limit"], 50);
+    assert_eq!(body["offset"], 0);
+    let newest = &body["records"][0];
+    assert!(newest["id"].is_i64());
+    assert_eq!(newest["kind"], "transaction");
+    assert_eq!(newest["source"], "test-bot");
+    assert_eq!(newest["occurred_on"], "2026-02-10");
+    assert_eq!(newest["period_start"], "2026-02-01");
+    assert_eq!(newest["period_end"], "2026-02-28");
+    assert_eq!(newest["amount"], "-12.3456", "exact decimal string");
+    assert_eq!(newest["currency"], "CAD");
+    assert!(newest["account_id"].is_i64());
+    assert_eq!(newest["account"], "Example Bank / Chequing");
+    assert_eq!(newest["document_id"], document);
+    assert_eq!(newest["counterparty"], "Example Cafe");
+    assert_eq!(newest["description"], "coffee");
+    assert_eq!(newest["data"], json!({"category": "food"}));
+    assert!(newest["created_at"].is_string());
+    assert_eq!(
+        body["records"][1]["amount"], "-4.50",
+        "two decimals at least"
+    );
+    assert_eq!(body["records"][1]["account"], Value::Null);
+}
+
+/// tx-cafe (Feb, bank), tx-shop (Mar, card, other source), bal-feb, bill-mar
+/// (linked to a document). Returns the document id.
+async fn some_records(api: &Api) -> i64 {
+    let document = api
+        .add("march.pdf", b"%PDF-1.4 march", Metadata::default())
+        .await;
+    api.add_records(json!([
+        {
+            "kind": "transaction", "external_id": "tx-cafe", "occurred_on": "2026-02-10",
+            "amount": "-4.50", "currency": "CAD", "counterparty": "Example Cafe",
+            "description": "Morning coffee",
+            "account": {"institution": "Example Bank", "name": "Chequing"}
+        },
+        {
+            "kind": "transaction", "source": "card-importer", "external_id": "tx-shop",
+            "occurred_on": "2026-03-02", "amount": "-120.00", "currency": "CAD",
+            "counterparty": "Example Hardware", "description": "Paint and brushes",
+            "account": {"institution": "Example Card", "name": "Visa"}
+        },
+        {
+            "kind": "balance", "external_id": "bal-feb", "occurred_on": "2026-02-28",
+            "amount": "1520.75", "currency": "CAD",
+            "account": {"institution": "Example Bank", "name": "Chequing"}
+        },
+        {
+            "kind": "bill", "external_id": "bill-mar", "occurred_on": "2026-03-31",
+            "amount": "61.20", "currency": "CAD", "counterparty": "Example Utility",
+            "document_id": document
+        }
+    ]))
+    .await;
+    document
+}
+
+async fn record_ids(api: &Api, token: &str, query: &str) -> Vec<String> {
+    let reply = api
+        .get(Some(token), &format!("/api/v1/records?{query}"))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json());
+    ids(&reply.json(), "records")
+}
+
+#[sqlx::test]
+async fn records_filter_by_kind_source_document_and_dates(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let document = some_records(&api).await;
+
+    for (query, expected) in [
+        ("kind=transaction", vec!["tx-shop", "tx-cafe"]),
+        ("source=card-importer", vec!["tx-shop"]),
+        (&format!("document_id={document}"), vec!["bill-mar"]),
+        ("from=2026-02-28", vec!["bill-mar", "tx-shop", "bal-feb"]),
+        ("to=2026-02-28", vec!["bal-feb", "tx-cafe"]),
+        ("from=2026-02-28&to=2026-03-02", vec!["tx-shop", "bal-feb"]),
+        (
+            "kind=transaction&from=2026-03-01&source=card-importer",
+            vec!["tx-shop"],
+        ),
+        ("kind=order", vec![]),
+    ] {
+        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+    }
+}
+
+#[sqlx::test]
+async fn records_filter_by_text_account_and_amount(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_records(&api).await;
+    let accounts = api
+        .get(Some(&token), "/api/v1/records?account=example+card")
+        .await
+        .json();
+    let card_id = accounts["records"][0]["account_id"].as_i64().unwrap();
+
+    for (query, expected) in [
+        ("q=CAFE", vec!["tx-cafe"]),
+        ("q=paint", vec!["tx-shop"]),
+        ("q=example", vec!["bill-mar", "tx-shop", "tx-cafe"]),
+        ("q=100%25", vec![]),
+        ("account=bank+%2F+chequing", vec!["bal-feb", "tx-cafe"]),
+        ("account=visa", vec!["tx-shop"]),
+        (&format!("account_id={card_id}"), vec!["tx-shop"]),
+        ("min_amount=0", vec!["bill-mar", "bal-feb"]),
+        ("max_amount=-4.50", vec!["tx-shop", "tx-cafe"]),
+        (
+            "min_amount=-100&max_amount=100",
+            vec!["bill-mar", "tx-cafe"],
+        ),
+        ("q=example&account=bank&max_amount=0", vec!["tx-cafe"]),
+    ] {
+        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+    }
+}
+
+#[sqlx::test]
+async fn records_sort_and_page(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_records(&api).await;
+    api.add_records(json!([{
+        "kind": "bill", "external_id": "bill-none", "occurred_on": "2026-01-01"
+    }]))
+    .await;
+
+    for (query, expected) in [
+        (
+            "sort=date_desc",
+            vec!["bill-mar", "tx-shop", "bal-feb", "tx-cafe", "bill-none"],
+        ),
+        (
+            "sort=date_asc",
+            vec!["bill-none", "tx-cafe", "bal-feb", "tx-shop", "bill-mar"],
+        ),
+        (
+            "sort=amount_desc",
+            vec!["bal-feb", "bill-mar", "tx-cafe", "tx-shop", "bill-none"],
+        ),
+        (
+            "sort=amount_asc",
+            vec!["tx-shop", "tx-cafe", "bill-mar", "bal-feb", "bill-none"],
+        ),
+        ("sort=date_asc&limit=2", vec!["bill-none", "tx-cafe"]),
+        ("sort=date_asc&limit=2&offset=2", vec!["bal-feb", "tx-shop"]),
+        ("sort=date_asc&limit=2&offset=4", vec!["bill-mar"]),
+        ("offset=9", vec![]),
+    ] {
+        assert_eq!(record_ids(&api, &token, query).await, expected, "{query}");
+    }
+
+    let page = api
+        .get(Some(&token), "/api/v1/records?limit=500&offset=4")
+        .await
+        .json();
+    assert_eq!(
+        (&page["count"], &page["limit"], &page["offset"]),
+        (&json!(1), &json!(500), &json!(4))
+    );
+}
+
+/// Asserts `path` answers 400 `invalid_request`; returns the message.
+async fn rejected(api: &Api, token: &str, path: &str) -> String {
+    let reply = api.get(Some(token), path).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::BAD_REQUEST,
+        "{path}: {}",
+        reply.json()
+    );
+    assert_eq!(reply.error_code(), "invalid_request", "{path}");
+    reply.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[sqlx::test]
+async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    for (query, mentions) in [
+        ("from=2026-13-01", "from"),
+        ("to=yesterday", "to"),
+        ("sort=newest", "date_desc"),
+        ("sort=occurred_on%3B+DROP+TABLE+records", "sort"),
+        ("limit=501", "500"),
+        ("limit=0", "limit"),
+        ("limit=lots", "limit"),
+        ("offset=-1", "offset"),
+        ("kind=spaceship", "transaction"),
+        ("min_amount=12,50", "min_amount"),
+        ("max_amount=1e9", "max_amount"),
+        ("document_id=x", "document_id"),
+        ("from=2026-03-01&to=2026-02-01", "from"),
+        ("sql=select+1", "sql"),
+    ] {
+        let message = rejected(&api, &token, &format!("/api/v1/records?{query}")).await;
+        assert!(message.contains(mentions), "{query}: {message}");
+    }
+}
+
+/// Every list and report endpoint, for the checks they share.
+const READ_PATHS: [&str; 1] = ["/api/v1/records"];
+
+#[sqlx::test]
+async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) {
+    let api = Api::new(db);
+    let reader = api.reader().await;
+    let writer = api.writer().await;
+    for path in READ_PATHS {
+        for token in [None, Some("mc_not_a_real_token")] {
+            let reply = api.get(token, path).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(reply.error_code(), "unauthorized", "{path}");
+        }
+        let reply = api.get(Some(&reader), path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.json());
+        let reply = api.get(Some(&writer), path).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(reply.error_code(), "forbidden", "{path}");
+        let reply = api
+            .send_json("DELETE", Some(&reader), path, &json!({}))
+            .await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+    }
+}
+
+/// `x'; DROP TABLE records; --`, URL-encoded.
+const HOSTILE: &str = "x%27%3B+DROP+TABLE+records%3B+--";
+
+#[sqlx::test]
+async fn records_treat_a_hostile_filter_value_as_data(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_records(&api).await;
+    api.add_records(json!([{
+        "kind": "transaction", "external_id": "tx-odd", "occurred_on": "2026-01-02",
+        "amount": "-1.00", "currency": "CAD", "counterparty": "x'; DROP TABLE records; --"
+    }]))
+    .await;
+
+    for name in ["q", "source", "account"] {
+        let query = format!("{name}={HOSTILE}");
+        let expected: Vec<&str> = if name == "q" { vec!["tx-odd"] } else { vec![] };
+        assert_eq!(record_ids(&api, &token, &query).await, expected, "{query}");
+    }
+    assert_eq!(record_ids(&api, &token, "").await.len(), 5, "table intact");
+}
