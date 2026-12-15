@@ -66,7 +66,7 @@ Questions about money:
   Add new records with: mc records add FILE.json
 
 Output:
-  JSON on stdout (pretty-printed), errors on stderr as
+  JSON on stdout (pretty-printed; one line with --compact), errors on stderr as
   \"mc: HTTP <status> <code>: <message>\". `mc download --out -` writes the
   file's bytes to stdout instead.
 
@@ -79,6 +79,7 @@ Output:
 #[command(
     name = "mc",
     version,
+    help_template = "{name} {version}\n{about-with-newline}\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     about = ABOUT,
     long_about = LONG_ABOUT,
     after_long_help = after_long_help(),
@@ -93,6 +94,9 @@ pub struct Cli {
     /// lines are visible to other users.
     #[arg(long, global = true, value_name = "PATH", display_order = 901)]
     pub token_file: Option<std::path::PathBuf>,
+    /// Print JSON on a single line instead of pretty-printed.
+    #[arg(long, global = true, display_order = 902)]
+    pub compact: bool,
     #[command(subcommand)]
     pub command: Command,
 }

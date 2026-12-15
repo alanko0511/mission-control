@@ -21,6 +21,24 @@ fn assert_contains(text: &str, needles: &[&str]) {
 }
 
 #[tokio::test]
+async fn help_shows_the_version_and_the_version_flag() {
+    let version = format!("mc {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--help", "-h"] {
+        let home = tempfile::tempdir().unwrap();
+        let out = Mc::new(home.path()).run([flag]).await;
+        out.assert_code(0);
+        let text = out.stdout();
+        assert!(text.starts_with(&version), "{flag}:\n{text}");
+        assert_contains(&text, &["-V, --version", "--compact"]);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let out = Mc::new(home.path()).run(["--version"]).await;
+    out.assert_code(0);
+    assert_eq!(out.stdout().trim(), version);
+}
+
+#[tokio::test]
 async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
     let text = help(&[]).await;
 

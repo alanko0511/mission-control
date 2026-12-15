@@ -129,8 +129,9 @@ mc report spending --from 2026-03-01 --to 2026-03-31
 
 ## Output and exit codes
 
-Results are pretty-printed JSON on stdout (`mc download --out -` writes
-the file's bytes instead). Errors go to stderr as
+Results are pretty-printed JSON on stdout, or single-line JSON with the
+global `--compact` flag (`mc --compact search ...` or `mc search ...
+--compact`); `mc download --out -` writes the file's bytes instead. Errors go to stderr as
 `mc: HTTP <status> <code>: <message>`, using the API's
 [error codes](api.md#errors).
 
@@ -155,7 +156,8 @@ search amounts as JSON numbers plus an internal `occurred_on_ts` field.
 
 ## For AI agents
 
-Point the agent at `mc --help`. It explains what mission-control holds,
+Point the agent at `mc --help`. It starts with the client's version
+(also printed by `mc --version`) and explains what mission-control holds,
 the configuration, the upload workflow (search first, always write a
 description, add every amount) and the exit codes; each
 `mc <command> --help` lists the flags, examples and output fields. The

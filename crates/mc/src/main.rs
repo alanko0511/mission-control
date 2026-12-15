@@ -37,6 +37,7 @@ fn run(cli: Cli) -> Result<()> {
         token_file: cli.token_file,
     };
     let client = || Config::load(&flags).map(Client::new);
+    let print_json = |value: &Value| print_json(value, cli.compact);
     match cli.command {
         Command::Search(args) => print_json(&client()?.get_json("/search", &args.query())?),
         Command::Get { id } => {
@@ -133,10 +134,14 @@ fn read_batch(file: Option<&std::path::Path>) -> Result<Value> {
     }
 }
 
-/// Pretty JSON and a newline on stdout.
-fn print_json(value: &Value) -> Result<()> {
+/// JSON and a newline on stdout: pretty-printed, or on one line if `compact`.
+fn print_json(value: &Value, compact: bool) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, value)
-        .map_err(|e| Error::other(format!("cannot write output: {e}")))?;
+    if compact {
+        serde_json::to_writer(&mut stdout, value)
+    } else {
+        serde_json::to_writer_pretty(&mut stdout, value)
+    }
+    .map_err(|e| Error::other(format!("cannot write output: {e}")))?;
     writeln!(stdout).map_err(|e| Error::other(format!("cannot write output: {e}")))
 }
