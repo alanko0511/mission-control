@@ -91,14 +91,26 @@ async fn search_without_a_query_matches_everything(db: PgPool) {
     assert_eq!(out.json()["documents"].as_array().unwrap().len(), 1);
 }
 
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn search_accepts_a_limit_up_to_500(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+
+    let out = server.mc(&token).run(["search", "--limit", "500"]).await;
+
+    out.assert_code(0);
+}
+
 #[tokio::test]
-async fn malformed_dates_are_usage_errors_before_any_request() {
+async fn malformed_search_options_are_usage_errors_before_any_request() {
     let home = tempfile::tempdir().unwrap();
     // No endpoint configured: a request would be a config error (3).
     for args in [
         ["search", "--from", "2026/03/01"],
         ["search", "--to", "2026-13-01"],
         ["search", "--target", "everything"],
+        ["search", "--limit", "501"],
+        ["search", "--limit", "0"],
     ] {
         common::Mc::new(home.path()).run(args).await.assert_code(2);
     }

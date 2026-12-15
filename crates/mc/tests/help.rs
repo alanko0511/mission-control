@@ -91,7 +91,7 @@ async fn search_help() {
             "records",
             "YYYY-MM-DD",
             "--min-amount",
-            "1 to 100 (default 20)",
+            "1 to 500 (default 20)",
             "\"documents\"",
             "\"records\"",
             "\"data\"",

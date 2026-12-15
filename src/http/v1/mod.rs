@@ -24,8 +24,8 @@ use super::upload_form::{self, Fields, UploadForm};
 use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::operations::{
-    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentList, DocumentView, SearchParams,
-    SearchView,
+    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentList, DocumentView, SearchFailed,
+    SearchParams, SearchView,
 };
 use crate::records::{self, AccountList, RecordList};
 use crate::reports::{self, Balances, Monthly, Spending};
@@ -64,7 +64,7 @@ async fn not_found() -> V1Error {
 
 /// `GET /api/v1/search`: full-text search with its parameters in
 /// the query string (`query`, `target`, `type`, `source`, `date_from`,
-/// `date_to`, `amount_min`, `amount_max`, `limit`).
+/// `date_to`, `amount_min`, `amount_max`, `limit` 1 to 500).
 async fn search(
     State(state): State<AppState>,
     _: Read,
@@ -73,7 +73,10 @@ async fn search(
     operations::search(&state, params)
         .await
         .map(Json)
-        .map_err(V1Error::internal)
+        .map_err(|e| match e {
+            SearchFailed::Invalid(e) => e.into(),
+            other => V1Error::internal(other),
+        })
 }
 
 /// `GET /api/v1/documents/{id}`: metadata, description, Markdown, linked

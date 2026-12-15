@@ -212,6 +212,35 @@ async fn search_returns_records_like_the_records_list_with_exact_decimal_amounts
 }
 
 #[sqlx::test]
+async fn search_limit_is_1_to_500_like_the_lists_and_defaults_to_20(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let many: Vec<Value> = (0..150)
+        .map(|i| transaction(&format!("tx-{i}"), "-1.00"))
+        .collect();
+    api.add_records(Value::Array(many)).await;
+    let hits = |body: Value| body["records"].as_array().unwrap().len();
+
+    let default = api.get(Some(&token), "/api/v1/search").await.json();
+    assert_eq!(hits(default), 20);
+    let most = api
+        .get(Some(&token), "/api/v1/search?limit=500")
+        .await
+        .json();
+    assert_eq!(hits(most), 150);
+
+    for limit in ["0", "501"] {
+        let reply = api
+            .get(Some(&token), &format!("/api/v1/search?limit={limit}"))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "limit={limit}");
+        assert_eq!(reply.error_code(), "invalid_request");
+        let message = reply.json()["error"]["message"].to_string();
+        assert!(message.contains("between 1 and 500"), "{message}");
+    }
+}
+
+#[sqlx::test]
 async fn search_rejects_bad_parameters(db: PgPool) {
     let api = Api::new(db);
     let token = api.reader().await;

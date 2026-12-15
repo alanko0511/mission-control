@@ -9,7 +9,7 @@ use crate::description::Description;
 use crate::documents::{self, Document, DocumentSummary};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Ingested, Metadata, Upload};
-use crate::listing::{ListError, Page};
+use crate::listing::{ListError, Page, check_limit};
 use crate::records::{self, NewRecord, Record, RecordsError, Upserted};
 use crate::search::{DocumentHit, SearchError, SearchRequest, Target};
 use crate::tokens::Bot;
@@ -43,9 +43,6 @@ pub async fn get_document(state: &AppState, id: i64) -> Result<Option<DocumentVi
     }))
 }
 
-/// Most hits per index a search may ask for.
-const MAX_SEARCH_LIMIT: usize = 100;
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchParams {
@@ -73,9 +70,10 @@ pub struct SearchParams {
     /// Largest amount.
     #[serde(default)]
     pub amount_max: Option<f64>,
-    /// Hits per index, 1 to 100 (default 20).
+    /// Hits per index, 1 to [`crate::listing::MAX_LIMIT`] (default 20);
+    /// anything else is rejected, as in the lists.
     #[serde(default)]
-    pub limit: Option<usize>,
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +95,8 @@ pub struct SearchView {
 #[derive(Debug, thiserror::Error)]
 pub enum SearchFailed {
     #[error(transparent)]
+    Invalid(#[from] ListError),
+    #[error(transparent)]
     Index(#[from] SearchError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -106,6 +106,7 @@ pub enum SearchFailed {
 /// back from Postgres, so they carry the exact decimal amount rather than
 /// the index's float, and none of the index's internal fields.
 pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView, SearchFailed> {
+    let limit = check_limit(params.limit, SearchRequest::DEFAULT_LIMIT as i64)?;
     let request = SearchRequest {
         query: params.query,
         target: params.target,
@@ -117,10 +118,7 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
         date_to: params.date_to,
         amount_min: params.amount_min,
         amount_max: params.amount_max,
-        limit: params
-            .limit
-            .unwrap_or(SearchRequest::DEFAULT_LIMIT)
-            .clamp(1, MAX_SEARCH_LIMIT),
+        limit: limit as usize,
     };
     let results = state.search.search(&request).await?;
     let record_ids: Vec<i64> = results.records.iter().map(|r| r.id).collect();

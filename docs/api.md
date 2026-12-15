@@ -110,7 +110,7 @@ Query parameters, all optional:
 | `source` | who supplied it: a bot name, `inbox` or `ui` |
 | `date_from`, `date_to` | document date / record date range |
 | `amount_min`, `amount_max` | records: the amount; documents: any of their amounts |
-| `limit` | hits per index, 1 to 100 (default 20) |
+| `limit` | hits per index, 1 to 500 (default 20); outside that range is a 400, as in the lists (earlier versions silently capped it at 100) |
 
 200:
 

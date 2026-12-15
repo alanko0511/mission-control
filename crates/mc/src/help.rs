@@ -39,7 +39,8 @@ fn with(codes: &[Exit], more: &[Exit]) -> Vec<Exit> {
 pub const SEARCH: &str = "\
 Typo-tolerant full-text search over document text and metadata and over
 records. Use it before uploading, to check the document is not stored yet.
-Filters narrow both indexes; the query may be empty to list by filter only.";
+Filters narrow both indexes; the query may be empty to list by filter only.
+--limit is hits per index, 1 to 500 (default 20, max 500), as in the lists.";
 
 pub fn search() -> String {
     page(

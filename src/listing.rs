@@ -25,12 +25,7 @@ pub struct Page {
 impl Page {
     /// `limit` 1 to [`MAX_LIMIT`] (default [`DEFAULT_LIMIT`]), `offset` 0 or more.
     pub fn new(limit: Option<i64>, offset: Option<i64>) -> Result<Self, ListError> {
-        let limit = limit.unwrap_or(DEFAULT_LIMIT);
-        if !(1..=MAX_LIMIT).contains(&limit) {
-            return Err(ListError::Invalid(format!(
-                "limit must be between 1 and {MAX_LIMIT} (got {limit})"
-            )));
-        }
+        let limit = check_limit(limit, DEFAULT_LIMIT)?;
         let offset = offset.unwrap_or(0);
         if offset < 0 {
             return Err(ListError::Invalid(format!(
@@ -38,6 +33,18 @@ impl Page {
             )));
         }
         Ok(Self { limit, offset })
+    }
+}
+
+/// `limit` (default `default`) if it is 1 to [`MAX_LIMIT`].
+pub fn check_limit(limit: Option<i64>, default: i64) -> Result<i64, ListError> {
+    let limit = limit.unwrap_or(default);
+    if (1..=MAX_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(ListError::Invalid(format!(
+            "limit must be between 1 and {MAX_LIMIT} (got {limit})"
+        )))
     }
 }
 

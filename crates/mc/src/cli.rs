@@ -301,9 +301,9 @@ pub struct SearchArgs {
     /// Largest amount.
     #[arg(long, value_name = "AMOUNT", allow_hyphen_values = true)]
     pub max_amount: Option<f64>,
-    /// Hits per index: 1 to 100 (default 20).
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
-    pub limit: Option<u32>,
+    /// Hits per index: 1 to 500 (default 20).
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..=MAX_LIMIT))]
+    pub limit: Option<i64>,
 }
 
 impl SearchArgs {
@@ -358,7 +358,8 @@ pub const RECORD_SORTS: [(&str, &str); 4] = [
     ),
 ];
 
-/// Largest `--limit` of the list commands; the default is 50.
+/// Largest `--limit` of the list commands (default 50) and of search
+/// (default 20).
 pub const MAX_LIMIT: i64 = 500;
 
 fn kinds() -> clap::builder::PossibleValuesParser {
