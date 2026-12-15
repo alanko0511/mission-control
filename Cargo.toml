@@ -3,7 +3,7 @@ name = "mission-control"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Self-hosted home data warehouse: documents, records, search and MCP tools"
+description = "Self-hosted home data warehouse: documents, records, search, a REST API and a CLI"
 license = "MIT"
 publish = false
 
@@ -30,9 +30,6 @@ image = "0.25.10"
 # 1.x needs Rust 1.98 (the image builds with 1.95).
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 meilisearch-sdk = { version = "0.33", default-features = false, features = ["reqwest", "tls", "jwt_rust_crypto"] }
-# MCP server over streamable HTTP; no default features (no stdio, no chrono feature needed).
-rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
-schemars = { version = "1", features = ["chrono04"] }
 # No default features: they would download ONNX Runtime in a build script.
 # Markdown to HTML for the document page; raw HTML in the input is escaped.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

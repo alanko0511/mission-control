@@ -7,15 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mission_control::description::Description;
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
 use mission_control::http::{AppState, router};
 use mission_control::ingest::{Ingestor, Metadata, Upload};
-use mission_control::mcp::McpSettings;
 use mission_control::originals::OriginalsStore;
-use mission_control::query::Sandbox;
 use mission_control::records::{self, NewRecord};
 use mission_control::search::{MemoryIndex, SearchIndex};
 use mission_control::tokens::{self, Scope};
@@ -68,16 +65,6 @@ impl Server {
             ingestor: ingestor.clone(),
             max_upload_bytes: MAX_UPLOAD_BYTES,
             public_base_url: "https://records.example.com".into(),
-            sandbox: Sandbox {
-                timeout: Duration::from_secs(5),
-                max_rows: 100,
-                max_bytes: 1024 * 1024,
-                role: None,
-            },
-            mcp: McpSettings {
-                allowed_hosts: vec!["localhost".into()],
-                max_body_bytes: 64 * 1024,
-            },
             ui_basic_auth: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

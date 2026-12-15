@@ -11,7 +11,6 @@ phases. Re-check this file when bumping versions.
 | `oar-ocr` | 0.11.2 | Apache-2.0 | **1.95** | yes (OCR) |
 | `ort` | 2.0.0-rc.15 | MIT OR Apache-2.0 | | yes (pinned by oar-ocr; features only) |
 | `hayro` | 0.9.0 | MIT OR Apache-2.0 | 1.92 | yes (PDF rendering for OCR) |
-| `rmcp` | 3.13.0 | Apache-2.0 | 1.88 | no (MCP phase) |
 | `axum` | 0.8.9 | MIT | 1.80 | yes |
 | `sqlx` | 0.9.1 | MIT OR Apache-2.0 | 1.94 | yes |
 | `meilisearch-sdk` | 0.33.0 | MIT | not declared | yes |
@@ -266,34 +265,6 @@ scans with JBIG2/JPEG2000 images (hayro has decoders for both).
    request slow. A background queue (the `ingestion_jobs.queued` state)
    can come later.
 
-## rmcp 3.13.0 (official MCP Rust SDK)
-
-- Feature: `rmcp = { version = "3.13", features = ["transport-streamable-http-server"] }`
-  (the defaults add `server`, `macros`, `schemars`). Add `schemars = "1"`.
-- Server over HTTP: `rmcp::transport::streamable_http_server::{StreamableHttpService, StreamableHttpServerConfig}`
-  and `session::local::LocalSessionManager` (or `session::never::NeverSessionManager` for stateless).
-  `StreamableHttpService::new(|| Ok(handler.clone()), Arc::new(LocalSessionManager::default()), config)`
-  implements `tower::Service` with `Error = Infallible`, so it mounts with
-  `Router::nest_service("/mcp", service)`.
-- **`StreamableHttpServerConfig::allowed_hosts` defaults to
-  `localhost`, `127.0.0.1`, `::1`** (DNS-rebinding protection on the `Host`
-  header). A private-network deployment has to set it with
-  `.with_allowed_hosts([...])`, from a planned `MCP_ALLOWED_HOSTS` setting.
-- Other defaults: `legacy_session_mode: true` (the old `stateful_mode`
-  name), a 4 MiB request body limit (`with_max_request_body_bytes`), which
-  `upload_document` (base64) will need raised to match `MAX_UPLOAD_BYTES`.
-- Tools: `#[tool_router] impl S { #[tool(description = "...")] async fn search(&self, Parameters(req): Parameters<SearchRequest>) -> Result<Json<T>, ErrorData> }`
-  together with `#[tool_handler] impl ServerHandler for S { fn get_info(&self) -> ServerConfig { ... } }`.
-  The parameter type must implement `Deserialize + schemars::JsonSchema`.
-- Renames to watch for in older examples: `ServerInfo` → `ServerConfig`,
-  `Content` → `ContentBlock`, and `call_tool` returns `CallToolResponse`.
-- **Auth:** rmcp has no built-in check for server-side bearer tokens. Plan:
-  an axum `middleware::from_fn` in front of `/mcp` validates the token
-  against `api_tokens` and inserts the bot identity and scopes into the
-  request extensions. Tools read it from
-  `RequestContext<RoleServer>.extensions.get::<http::request::Parts>()`
-  → `parts.extensions`.
-
 ## sqlx 0.9.1
 
 - Features used: `default-features = false`, `runtime-tokio`,
@@ -307,9 +278,8 @@ scans with JBIG2/JPEG2000 images (hayro has decoders for both).
   so building needs no database or `.sqlx` offline data.
 - **0.9 change:** `query()` takes `impl SqlSafeStr`. `&'static str` works as
   is; a `String` built at runtime must be wrapped in
-  `sqlx::AssertSqlSafe(..)`. That matters for the `query` MCP tool, which
-  will run caller SQL only inside `SET TRANSACTION READ ONLY` with a
-  `statement_timeout`.
+  `sqlx::AssertSqlSafe(..)`. Only fixed SQL is built that way (constant
+  `ORDER BY`s and column lists); caller values are always bound.
 - Tests use `#[sqlx::test]`: a fresh database per test, created through
   `DATABASE_URL`, with migrations applied.
 
@@ -331,7 +301,7 @@ scans with JBIG2/JPEG2000 images (hayro has decoders for both).
 - Meilisearch range filters and sorting need numbers, so dates are
   indexed twice: `doc_date` (`YYYY-MM-DD`, display) and `doc_date_ts`
   (Unix seconds, filter/sort); likewise `occurred_on_ts`.
-- Later (MCP `search`): `index.search().with_query(q).with_filter(f).with_limit(n).execute::<T>()`
+- Search (`GET /api/v1/search`): `index.search().with_query(q).with_filter(f).with_limit(n).execute::<T>()`
   (used in the ignored `tests/meili.rs`).
 
 ## askama 0.16.1 and axum 0.8.9

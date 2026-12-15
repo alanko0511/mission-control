@@ -1,10 +1,10 @@
-//! Read-only reports over records (`/api/v1/reports/*`): the semantics of
-//! the `crate::query` presets (spending by counterparty, monthly totals,
-//! latest balances) with fixed, parameterized SQL.
+//! Read-only reports over records (`/api/v1/reports/*`): spending by
+//! counterparty, monthly totals and latest balances, with fixed,
+//! parameterized SQL.
 //!
 //! Amounts are exact decimal strings with at least two decimals
 //! (`listing::money`). Sums never mix currencies: every total is per currency.
-//! "Today" is Postgres's `current_date`, as in the presets.
+//! "Today" is Postgres's `current_date`.
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};

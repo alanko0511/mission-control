@@ -10,7 +10,6 @@ mod memory;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -44,7 +43,7 @@ pub trait SearchIndex: Send + Sync {
 }
 
 /// Which indexes a search covers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     #[default]
@@ -112,7 +111,7 @@ impl SearchRequest {
 }
 
 /// A matching document, without its full text.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct DocumentHit {
     pub id: i64,
     pub title: Option<String>,
@@ -147,7 +146,7 @@ impl DocumentHit {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SearchResults {
     pub documents: Vec<DocumentHit>,
     pub records: Vec<RecordEntry>,
@@ -180,7 +179,7 @@ pub struct DocumentEntry {
 
 /// A record as indexed. `amount` is a float here (filtering and sorting
 /// only); Postgres keeps the exact decimal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct RecordEntry {
     pub id: i64,
     pub kind: String,

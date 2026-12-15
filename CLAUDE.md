@@ -40,15 +40,16 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
 
 - Seams are traits: `Extractor` (text extraction), `SearchIndex`
   (Meilisearch); tests fake them, never Postgres.
-- All ingestion (HTTP upload, inbox, MCP `upload_document`) goes through
-  `ingest::Ingestor`. Document descriptions are validated only by
+- All ingestion (HTTP upload, `/api/v1` upload, web UI, inbox) goes
+  through `ingest::Ingestor`. Document descriptions are validated only by
   `description::Description` (trim, non-blank, `MAX_DESCRIPTION_CHARS`);
-  every entry point parses through it. MCP tools (`src/mcp.rs`) stay thin adapters over the
-  services (`records`, `query`, `search`, `ingest`); test them through
-  `/mcp` in `tests/mcp.rs`. Postgres is the source of truth; the search index is
-  derived and rebuilt by `reindex`.
-- `/api/v1` (`src/http/v1/`) handlers are thin adapters too: over
-  `operations` (shared with MCP) and the read-only `records`, `documents`
+  every entry point parses through it. Postgres is the source of truth;
+  the search index is derived and rebuilt by `reindex`.
+- Bots reach the server only through the REST API (`/api` and `/api/v1`)
+  with per-bot bearer tokens and scopes (`http::auth`): no other bot
+  protocol and no raw SQL access for bots.
+- `/api/v1` (`src/http/v1/`) handlers are thin adapters: over
+  `operations` (shared with `/api/documents`) and the read-only `records`, `documents`
   and `reports` services, all errors in the one `V1Error` shape. No SQL
   endpoint: lists and reports use fixed, parameterized SQL (sort via an
   enum mapped to constant `ORDER BY`s, paging via `listing::Page`).

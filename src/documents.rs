@@ -9,7 +9,7 @@ use crate::listing::{ListError, Page, check_range, text};
 use crate::search::{self, DocumentHit, SearchIndex};
 
 /// A document with its metadata and extracted text.
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct Document {
     pub id: i64,
     pub sha256: String,

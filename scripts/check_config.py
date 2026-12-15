@@ -94,6 +94,12 @@ def env_value(env, key):
     return (env or {}).get(key)
 
 
+def env_keys(env):
+    if isinstance(env, list):
+        return [item.split("=", 1)[0] for item in env]
+    return list(env or {})
+
+
 def check_compose():
     raw = text("compose.yaml")
     check("0.0.0.0" not in raw, "compose.yaml never binds 0.0.0.0")
@@ -142,6 +148,16 @@ def check_compose():
         ),
         "ORIGINALS_DIR is the originals/ subdirectory of the share",
     )
+    # A variable the server no longer reads is a leftover from a removed
+    # feature: drop it from compose (and .env.example) with the feature.
+    server_source = "".join(
+        p.read_text().split("#[cfg(test)]")[0] for p in sorted((ROOT / "src").rglob("*.rs"))
+    )
+    for key in env_keys(app.get("environment")):
+        check(
+            f'"{key}"' in server_source or f"`{key}`" in server_source,
+            f"compose.yaml passes the app only variables the server reads (not {key})",
+        )
     for service, secret in (
         ("app", "MEILI_MASTER_KEY"),
         ("postgres", "POSTGRES_PASSWORD"),

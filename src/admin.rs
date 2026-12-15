@@ -1,5 +1,5 @@
 //! Host-only document maintenance, run from the CLI by the operator. Never
-//! exposed over HTTP, MCP or bot tokens.
+//! exposed over HTTP or to bot tokens.
 
 use sqlx::PgPool;
 
