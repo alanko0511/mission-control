@@ -16,19 +16,45 @@ pub enum Disposition {
     Attachment,
 }
 
+/// Why an original could not be served. `Display` is a detail for the
+/// log (it contains store paths), never for clients.
+#[derive(Debug)]
+pub enum OriginalError {
+    /// The document's file is not in the store.
+    Missing(String),
+    /// Any other failure (bad `file_ref`, I/O error).
+    Unreadable(String),
+}
+
+impl std::fmt::Display for OriginalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OriginalError::Missing(detail) | OriginalError::Unreadable(detail) => {
+                f.write_str(detail)
+            }
+        }
+    }
+}
+
 /// The original of `document` as `content_type`, with `nosniff` and a
-/// `Content-Disposition` carrying the original file name. The error is a
-/// detail for the log.
+/// `Content-Disposition` carrying the original file name.
 pub async fn respond(
     store: &OriginalsStore,
     document: &Document,
     content_type: &str,
     disposition: Disposition,
-) -> Result<Response, String> {
-    let path = store.path(&document.file_ref).map_err(|e| e.to_string())?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| format!("original {}: {e}", path.display()))?;
+) -> Result<Response, OriginalError> {
+    let path = store
+        .path(&document.file_ref)
+        .map_err(|e| OriginalError::Unreadable(e.to_string()))?;
+    let file = tokio::fs::File::open(&path).await.map_err(|e| {
+        let detail = format!("original {}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::NotFound {
+            OriginalError::Missing(detail)
+        } else {
+            OriginalError::Unreadable(detail)
+        }
+    })?;
 
     let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
     let headers = response.headers_mut();

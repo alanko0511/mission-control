@@ -142,5 +142,5 @@ pub async fn original(
         Disposition::Inline,
     )
     .await
-    .map_err(ApiError::Internal)
+    .map_err(|e| ApiError::Internal(e.to_string()))
 }

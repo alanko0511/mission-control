@@ -250,7 +250,7 @@ async fn document_file(
     let mut response =
         original::respond(state.ingestor.store(), &document, content_type, disposition)
             .await
-            .map_err(UiError::Internal)?;
+            .map_err(|e| UiError::Internal(e.to_string()))?;
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(security::FILE_CSP),
