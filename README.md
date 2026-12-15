@@ -7,14 +7,16 @@ A self-hosted "home data warehouse": one Rust program that ingests documents
 originals on a configurable directory (for example a mounted NAS share),
 stores documents and structured records (transactions, balances, bills,
 usage, orders, ...) in Postgres, indexes them into Meilisearch, and exposes
-them to AI bots through an MCP server and to people through a small web UI.
+them to bots and scripts through a REST API (`/api/v1`) with its `mc`
+command-line client and an MCP server, and to people through a small web UI.
 
 > **Status: early development.** What works today: configuration, database
 > migrations, `/healthz` and `/readyz`, bot tokens, document ingestion
 > (HTTP upload API, web UI, MCP and an optional inbox directory) with local
 > text extraction and OCR, the originals store, search indexing with
-> `reindex`, the MCP server with its six tools, the browsing web UI, and
-> a Docker image, compose stack and CI/CD pipeline.
+> `reindex`, the REST API under `/api/v1` and the `mc` client, the MCP
+> server with its six tools, the browsing web UI, and a Docker image,
+> compose stack and CI/CD pipeline.
 
 ## Architecture
 
@@ -67,6 +69,32 @@ build step and no CDN. Everything works without JavaScript too.
 
 The `<PUBLIC_BASE_URL>/documents/{id}` links that MCP tools hand to bots
 open the document page.
+
+## REST API and the `mc` client
+
+`/api/v1` is the JSON API for bots and scripts: search, get a document,
+download its original (with an `X-Content-SHA256` header), upload, set a
+description, add records, and read-only lists and reports (records,
+accounts, documents, spending, monthly totals, balances). Same bearer
+tokens and `read`/`write` scopes as below, one JSON error shape
+(`{"error": {"code", "message"}}`), and no SQL endpoint: every list and
+report runs fixed, parameterized SQL. Reference:
+[docs/api.md](docs/api.md).
+
+`mc` is the command-line client for it (`crates/mc`), with Linux x86_64
+and macOS arm64 builds on the rolling
+[`mc-latest`](https://github.com/alanko0511/mission-control/releases/tag/mc-latest)
+prerelease:
+
+```sh
+mc search "power bill march" --target documents
+mc upload bill.pdf --description "March 2026 power bill from Example Utility." --doc-type bill
+mc report spending --from 2026-03-01 --to 2026-03-31
+```
+
+Install and configuration: [docs/cli.md](docs/cli.md). For everything
+else, people and agents alike should run **`mc --help`** and
+`mc <command> --help`: the help is the authoritative, tested reference.
 
 ## MCP server
 
@@ -328,8 +356,12 @@ test gets its own throwaway database.
 
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+
+The repository is a Cargo workspace: the server is the root package and
+`mc` is `crates/mc`. `mc`'s tests run the binary against the real server
+in-process.
 
 Search and OCR are faked in the tests, and test PDFs are generated in code.
 One test runs against a real Meilisearch (random index prefix, removed
@@ -357,6 +389,8 @@ notice if not installed; CI installs them and runs it strictly) and the
 
 - [docs/data-model.md](docs/data-model.md): database schema (proposal)
 - [docs/extraction.md](docs/extraction.md): extraction pipeline and library research
+- [docs/api.md](docs/api.md): the REST API under `/api/v1`: auth, errors, every endpoint
+- [docs/cli.md](docs/cli.md): installing and configuring `mc` (then see `mc --help`)
 - [docs/mcp.md](docs/mcp.md): MCP endpoint, tools and their schemas, client setup
 - [docs/deployment.md](docs/deployment.md): image, compose, CI/CD, app host setup, backups, rollback
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to work on the code (test-first)

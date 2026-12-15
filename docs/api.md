@@ -1,0 +1,386 @@
+# REST API (`/api/v1`)
+
+The JSON API for bots, scripts and the [`mc` client](cli.md). It serves
+the same data as the [MCP tools](mcp.md): the v1 handlers and the MCP
+tools are thin adapters over the same services, so a search, a document
+or a record batch looks the same through either.
+
+There is deliberately **no SQL endpoint**. Every list and report runs
+fixed, parameterized SQL; if a question needs SQL, the API is missing an
+endpoint and should get one.
+
+Examples use `https://mc.example.com` for the server (`PUBLIC_BASE_URL`)
+and `mc_example_token` for a token.
+
+## Authentication and scopes
+
+Every request needs `Authorization: Bearer <token>`. These are the same
+per-bot tokens as `/api` and `/mcp`:
+
+```sh
+mission-control create-token --name example-bot --scope read            # read-only
+mission-control create-token --name example-bot --scope read --scope write
+mission-control revoke-token --name example-bot
+```
+
+| scope | endpoints |
+|---|---|
+| `read` | `GET` search, documents (list, one, file), records list, accounts, reports |
+| `write` | `POST /documents`, `PUT /documents/{id}/description`, `POST /records` |
+
+A write token does not include read: give both scopes to a bot that
+does both. A missing, unknown or revoked token is a **401** (with
+`WWW-Authenticate: Bearer`). A valid token without the scope is a
+**403**, and nothing changes.
+
+## Errors
+
+Every error, from a bad token to an unknown path, has one shape:
+
+```json
+{"error": {"code": "not_found", "message": "document 7 not found"}}
+```
+
+`code` is stable and meant for programs. `message` is for people and may
+change.
+
+| code | status | when |
+|---|---|---|
+| `unauthorized` | 401 | missing, unknown or revoked bearer token |
+| `forbidden` | 403 | the token lacks the scope |
+| `not_found` | 404 | unknown document id or unknown `/api/v1` path |
+| `method_not_allowed` | 405 | the path exists, but not with this method |
+| `invalid_request` | 400 (or a more precise 4xx, e.g. 415 for a JSON body without `Content-Type: application/json`) | bad query parameters, path or body; unknown parameters are rejected too, so a typo never silently drops a filter |
+| `payload_too_large` | 413 | upload over `MAX_UPLOAD_BYTES` |
+| `original_missing` | 410 | the document exists, but its original file is not in the store |
+| `internal` | 500 | anything else; details only go to the server log |
+
+`original_missing` is 410 rather than 404 so that clients can tell "no
+such document" from "the document's file is lost" by status alone.
+
+## Conventions
+
+- Dates are `YYYY-MM-DD`. Date ranges (`from`, `to`) are inclusive, and
+  `from` after `to` is a 400.
+- Amounts in lists and reports are **exact decimal strings** with at
+  least two decimals (`"-12.50"`, `"80.00"`, `"1.2345"`); negative is
+  money out. Totals are per currency and never mix currencies. (Search
+  hits come from the search index, where amounts are numbers.)
+- Paged lists take `limit` (1 to 500, default 50) and `offset` (default
+  0). A larger `limit` is a 400, not silently clamped. Each page reports
+  `count` (rows in this page), `limit` and `offset`: a page with
+  `count < limit` is the last one.
+- `sort` takes one of the listed values. Anything else is a 400.
+- Blank text filters are the same as leaving them out.
+- `url` fields link to the document's page in the web UI
+  (`<PUBLIC_BASE_URL>/documents/{id}`).
+
+## Endpoints
+
+| method and path | scope | what it does |
+|---|---|---|
+| [`GET /api/v1/search`](#get-apiv1search) | read | full-text search over documents and records |
+| [`GET /api/v1/documents`](#get-apiv1documents) | read | document metadata, filtered, sorted and paged |
+| [`GET /api/v1/documents/{id}`](#get-apiv1documentsid) | read | one document with its text and linked records |
+| [`GET /api/v1/documents/{id}/file`](#get-apiv1documentsidfile) | read | the original file |
+| [`POST /api/v1/documents`](#post-apiv1documents) | write | upload a document |
+| [`PUT /api/v1/documents/{id}/description`](#put-apiv1documentsiddescription) | write | replace a document's description |
+| [`GET /api/v1/records`](#get-apiv1records) | read | records, filtered, sorted and paged |
+| [`POST /api/v1/records`](#post-apiv1records) | write | add or update a batch of records |
+| [`GET /api/v1/accounts`](#get-apiv1accounts) | read | accounts with record counts and dates |
+| [`GET /api/v1/reports/spending`](#get-apiv1reportsspending) | read | money out per counterparty |
+| [`GET /api/v1/reports/monthly`](#get-apiv1reportsmonthly) | read | one record kind's totals per month |
+| [`GET /api/v1/reports/balances`](#get-apiv1reportsbalances) | read | latest balance per account |
+
+### `GET /api/v1/search`
+
+Typo-tolerant full-text search (Meilisearch) over documents and records,
+the MCP `search` tool. Query parameters, all optional:
+
+| parameter | meaning |
+|---|---|
+| `query` | words to look for; empty matches everything |
+| `target` | `all` (default), `documents` or `records` |
+| `type` | document type (e.g. `bill`) or record kind (e.g. `transaction`) |
+| `source` | who supplied it: a bot name, `inbox` or `ui` |
+| `date_from`, `date_to` | document date / record date range |
+| `amount_min`, `amount_max` | records: the amount; documents: any of their amounts |
+| `limit` | hits per index, 1 to 100 (default 20) |
+
+200:
+
+```json
+{
+  "documents": [{"id": 42, "title": "...", "description": "...", "original_filename": "bill.pdf",
+                 "correspondent": "Example Utility", "doc_type": "bill", "doc_date": "2026-03-31",
+                 "owner": null, "tags": ["power"], "source": "example-bot",
+                 "snippet": "...", "url": "https://mc.example.com/documents/42"}],
+  "records": [{"id": 7, "kind": "transaction", "source": "example-bot", "external_id": "tx-1001",
+               "occurred_on": "2026-03-02", "amount": -12.5, "currency": "CAD",
+               "account": "Example Bank / Chequing", "counterparty": "Example Grocer", ...}]
+}
+```
+
+If the search index is unreachable: 500 `internal`.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/search?query=power+bill&target=documents"
+```
+
+### `GET /api/v1/documents`
+
+Document metadata without the extracted text, read from Postgres.
+
+| parameter | meaning |
+|---|---|
+| `doc_type`, `correspondent`, `owner`, `source` | exact match |
+| `tags` | comma-separated; a document must have all of them |
+| `from`, `to` | document date range (undated documents never match a date filter) |
+| `sort` | `doc_date_desc` (default; undated last), `doc_date_asc`, `created_desc`, `created_asc` |
+| `limit`, `offset` | paging |
+
+200: `{"documents": [{"id", "title", "description", "original_filename",
+"mime", "size_bytes", "doc_type", "doc_date", "correspondent", "owner",
+"tags", "source", "extraction_status", "created_at", "updated_at",
+"url"}, ...], "count", "limit", "offset"}`.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/documents?doc_type=bill&from=2026-01-01&limit=20"
+```
+
+### `GET /api/v1/documents/{id}`
+
+One document: metadata, description, the extracted Markdown, linked
+records and its page URL (the MCP `get_document` result).
+
+200: `{"id", "sha256", "mime", "original_filename", "size_bytes",
+"title", "description", "correspondent", "doc_type", "doc_date",
+"owner", "amounts": [{"label", "amount", "currency"}], "tags",
+"markdown", "extraction_method", "extraction_status",
+"extraction_error", "source", "extra", "created_at", "updated_at",
+"url", "records": [...]}`. 404 `not_found` for an unknown id; 400 for an
+id that is not a number.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" https://mc.example.com/api/v1/documents/42
+```
+
+### `GET /api/v1/documents/{id}/file`
+
+The original file, streamed. Response headers:
+
+| header | value |
+|---|---|
+| `Content-Type` | the stored MIME type |
+| `Content-Length` | the stored size in bytes |
+| `Content-Disposition` | `attachment` with the original file name (an ASCII fallback plus the exact UTF-8 name, RFC 6266) |
+| `X-Content-SHA256` | lowercase hex SHA-256 of the body |
+| `X-Content-Type-Options` | `nosniff` |
+
+`X-Content-SHA256` is the document's `sha256` field. The store is
+content-addressed by it: it was computed from the uploaded bytes at
+ingestion, and those bytes are what is served. The server does not
+re-read the file to hash it. A client should hash the bytes as they
+arrive and compare: a mismatch means a truncated or corrupted download
+(`mc download` does this and deletes the partial file).
+
+404 `not_found` for an unknown document, 410 `original_missing` if the
+file is gone from the store.
+
+```sh
+curl -sS -fOJ -H "Authorization: Bearer mc_example_token" \
+  https://mc.example.com/api/v1/documents/42/file
+```
+
+### `POST /api/v1/documents`
+
+Upload a document as `multipart/form-data`, through the same ingest
+pipeline as `POST /api/documents`, the inbox and the MCP
+`upload_document` tool. Extraction runs during the request.
+
+| field | |
+|---|---|
+| `file` | required, exactly one |
+| `description` | required: one or two plain sentences on what the document is (trimmed, not blank, at most 2000 characters) |
+| `title`, `correspondent`, `doc_type`, `owner` | optional text (`owner` is a person's name, created if new) |
+| `doc_date` | optional, `YYYY-MM-DD` |
+| `amounts` | optional JSON array of `{"label": "total", "amount": "42.50", "currency": "CAD"}` |
+| `tags` | optional; repeat the field or separate with commas |
+| `source_bot` | optional; stored as the document's `source` (default: the token's bot name, always kept as `extra.uploaded_by`) |
+
+Unknown fields are a 400.
+
+- **201** for a new document, **200** if the same bytes are already
+  stored: the existing document is returned unchanged (`"duplicate":
+  true`), except that a missing description is filled in.
+- Body: `{"id", "duplicate", "job_id", "url", "document": {...}}`, the
+  document as in `GET /api/v1/documents/{id}` without `url` and
+  `records`.
+- 400 `invalid_request` for a missing file or description or a bad
+  field, 413 `payload_too_large` over `MAX_UPLOAD_BYTES`.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  -F file=@bill.pdf \
+  -F "description=March 2026 power bill from Example Utility; 61.20 CAD due April 15." \
+  -F doc_type=bill -F doc_date=2026-03-31 -F "correspondent=Example Utility" \
+  -F 'amounts=[{"label": "due", "amount": "61.20", "currency": "CAD"}]' \
+  https://mc.example.com/api/v1/documents
+```
+
+### `PUT /api/v1/documents/{id}/description`
+
+Replace a document's description and re-index it. Body (JSON,
+`Content-Type: application/json`): `{"description": "..."}`, same rules
+as on upload.
+
+200: the document as `GET /api/v1/documents/{id}` returns it. 400 for a
+missing, blank or too-long description or another field in the body,
+404 for an unknown id.
+
+```sh
+curl -sS -X PUT -H "Authorization: Bearer mc_example_token" \
+  -H "Content-Type: application/json" \
+  -d '{"description": "March 2026 power bill from Example Utility; paid April 3."}' \
+  https://mc.example.com/api/v1/documents/42/description
+```
+
+### `GET /api/v1/records`
+
+Stored records, read from Postgres.
+
+| parameter | meaning |
+|---|---|
+| `kind` | `transaction`, `balance`, `bill`, `usage`, `order` or `tax_room` |
+| `source` | the record's producer, exact |
+| `q` | case-insensitive text in the counterparty or description |
+| `account` | case-insensitive text in the account label "Institution / Name" |
+| `account_id` | the account's id (see `GET /api/v1/accounts`) |
+| `document_id` | records linked to this document |
+| `from`, `to` | `occurred_on` range |
+| `min_amount`, `max_amount` | decimal like `-12.50`; records without an amount never match |
+| `sort` | `date_desc` (default), `date_asc`, `amount_desc`, `amount_asc` (no amount last) |
+| `limit`, `offset` | paging |
+
+200: `{"records": [{"id", "kind", "source", "external_id",
+"occurred_on", "period_start", "period_end", "amount", "currency",
+"account_id", "account", "document_id", "counterparty", "description",
+"data", "created_at", "updated_at"}, ...], "count", "limit", "offset"}`.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/records?kind=transaction&from=2026-03-01&to=2026-03-31&sort=amount_asc"
+```
+
+### `POST /api/v1/records`
+
+Add or update a batch of records, the MCP `add_records` tool. Body
+(JSON): `{"records": [...]}`, at most 1000 records. Record fields:
+
+| field | |
+|---|---|
+| `kind` | required: `transaction`, `balance`, `bill`, `usage`, `order` or `tax_room` |
+| `external_id` | required: stable id within the source |
+| `occurred_on` | required, `YYYY-MM-DD` |
+| `source` | default: the token's bot name |
+| `amount` | decimal string (`"-12.50"`) or number; negative is money out |
+| `currency` | ISO 4217 code, required with `amount` |
+| `counterparty`, `description` | text |
+| `period_start`, `period_end` | `YYYY-MM-DD` |
+| `account` | `{"institution": "Example Bank", "name": "Chequing"}`, created on first use |
+| `document_id` | id of a stored document the record comes from |
+| `data` | any other values, a JSON object |
+
+The batch is all-or-nothing and idempotent on `source + external_id`.
+200: `{"records": [{"id", "source", "external_id", "status"}, ...]}`,
+one per submitted record in order, `status` being `inserted`, `updated`
+or `unchanged`. An invalid record is a 400 whose message starts with
+`records[<index>]`, and nothing is written.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" -H "Content-Type: application/json" \
+  -d '{"records": [{"kind": "transaction", "external_id": "tx-1001", "occurred_on": "2026-03-02",
+        "amount": "-12.50", "currency": "CAD", "counterparty": "Example Grocer",
+        "account": {"institution": "Example Bank", "name": "Chequing"}}]}' \
+  https://mc.example.com/api/v1/records
+```
+
+### `GET /api/v1/accounts`
+
+Every account (also those without records), by institution and name.
+Parameters: `limit`, `offset`.
+
+200: `{"accounts": [{"id", "institution", "name", "label", "kind",
+"currency", "owner", "records", "first_record_on", "last_record_on"},
+...], "count", "limit", "offset"}`. `label` is "Institution / Name", as
+records show their account. `records` is the number of records.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" https://mc.example.com/api/v1/accounts
+```
+
+### `GET /api/v1/reports/spending`
+
+Money out: `transaction` records with a negative amount, per
+counterparty and currency.
+
+| parameter | meaning |
+|---|---|
+| `from` | first day (default: the first day of `to`'s month) |
+| `to` | last day, inclusive (default: today on the server) |
+| `limit` | counterparty rows, 1 to 500 (default 50) |
+
+200: `{"from", "to", "counterparties": [{"counterparty", "currency",
+"total", "count"}, ...], "count", "limit", "totals": [{"currency",
+"total", "count"}, ...]}`. Counterparties come largest total first;
+`total` is a positive decimal string; `counterparty` is `null` for
+spending without one. `totals` cover all counterparties, not only the
+rows returned.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/reports/spending?from=2026-03-01&to=2026-03-31"
+```
+
+### `GET /api/v1/reports/monthly`
+
+One record kind's signed totals per month and currency (records without
+an amount are left out).
+
+| parameter | meaning |
+|---|---|
+| `kind` | record kind (default `transaction`) |
+| `from` | first day (default: twelve months up to `to`'s month) |
+| `to` | last day, inclusive (default: today) |
+
+200: `{"kind", "from", "to", "months": [{"month": "2026-03",
+"currency", "total", "count"}, ...]}`, by month then currency; months
+without records are left out.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/reports/monthly?kind=transaction&from=2026-01-01"
+```
+
+### `GET /api/v1/reports/balances`
+
+Per account and currency, the latest `balance` record with an amount on
+or before `as_of` (default: today).
+
+200: `{"as_of", "balances": [{"account_id", "account", "occurred_on",
+"amount", "currency", "record_id"}, ...]}`, by account label (balances
+without an account last), then currency.
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  "https://mc.example.com/api/v1/reports/balances?as_of=2026-03-31"
+```
+
+## Older endpoints
+
+`POST /api/documents`, `GET`/`PATCH /api/documents/{id}` and
+`GET /api/documents/{id}/original` (see the [README](../README.md#bot-api))
+keep working unchanged, with their own error shape
+`{"error": "..."}`. New clients should use `/api/v1`.

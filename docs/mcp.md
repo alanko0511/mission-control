@@ -14,6 +14,14 @@ mission-control exposes its data to AI bots as an
 - **Protocol versions:** whatever rmcp 3.13 negotiates (2024-11-05 through
   2026-07-28). Send `MCP-Protocol-Version` on requests after `initialize`.
 
+The same data is also served as plain JSON by the REST API under
+`/api/v1` ([docs/api.md](api.md)), which the `mc` command-line client
+([docs/cli.md](cli.md)) uses. Both use the same tokens and scopes, and
+the MCP tools and the v1 handlers are thin adapters over the same
+services, so `search`, `get_document`, `add_records`, `upload_document`
+and `set_description` return the same results either way. The MCP server
+stays available alongside the REST API.
+
 ## Authentication and scopes
 
 Every request needs `Authorization: Bearer <token>`. Create one token per
