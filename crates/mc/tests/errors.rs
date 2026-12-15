@@ -1,0 +1,102 @@
+//! Failures map to distinct exit codes, relay the server's error code and
+//! message on stderr, and never print the token.
+
+mod common;
+
+use common::{Mc, Server};
+use mission_control::tokens::Scope;
+use serde_json::json;
+use sqlx::PgPool;
+
+const SECRET: &str = "mc_secret_token_value_that_must_never_be_printed";
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn unknown_document_is_not_found(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+
+    let out = server.mc(&token).run(["get", "999"]).await;
+
+    out.assert_code(6).assert_hides(&token);
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.contains("not_found"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("document 999 not found"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn bad_token_is_an_auth_error_and_is_not_printed(db: PgPool) {
+    let server = Server::start(db).await;
+
+    let out = server.mc(SECRET).run(["get", "1"]).await;
+
+    out.assert_code(5).assert_hides(SECRET);
+    assert!(out.stderr.contains("unauthorized"), "{}", out.stderr);
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn token_without_the_scope_is_an_auth_error(db: PgPool) {
+    let server = Server::start(db).await;
+    let writer = server.token("writer-bot", &[Scope::Write]).await;
+    server.add("a.pdf", b"%PDF-1.4 a", json!({})).await;
+
+    let out = server.mc(&writer).run(["get", "1"]).await;
+
+    out.assert_code(5).assert_hides(&writer);
+    assert!(out.stderr.contains("forbidden"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn unreachable_server_is_a_network_error() {
+    let home = tempfile::tempdir().unwrap();
+    // Bind and drop a listener so the port is very likely closed.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", format!("http://127.0.0.1:{port}"))
+        .env("MC_TOKEN", SECRET)
+        .run(["get", "1"])
+        .await;
+
+    out.assert_code(4).assert_hides(SECRET);
+}
+
+#[tokio::test]
+async fn malformed_endpoint_is_a_config_error() {
+    let home = tempfile::tempdir().unwrap();
+
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", "mc.example.com")
+        .env("MC_TOKEN", SECRET)
+        .run(["get", "1"])
+        .await;
+
+    out.assert_code(3).assert_hides(SECRET);
+    assert!(out.stderr.contains("http"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn missing_endpoint_and_token_are_config_errors() {
+    let home = tempfile::tempdir().unwrap();
+
+    let out = Mc::new(home.path())
+        .env("MC_TOKEN", SECRET)
+        .run(["get", "1"])
+        .await;
+    out.assert_code(3).assert_hides(SECRET);
+    assert!(out.stderr.contains("MC_ENDPOINT"), "{}", out.stderr);
+
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", "https://mc.example.com")
+        .run(["get", "1"])
+        .await;
+    out.assert_code(3);
+    assert!(out.stderr.contains("MC_TOKEN"), "{}", out.stderr);
+}
