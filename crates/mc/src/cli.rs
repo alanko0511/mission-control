@@ -49,7 +49,9 @@ Typical workflow:
      or date it covers and anything notable (e.g. \"March 2026 power bill from
      Example Utility for the main house; due April 15.\").
      Add --amount AMT[:CUR[:LABEL]] (repeatable) for every amount on the
-     document, e.g. --amount 61.20:CAD:due:
+     document. A bill, invoice or receipt needs at least one; a statement
+     needs its closing balance as --amount AMT:CUR:balance. mc checks these
+     rules before sending (exit 2), e.g. --amount 61.20:CAD:due:
        mc upload bill.pdf --description \"...\" --doc-type bill \\
          --doc-date 2026-03-31 --correspondent \"Example Utility\" \\
          --amount 61.20:CAD:due
@@ -130,7 +132,11 @@ pub enum Command {
         force: bool,
     },
     /// Upload a document file with a description and metadata.
-    #[command(long_about = help::UPLOAD, after_long_help = help::upload())]
+    #[command(
+        long_about = help::UPLOAD,
+        after_long_help = help::upload(),
+        override_usage = "mc upload [OPTIONS] --description <TEXT> <FILE>"
+    )]
     Upload(UploadArgs),
     /// Replace a document's description.
     #[command(long_about = help::DESCRIBE, after_long_help = help::describe())]
@@ -332,10 +338,7 @@ impl SearchArgs {
 
 /// A decimal amount like 12, -12.50 or 0.125 (checked locally).
 pub fn decimal(value: &str) -> Result<String, String> {
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
-    let ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if ok(whole) && ok(fraction) {
+    if mc_rules::is_decimal(value) {
         Ok(value.to_owned())
     } else {
         Err(format!("{value:?} is not a decimal number like -12.50"))
@@ -343,14 +346,7 @@ pub fn decimal(value: &str) -> Result<String, String> {
 }
 
 /// Record kinds the server accepts.
-pub const KINDS: [&str; 6] = [
-    "transaction",
-    "balance",
-    "bill",
-    "usage",
-    "order",
-    "tax_room",
-];
+pub use mc_rules::KINDS;
 
 /// `--sort` values of `mc records list`.
 pub const RECORD_SORTS: [(&str, &str); 4] = [
@@ -567,22 +563,24 @@ impl BalancesArgs {
     }
 }
 
-/// Longest description the server accepts, in characters.
-pub const MAX_DESCRIPTION_CHARS: usize = 2000;
-
-/// A description: trimmed, not blank, at most [`MAX_DESCRIPTION_CHARS`].
+/// A description: trimmed, not blank, at most
+/// [`mc_rules::MAX_DESCRIPTION_CHARS`] characters.
 pub fn description(value: &str) -> Result<String, String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err("the description must not be blank".into());
+    match mc_rules::check_description(value) {
+        Ok(trimmed) => Ok(trimmed.to_owned()),
+        Err(problem) => Err(description_problem(problem)),
     }
-    let chars = trimmed.chars().count();
-    if chars > MAX_DESCRIPTION_CHARS {
-        return Err(format!(
-            "the description is {chars} characters long; the maximum is {MAX_DESCRIPTION_CHARS}"
-        ));
+}
+
+/// What is wrong with a description, in mc's words.
+pub fn description_problem(problem: mc_rules::DescriptionProblem) -> String {
+    match problem {
+        mc_rules::DescriptionProblem::Blank => "the description must not be blank".to_owned(),
+        mc_rules::DescriptionProblem::TooLong(chars) => format!(
+            "the description is {chars} characters long; the maximum is {}",
+            mc_rules::MAX_DESCRIPTION_CHARS
+        ),
     }
-    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, clap::Args)]
@@ -592,12 +590,15 @@ pub struct UploadArgs {
     /// Required. One or two plain sentences: what the document is, who it
     /// is from, the date or period it covers, anything notable. At most
     /// 2000 characters.
-    #[arg(long, value_parser = description, value_name = "TEXT")]
-    pub description: String,
+    // Checked by `upload::Prepared` (not clap), in the server's order.
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
     /// Title.
     #[arg(long)]
     pub title: Option<String>,
-    /// Document type, e.g. bill, statement, receipt, letter.
+    /// Document type, e.g. bill, statement, receipt, letter. A bill,
+    /// invoice or receipt needs at least one --amount; a statement needs its
+    /// closing balance, --amount AMT:CUR:balance.
     #[arg(long, value_name = "TYPE")]
     pub doc_type: Option<String>,
     /// The document's own date, YYYY-MM-DD.
@@ -611,10 +612,11 @@ pub struct UploadArgs {
     #[arg(long, value_name = "TAG[,TAG...]")]
     pub tags: Vec<String>,
     /// An amount on the document, AMT[:CUR[:LABEL]]; repeat the flag for
-    /// each amount. AMT is a decimal (negative for money out), CUR a
-    /// 3-letter code (default: --currency), LABEL a word like total, due or
-    /// tax. Examples: --amount 61.20:CAD:due, --amount -5.00:CAD:refund,
-    /// --amount 42.50 --currency CAD.
+    /// each amount. AMT is a decimal (negative for money out, at most 4
+    /// decimal places), CUR a 3-letter code (default: --currency), LABEL a
+    /// word like total, due, tax or balance (a statement's closing balance
+    /// must be labelled balance). Examples: --amount 61.20:CAD:due,
+    /// --amount 2726.46:CAD:balance, --amount 42.50 --currency CAD.
     #[arg(long, value_name = "AMT[:CUR[:LABEL]]", allow_hyphen_values = true)]
     pub amount: Vec<String>,
     /// Currency for --amount values that give none, e.g. CAD.

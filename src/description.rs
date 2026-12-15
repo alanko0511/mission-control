@@ -9,9 +9,8 @@
 
 use std::fmt;
 
-/// Longest accepted description, in characters (Unicode scalar values, not
-/// bytes). The `documents.description` CHECK constraint uses the same limit.
-pub const MAX_DESCRIPTION_CHARS: usize = 2000;
+use mc_rules::DescriptionProblem;
+pub use mc_rules::MAX_DESCRIPTION_CHARS;
 
 /// A validated, trimmed description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,15 +29,11 @@ pub enum DescriptionError {
 impl Description {
     /// Trim `raw` and check it.
     pub fn parse(raw: &str) -> Result<Self, DescriptionError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(DescriptionError::Blank);
+        match mc_rules::check_description(raw) {
+            Ok(trimmed) => Ok(Self(trimmed.to_owned())),
+            Err(DescriptionProblem::Blank) => Err(DescriptionError::Blank),
+            Err(DescriptionProblem::TooLong(chars)) => Err(DescriptionError::TooLong(chars)),
         }
-        let chars = trimmed.chars().count();
-        if chars > MAX_DESCRIPTION_CHARS {
-            return Err(DescriptionError::TooLong(chars));
-        }
-        Ok(Self(trimmed.to_owned()))
     }
 
     /// Like [`parse`](Self::parse), but a missing value is an error too.

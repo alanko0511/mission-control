@@ -66,6 +66,11 @@ fails on a suppression attribute or a package without
   endpoint: lists and reports use fixed, parameterized SQL (sort via an
   enum mapped to constant `ORDER BY`s, paging via `listing::Page`).
   Contract in `docs/api.md`.
+- The rules for new documents and records (amount format and limits,
+  currencies, required amounts, record kinds, description limits, the
+  rule codes) live once in `crates/mc-rules` (std only, no
+  dependencies), used by `src/validation.rs` and by `mc` before it sends
+  anything: change a rule there, never copy it.
 - `crates/mc` is the `mc` client, a light workspace member (clap, ureq
   with rustls/ring, no server deps outside dev-dependencies). Its tests
   in `crates/mc/tests/` run the binary against the real router in-process;

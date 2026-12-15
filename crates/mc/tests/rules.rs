@@ -1,0 +1,377 @@
+//! mc checks the server's rules for new documents and records itself,
+//! before reading the token or sending anything: a broken rule is a usage
+//! error (exit 2) naming the server's code. The endpoint here is a dead
+//! port, so any request would end in a network error (exit 4) instead.
+
+use anyhow::Context;
+use serde_json::json;
+use test_support::mc::{Mc, Output};
+
+const SECRET: &str = "mc_rules_token_that_must_never_be_printed";
+const DEAD: &str = "http://127.0.0.1:9";
+
+struct Home {
+    dir: tempfile::TempDir,
+    file: String,
+}
+
+fn home() -> anyhow::Result<Home> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bill.pdf");
+    std::fs::write(&path, b"%PDF-1.4 bill")?;
+    let file = path.to_str().context("temp path is not UTF-8")?.to_owned();
+    Ok(Home { dir, file })
+}
+
+impl Home {
+    fn mc(&self) -> Mc {
+        Mc::new(self.dir.path())
+            .env("MC_ENDPOINT", DEAD)
+            .env("MC_TOKEN", SECRET)
+    }
+
+    /// `mc upload FILE ARGS...`, plainly and with `--dry-run`: both must
+    /// fail with exit 2 and `mc: <code>: ...` mentioning `needle`.
+    async fn upload_refused(&self, args: &[&str], code: &str, needle: &str) -> anyhow::Result<()> {
+        for dry_run in [false, true] {
+            let mut all = vec!["upload", self.file.as_str()];
+            all.extend_from_slice(args);
+            if dry_run {
+                all.push("--dry-run");
+            }
+            let out = self.mc().run(&all).await?;
+            refused(&out, code, needle, &format!("{all:?}"));
+        }
+        Ok(())
+    }
+
+    /// `mc upload FILE ARGS... --dry-run` passes every local check.
+    async fn upload_accepted(&self, args: &[&str]) -> anyhow::Result<()> {
+        let mut all = vec!["upload", self.file.as_str()];
+        all.extend_from_slice(args);
+        all.push("--dry-run");
+        let out = self.mc().run(&all).await?;
+        out.assert_code(0);
+        Ok(())
+    }
+
+    async fn records_add(&self, records: serde_json::Value) -> anyhow::Result<Output> {
+        self.mc()
+            .stdin(json!({ "records": records }).to_string())
+            .run(["records", "add"])
+            .await
+    }
+}
+
+fn refused(out: &Output, code: &str, needle: &str, what: &str) {
+    out.assert_code(2).assert_hides(SECRET);
+    assert!(out.stdout.is_empty(), "{what}: {}", out.stdout());
+    let prefix = format!("mc: {code}: ");
+    assert!(
+        out.stderr.starts_with(&prefix),
+        "{what}: expected {prefix:?}, got {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(needle),
+        "{what}: {needle:?} not in {}",
+        out.stderr
+    );
+}
+
+#[tokio::test]
+async fn upload_needs_a_description() -> anyhow::Result<()> {
+    let home = home()?;
+    home.upload_refused(&[], "description_required", "--description")
+        .await?;
+    home.upload_refused(&["--description", "  "], "description_required", "blank")
+        .await?;
+    let long = "x".repeat(2001);
+    home.upload_refused(&["--description", &long], "invalid_request", "2000")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_amounts_must_be_decimals_that_fit() -> anyhow::Result<()> {
+    let home = home()?;
+    for (amount, needle) in [
+        ("12,50:CAD", r#""12,50" is not a decimal number"#),
+        ("1e3:CAD", r#""1e3" is not a decimal number"#),
+        ("1.00001:CAD", r#""1.00001" has more than 4 decimal places"#),
+        ("1.00000:CAD", r#""1.00000" has more than 4 decimal places"#),
+        (
+            "-1234567890123456:CAD",
+            r#""-1234567890123456" has more than 15 digits before the decimal point"#,
+        ),
+    ] {
+        home.upload_refused(
+            &["--description", "A note.", "--amount", amount],
+            "invalid_amount",
+            needle,
+        )
+        .await?;
+    }
+    home.upload_accepted(&[
+        "--description",
+        "A note.",
+        "--amount",
+        "-999999999999999.9999:CAD",
+        "--amount",
+        "1.0000:CAD",
+    ])
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_amounts_need_a_currency_code() -> anyhow::Result<()> {
+    let home = home()?;
+    home.upload_refused(
+        &["--description", "A note.", "--amount", "12.50:dollars"],
+        "invalid_currency",
+        r#"currency "dollars" is not a 3-letter code like CAD"#,
+    )
+    .await?;
+    home.upload_refused(
+        &["--description", "A note.", "--amount", "12.50"],
+        "invalid_currency",
+        "has no currency",
+    )
+    .await?;
+    home.upload_refused(
+        &[
+            "--description",
+            "A note.",
+            "--amount",
+            "12.50",
+            "--currency",
+            "CA",
+        ],
+        "invalid_currency",
+        r#"currency "CA""#,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bills_invoices_and_receipts_need_an_amount() -> anyhow::Result<()> {
+    let home = home()?;
+    for (doc_type, needle) in [
+        ("bill", "a bill needs at least one --amount"),
+        (" Invoice ", "an invoice needs at least one --amount"),
+        ("RECEIPT", "a receipt needs at least one --amount"),
+    ] {
+        home.upload_refused(
+            &["--description", "A document.", "--doc-type", doc_type],
+            "amounts_required",
+            needle,
+        )
+        .await?;
+        home.upload_accepted(&[
+            "--description",
+            "A document.",
+            "--doc-type",
+            doc_type,
+            "--amount",
+            "42.50:CAD:total",
+        ])
+        .await?;
+    }
+    for other in ["letter", "bills", " "] {
+        home.upload_accepted(&["--description", "A document.", "--doc-type", other])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_statement_needs_its_closing_balance() -> anyhow::Result<()> {
+    let home = home()?;
+    for amounts in [vec![], vec!["--amount", "12.00:CAD:total"]] {
+        let mut args = vec!["--description", "A statement.", "--doc-type", "Statement"];
+        args.extend(amounts);
+        home.upload_refused(&args, "amounts_required", "--amount 2726.46:CAD:balance")
+            .await?;
+    }
+    for label in [
+        "balance",
+        "Closing Balance",
+        "closing_balance",
+        "  CLOSING  ",
+    ] {
+        let amount = format!("2726.46:CAD:{label}");
+        home.upload_accepted(&[
+            "--description",
+            "A statement.",
+            "--doc-type",
+            "statement",
+            "--amount",
+            "12.00:CAD:fees",
+            "--amount",
+            &amount,
+        ])
+        .await?;
+    }
+    Ok(())
+}
+
+/// The server checks the format of every amount and currency before the
+/// description, the precision after it, then the document type; mc too,
+/// so a request with several problems gets the same code on both sides.
+#[tokio::test]
+async fn upload_checks_run_in_the_servers_order() -> anyhow::Result<()> {
+    let home = home()?;
+    for (args, code) in [
+        (
+            vec!["--description", " ", "--amount", "12,50:CAD"],
+            "invalid_amount",
+        ),
+        (
+            vec!["--description", " ", "--amount", "1:dollars"],
+            "invalid_currency",
+        ),
+        (
+            vec!["--amount", "1:CAD", "--amount", "2,5:CAD"],
+            "invalid_amount",
+        ),
+        (
+            vec!["--description", " ", "--amount", "1.00001:CAD"],
+            "description_required",
+        ),
+        (
+            vec![
+                "--description",
+                "A bill.",
+                "--doc-type",
+                "bill",
+                "--amount",
+                "1.00001:CAD",
+            ],
+            "invalid_amount",
+        ),
+    ] {
+        home.upload_refused(&args, code, "").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn records_of_money_kinds_need_an_amount_and_a_currency() -> anyhow::Result<()> {
+    let home = home()?;
+    let record =
+        |kind: &str| json!({"kind": kind, "external_id": "x", "occurred_on": "2026-03-01"});
+    for kind in [
+        "transaction",
+        "balance",
+        "bill",
+        "order",
+        "tax_room",
+        " balance ",
+    ] {
+        let out = home.records_add(json!([record(kind)])).await?;
+        refused(
+            &out,
+            "amounts_required",
+            &format!("records[0]: kind {:?} needs an \"amount\"", kind.trim()),
+            kind,
+        );
+    }
+
+    let with = |amount: serde_json::Value, currency: serde_json::Value| {
+        json!({"kind": "transaction", "external_id": "x", "occurred_on": "2026-03-01",
+               "amount": amount, "currency": currency})
+    };
+    for (record, code, needle) in [
+        (
+            with(json!("12,50"), json!("CAD")),
+            "invalid_amount",
+            r#"records[1]: amount "12,50" is not a decimal number"#,
+        ),
+        (
+            with(json!(1.00001), json!("CAD")),
+            "invalid_amount",
+            r#"records[1]: amount "1.00001" has more than 4 decimal places"#,
+        ),
+        (
+            with(json!("-9.99"), json!("dollars")),
+            "invalid_currency",
+            r#"records[1]: currency "dollars" is not a 3-letter code like CAD"#,
+        ),
+        (
+            with(json!("-9.99"), json!(" ")),
+            "invalid_currency",
+            r#"records[1]: an "amount" needs a "currency""#,
+        ),
+    ] {
+        // The first record is fine: the second one is reported.
+        let fine = with(json!("-1.00"), json!("cad"));
+        let out = home.records_add(json!([fine, record])).await?;
+        refused(&out, code, needle, &record.to_string());
+    }
+    Ok(())
+}
+
+/// Records mc does not refuse go to the server (here: a dead port, so
+/// exit 4): usage needs no amount, and a record the server refuses for
+/// another reason first (an unknown or mis-cased kind, a missing
+/// external_id) is left for the server to name.
+#[tokio::test]
+async fn records_add_leaves_everything_else_to_the_server() -> anyhow::Result<()> {
+    let home = home()?;
+    for records in [
+        json!([{"kind": "usage", "external_id": "u", "occurred_on": "2026-03-01",
+                "data": {"kwh": "412.5"}}]),
+        json!([{"kind": "Transaction", "external_id": "t", "occurred_on": "2026-03-01"}]),
+        json!([{"kind": "salary", "external_id": "t", "occurred_on": "2026-03-01"}]),
+        json!([{"kind": "transaction", "external_id": " ", "occurred_on": "2026-03-01"}]),
+        json!([{"kind": "transaction", "source": " ", "external_id": "t",
+                "occurred_on": "2026-03-01"}]),
+        json!([{"kind": "transaction", "external_id": "t", "occurred_on": "2026-03-01",
+                "amount": true, "currency": "CAD"}]),
+    ] {
+        let out = home.records_add(records.clone()).await?;
+        out.assert_code(4).assert_hides(SECRET);
+        assert!(
+            out.stderr.contains("cannot reach the server"),
+            "{records}: {}",
+            out.stderr
+        );
+    }
+    Ok(())
+}
+
+/// The checks come before the configuration: no token or endpoint needed
+/// to be told what is wrong.
+#[tokio::test]
+async fn checks_need_no_configuration() -> anyhow::Result<()> {
+    let home = home()?;
+    let out = Mc::new(home.dir.path())
+        .run([
+            "upload",
+            home.file.as_str(),
+            "--description",
+            "A bill.",
+            "--doc-type",
+            "bill",
+        ])
+        .await?;
+    refused(
+        &out,
+        "amounts_required",
+        "--amount",
+        "upload without config",
+    );
+    let out = Mc::new(home.dir.path())
+        .stdin(r#"[{"kind": "balance", "external_id": "b", "occurred_on": "2026-03-01"}]"#)
+        .run(["records", "add"])
+        .await?;
+    refused(
+        &out,
+        "amounts_required",
+        "records[0]",
+        "records add without config",
+    );
+    Ok(())
+}

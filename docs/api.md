@@ -68,7 +68,10 @@ The four rule codes (`description_required`, `amounts_required`,
 every upload path (this API, `POST /api/documents`, the web UI form) and
 on `POST /api/v1/records`. There is no override. Two exemptions: files
 dropped in the watched inbox, and re-uploads of bytes already stored
-(see `POST /api/v1/documents`).
+(see `POST /api/v1/documents`). The rules live in `crates/mc-rules`,
+which the `mc` client uses too: it refuses the same requests with the
+same codes before sending them (exit 2, see
+[cli.md](cli.md#rules-checked-before-sending)).
 
 ## Conventions
 

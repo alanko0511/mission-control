@@ -16,25 +16,15 @@ use sqlx::PgPool;
 
 use crate::listing::{ListError, Page, check_range, money, text};
 use crate::search::{self, SearchIndex};
-use crate::validation::{
-    self, AmountError, Code, CurrencyError, MissingAmount, Rejection, is_decimal,
-};
+use crate::validation::{AmountError, Code, CurrencyError, MissingAmount, Rejection, is_decimal};
+use mc_rules::RecordProblem;
 
 /// Most records accepted in one call.
 pub const MAX_BATCH: usize = 1000;
 
-pub const KINDS: [&str; 6] = [
-    "transaction",
-    "balance",
-    "bill",
-    "usage",
-    "order",
-    "tax_room",
-];
-
-/// Kinds that are about money: they need an amount and a currency.
-/// `usage` (e.g. kWh) does not.
-pub const MONEY_KINDS: [&str; 5] = ["transaction", "balance", "bill", "order", "tax_room"];
+/// Record kinds, and the ones that need an amount and a currency (the
+/// rules shared with the `mc` client).
+pub use mc_rules::{KINDS, MONEY_KINDS};
 
 /// One record as supplied by a bot.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -198,27 +188,24 @@ fn validate(record: NewRecord, default_source: &str) -> Result<Valid, Problem> {
         return Err("external_id must not be empty".into());
     }
     let amount = record.amount.as_ref().map(Decimal::as_string);
-    if let Some(amount) = &amount {
-        validation::check_amount(amount)
-            .map_err(|e: AmountError| Problem::Rejected(Rejection::InvalidAmount(e)))?;
-    } else if MONEY_KINDS.contains(&kind.as_str()) {
-        return Err(Problem::Rejected(Rejection::AmountsRequired(
-            MissingAmount::Record(kind),
-        )));
-    }
-    let currency = match text(record.currency) {
-        None => None,
-        Some(raw) => Some(validation::currency_code(&raw).ok_or_else(|| {
-            Problem::Rejected(Rejection::InvalidCurrency(CurrencyError::NotIso(
-                raw.to_ascii_uppercase(),
-            )))
-        })?),
-    };
-    if amount.is_some() && currency.is_none() {
-        return Err(Problem::Rejected(Rejection::InvalidCurrency(
-            CurrencyError::Missing,
-        )));
-    }
+    let currency =
+        mc_rules::check_record_money(&kind, amount.as_deref(), text(record.currency).as_deref())
+            .map_err(|problem| {
+                Problem::Rejected(match problem {
+                    RecordProblem::InvalidAmount { amount, problem } => {
+                        Rejection::InvalidAmount(AmountError::new(problem, &amount))
+                    }
+                    RecordProblem::AmountRequired => {
+                        Rejection::AmountsRequired(MissingAmount::Record(kind.clone()))
+                    }
+                    RecordProblem::CurrencyNotIso(raw) => {
+                        Rejection::InvalidCurrency(CurrencyError::NotIso(raw.to_ascii_uppercase()))
+                    }
+                    RecordProblem::CurrencyMissing => {
+                        Rejection::InvalidCurrency(CurrencyError::Missing)
+                    }
+                })
+            })?;
     if let (Some(start), Some(end)) = (record.period_start, record.period_end)
         && start > end
     {

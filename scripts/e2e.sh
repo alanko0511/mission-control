@@ -88,10 +88,15 @@ assert_exit() {
 CONFIG_HOME=$WORK/config
 mkdir -p "$CONFIG_HOME"
 TOKEN=$E2E_RW_TOKEN
+ENDPOINT=$MC_URL
 mc() {
   env -u MC_TOKEN_FILE -u MC_CONFIG XDG_CONFIG_HOME="$CONFIG_HOME" HOME="$WORK" \
-    MC_ENDPOINT="$MC_URL" MC_TOKEN="$TOKEN" "$MC_BIN" --compact "$@"
+    MC_ENDPOINT="$ENDPOINT" MC_TOKEN="$TOKEN" "$MC_BIN" --compact "$@"
 }
+# offline: point mc at a dead loopback port (discard, nothing listens), so
+# any request it made would fail with exit 4; online: back to the server.
+offline() { ENDPOINT=http://127.0.0.1:9; }
+online() { ENDPOINT=$MC_URL; }
 as_reader() { TOKEN=$E2E_RO_TOKEN; }
 as_writer() { TOKEN=$E2E_RW_TOKEN; }
 
@@ -320,28 +325,57 @@ main() {
   section "refusals"
   assert_exit "upload without --description is a usage error" 2 mc upload "$BILL"
   assert_contains "upload without --description: says what is missing" "--description" "$ERR"
+  assert_contains "upload without --description: description_required" \
+    "mc: description_required:" "$ERR"
 
-  # Server-side rules: mc has no copy of the amount rules, the server
-  # refuses with a typed code and mc exits 7 relaying it. Fresh bytes each
-  # time, so no request can hit the duplicate exemption.
+  # Client-side rules: mc checks the server's rules itself before any
+  # request. Pointed at a dead loopback port, a request would be a network
+  # error (exit 4); a local refusal is exit 2 with the server's code.
   local unstored=$WORK/unstored-bill.eml
   sed 's/Amount due: 61.20/Amount due: 72.80/' "$BILL" >"$unstored"
-  assert_exit "bill without an amount is refused (invalid request)" 7 mc upload "$unstored" \
+  offline
+  assert_exit "offline: bill without an amount is refused locally" 2 mc upload "$unstored" \
     --description "A bill sent without its amount." --doc-type bill
-  assert_contains "bill without an amount: amounts_required" "HTTP 400 amounts_required" "$ERR"
-  assert_exit "statement without a closing balance is refused" 7 mc upload "$unstored" \
-    --description "A statement sent without its closing balance." --doc-type statement \
-    --amount 12.00:CAD:fees
-  assert_contains "statement without a closing balance: amounts_required" \
-    "HTTP 400 amounts_required" "$ERR"
-  assert_contains "statement without a closing balance: says what is needed" "closing balance" "$ERR"
-  assert_exit "amount with 5 decimal places is refused" 7 mc upload "$unstored" \
-    --description "A receipt with a too precise amount." --doc-type receipt --amount 1.00001:CAD:total
-  assert_contains "too precise amount: invalid_amount" "HTTP 400 invalid_amount" "$ERR"
-  assert_exit "record without an amount is refused" 7 mc records add - \
-    < <(jq -n '{records: [{kind: "balance", external_id: "e2e-bad-1", occurred_on: "2026-04-30"}]}')
-  assert_contains "record without an amount: amounts_required" "HTTP 400 amounts_required" "$ERR"
-  # mc refuses "12,50" itself, so send it with curl.
+  assert_contains "offline: bill without an amount: amounts_required" \
+    "mc: amounts_required: a bill needs at least one --amount" "$ERR"
+  assert_exit "offline: amount 12,50 is refused locally" 2 mc upload "$unstored" \
+    --description "A bill with a comma decimal." --doc-type bill --amount 12,50:CAD:due
+  assert_contains "offline: amount 12,50: invalid_amount" "mc: invalid_amount:" "$ERR"
+  assert_exit "offline: statement with only a total is refused locally" 2 mc upload \
+    "$unstored" --description "A statement sent without its closing balance." \
+    --doc-type statement --amount 12.00:CAD:total
+  assert_contains "offline: statement with only a total: amounts_required" \
+    "mc: amounts_required:" "$ERR"
+  assert_contains "offline: statement with only a total: says how to write it" \
+    "--amount 2726.46:CAD:balance" "$ERR"
+  assert_exit "offline: same statement with --dry-run is refused too" 2 mc upload \
+    "$unstored" --description "A statement sent without its closing balance." \
+    --doc-type statement --amount 12.00:CAD:total --dry-run
+  assert_exit "offline: transaction without an amount is refused locally" 2 mc records add - \
+    < <(jq -n '{records: [{kind: "transaction", external_id: "e2e-bad-0", occurred_on: "2026-04-30"}]}')
+  assert_contains "offline: transaction without an amount: amounts_required" \
+    "mc: amounts_required: records[0]:" "$ERR"
+  assert_exit "offline: a valid upload does try the network" 4 mc upload "$unstored" \
+    --description "A bill with its amount." --doc-type bill --amount 72.80:CAD:due
+  online
+
+  # Server-side rules: the server stays authoritative. Sent straight to the
+  # API (mc would refuse them first), each gets its typed code. Fresh bytes
+  # each time, so no request can hit the duplicate exemption.
+  api_upload "$unstored" -F "description=A bill sent without its amount." -F doc_type=bill
+  assert_eq "bill without an amount over the API: HTTP 400" "400" "$HTTP_STATUS"
+  assert_eq "bill without an amount over the API: amounts_required" "amounts_required" \
+    "$(field .error.code)"
+  api_upload "$unstored" -F "description=A statement sent without its closing balance." \
+    -F doc_type=statement -F 'amounts=[{"label": "fees", "amount": "12.00", "currency": "CAD"}]'
+  assert_eq "statement without a closing balance over the API: amounts_required" \
+    "amounts_required" "$(field .error.code)"
+  assert_contains "statement without a closing balance over the API: says what is needed" \
+    "closing balance" "$(field .error.message)"
+  api_upload "$unstored" -F "description=A receipt with a too precise amount." -F doc_type=receipt \
+    -F 'amounts=[{"label": "total", "amount": "1.00001", "currency": "CAD"}]'
+  assert_eq "amount with 5 decimal places over the API: invalid_amount" "invalid_amount" \
+    "$(field .error.code)"
   api_upload "$unstored" -F "description=A bill with a comma decimal." -F doc_type=bill \
     -F 'amounts=[{"label": "due", "amount": "12,50", "currency": "CAD"}]'
   assert_eq "amount 12,50 over the API: HTTP 400" "400" "$HTTP_STATUS"
@@ -350,6 +384,14 @@ main() {
   assert_eq "no description over the API: HTTP 400" "400" "$HTTP_STATUS"
   assert_eq "no description over the API: description_required" "description_required" \
     "$(field .error.code)"
+  api_records "$(jq -nc '{records: [{kind: "balance", external_id: "e2e-bad-1", occurred_on: "2026-04-30"}]}')"
+  assert_eq "record without an amount over the API: HTTP 400" "400" "$HTTP_STATUS"
+  assert_eq "record without an amount over the API: amounts_required" "amounts_required" \
+    "$(field .error.code)"
+  # What only the server checks still comes back through mc as exit 7.
+  assert_exit "unknown record kind is refused by the server" 7 mc records add - \
+    < <(jq -n '{records: [{kind: "salary", external_id: "e2e-bad-2", occurred_on: "2026-04-30"}]}')
+  assert_contains "unknown record kind: HTTP 400 invalid_request" "HTTP 400 invalid_request" "$ERR"
   # Exemption: the stored bill again, with no description and no amounts,
   # returns the existing document.
   api_upload "$BILL"
@@ -385,6 +427,18 @@ api_upload() {
   echo "\$ curl -X POST $MC_URL/api/v1/documents -F file=@${file//"$WORK"/<work>} $*"
   HTTP_STATUS=$(curl -sS -o "$WORK/api-body" -w '%{http_code}' -H "@$WORK/auth-header" \
     -F "file=@$file" "$@" "$MC_URL/api/v1/documents" 2>&1) || true
+  rm -f "$WORK/auth-header"
+  OUT=$(cat "$WORK/api-body" 2>/dev/null || true)
+  printf '%s\n(HTTP %s)\n' "$OUT" "$HTTP_STATUS"
+}
+
+# api_records JSON: POST JSON to /api/v1/records with curl (token in a
+# header file, as above); sets OUT and HTTP_STATUS.
+api_records() {
+  printf 'Authorization: Bearer %s\n' "$TOKEN" >"$WORK/auth-header"
+  echo "\$ curl -X POST $MC_URL/api/v1/records -H 'Content-Type: application/json' -d '$1'"
+  HTTP_STATUS=$(curl -sS -o "$WORK/api-body" -w '%{http_code}' -H "@$WORK/auth-header" \
+    -H 'Content-Type: application/json' --data-binary "$1" "$MC_URL/api/v1/records" 2>&1) || true
   rm -f "$WORK/auth-header"
   OUT=$(cat "$WORK/api-body" 2>/dev/null || true)
   printf '%s\n(HTTP %s)\n' "$OUT" "$HTTP_STATUS"

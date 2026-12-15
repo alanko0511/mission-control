@@ -431,6 +431,8 @@ async fn records_add_errors(db: PgPool) -> anyhow::Result<()> {
     out.assert_code(7);
     assert!(out.stderr.contains("records[0]"), "{}", out.stderr);
 
+    // A money kind without an amount: mc refuses it itself with the
+    // server's code (tests/rules.rs and tests/parity.rs cover the rules).
     let out = server
         .mc(&token)
         .stdin(
@@ -438,11 +440,10 @@ async fn records_add_errors(db: PgPool) -> anyhow::Result<()> {
         )
         .run(["records", "add"])
         .await?;
-    out.assert_code(7);
+    out.assert_code(2);
     assert!(
-        out.stderr.contains(
-            r#"HTTP 400 amounts_required: records[0]: amount is required for kind "balance""#
-        ),
+        out.stderr
+            .starts_with(r#"mc: amounts_required: records[0]: kind "balance" needs an "amount""#),
         "{}",
         out.stderr
     );

@@ -7,6 +7,7 @@ mod download;
 mod error;
 mod exit;
 mod help;
+mod records;
 mod tls;
 mod upload;
 
@@ -84,6 +85,7 @@ fn run(cli: Cli) -> Result<()> {
             command: RecordsCommand::Add { file },
         } => {
             let batch = read_batch(file.as_deref())?;
+            records::check(&batch)?;
             print_json(&client()?.send_json(Method::Post, "/records", &batch)?)
         }
         Command::Records {
