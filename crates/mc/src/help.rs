@@ -259,13 +259,16 @@ pub fn accounts_list() -> String {
 
 pub const DOCUMENTS_LIST: &str = "\
 List document metadata (no text), newest document date first by default.
-Filters are exact and combine with AND. --limit is 1 to 500 (default 50,
-max 500); page with --offset. For words inside documents use mc search.";
+Filters combine with AND and are exact, except:
+--correspondent matches any correspondent containing the text,
+case-insensitive (\"utility\" finds \"Example Utility\"; % and _ are plain
+characters). --limit is 1 to 500 (default 50, max 500); page with --offset.
+For words inside documents use mc search.";
 
 pub fn documents_list() -> String {
     page(
         r#"
-mc documents list --doc-type bill --correspondent "Example Utility"
+mc documents list --doc-type bill --correspondent utility
 mc documents list --tags power,house --from 2026-01-01 --sort created_desc
 "#,
         r#"

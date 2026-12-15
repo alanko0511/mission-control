@@ -72,6 +72,22 @@ pub(crate) fn text(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
+/// A `LIKE`/`ILIKE` pattern matching any text that contains `value`:
+/// `%`, `_` and the escape character `\` in `value` match only
+/// themselves. Use it with an explicit `ESCAPE '\'`.
+pub(crate) fn contains_pattern(value: &str) -> String {
+    let mut pattern = String::with_capacity(value.len() + 2);
+    pattern.push('%');
+    for c in value.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// Rejects a date range whose `from` is after its `to`.
 pub(crate) fn check_range(from: Option<NaiveDate>, to: Option<NaiveDate>) -> Result<(), ListError> {
     match (from, to) {

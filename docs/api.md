@@ -163,7 +163,8 @@ Document metadata without the extracted text, read from Postgres.
 
 | parameter | meaning |
 |---|---|
-| `doc_type`, `correspondent`, `owner`, `source` | exact match |
+| `doc_type`, `owner`, `source` | exact match |
+| `correspondent` | case-insensitive partial match: `utility` finds `Example Utility`; `%` and `_` are plain characters, not wildcards (earlier versions matched exactly) |
 | `tags` | comma-separated; a document must have all of them |
 | `from`, `to` | document date range (undated documents never match a date filter) |
 | `sort` | `doc_date_desc` (default; undated last), `doc_date_asc`, `created_desc`, `created_asc` |

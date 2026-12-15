@@ -519,6 +519,50 @@ async fn documents_filter_and_sort(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn documents_correspondent_is_a_case_insensitive_partial_match(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    for (name, correspondent) in [
+        ("phone.pdf", "Example Telecom Canada"),
+        ("percent.pdf", "100% Example"),
+        ("thousand.pdf", "1000 Example"),
+        ("underscore.pdf", "a_b Example"),
+        ("letter.pdf", "axb Example"),
+        ("backslash.pdf", "C:\\Example"),
+        ("plain.pdf", "C:Example"),
+    ] {
+        api.add(
+            name,
+            name.as_bytes(),
+            metadata(json!({"correspondent": correspondent})),
+        )
+        .await;
+    }
+
+    for (correspondent, expected) in [
+        ("telecom", vec!["phone.pdf"]),
+        ("EXAMPLE TELECOM CANADA", vec!["phone.pdf"]),
+        ("Example Telecom Canada Inc", vec![]),
+        ("100%", vec!["percent.pdf"]),
+        ("%", vec!["percent.pdf"]),
+        ("a_b", vec!["underscore.pdf"]),
+        ("_", vec!["underscore.pdf"]),
+        ("C:\\", vec!["backslash.pdf"]),
+    ] {
+        let query = serde_urlencoded::to_string([
+            ("correspondent", correspondent),
+            ("sort", "created_asc"),
+        ])
+        .unwrap();
+        assert_eq!(
+            document_names(&api, &token, &query).await,
+            expected,
+            "{correspondent:?}"
+        );
+    }
+}
+
+#[sqlx::test]
 async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(db: PgPool) {
     let api = Api::new(db);
     let token = api.reader().await;

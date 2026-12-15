@@ -456,8 +456,9 @@ pub struct DocumentsListArgs {
     /// Document type, exact (e.g. bill, statement, receipt).
     #[arg(long, value_name = "TYPE")]
     pub doc_type: Option<String>,
-    /// Correspondent, exact (e.g. "Example Utility").
-    #[arg(long, value_name = "NAME")]
+    /// Text the correspondent contains, case-insensitive (e.g. utility
+    /// matches "Example Utility").
+    #[arg(long, value_name = "TEXT")]
     pub correspondent: Option<String>,
     /// Tags the document must all have: comma-separated and/or repeated,
     /// e.g. --tags power,house.

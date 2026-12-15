@@ -268,6 +268,8 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
             "YYYY-MM-DD",
             "\"documents\"",
             "\"count\"",
+            "--correspondent matches any correspondent containing the text",
+            "case-insensitive",
         ],
     )
     .await;

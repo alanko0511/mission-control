@@ -109,7 +109,7 @@ scope of the token in use.
 | `mc search [QUERY]` | read | full-text search over documents and records |
 | `mc get ID` | read | one document: metadata, description, text, linked records |
 | `mc download ID` | read | the original file, verified against its SHA-256 |
-| `mc documents list` | read | document metadata, filtered, sorted, paged |
+| `mc documents list` | read | document metadata, filtered, sorted, paged (`--correspondent` is a case-insensitive partial match) |
 | `mc records list` | read | records, filtered, sorted, paged |
 | `mc accounts list` | read | accounts with record counts and dates |
 | `mc report spending` | read | money out per counterparty (or description, when there is none) |
