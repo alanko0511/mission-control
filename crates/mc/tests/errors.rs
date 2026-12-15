@@ -100,3 +100,41 @@ async fn missing_endpoint_and_token_are_config_errors() {
     out.assert_code(3);
     assert!(out.stderr.contains("MC_TOKEN"), "{}", out.stderr);
 }
+
+#[tokio::test]
+async fn server_failures_exit_8_and_relay_the_error() {
+    let home = tempfile::tempdir().unwrap();
+    let url = common::fake_server(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json",
+        br#"{"error": {"code": "internal", "message": "internal error"}}"#,
+    )
+    .await;
+
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", &url)
+        .env("MC_TOKEN", SECRET)
+        .run(["accounts", "list"])
+        .await;
+
+    out.assert_code(8).assert_hides(SECRET);
+    assert!(
+        out.stderr.contains("HTTP 500 internal: internal error"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[tokio::test]
+async fn an_error_without_the_json_shape_still_gets_its_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    let url = common::fake_server("HTTP/1.1 502 Bad Gateway", b"<html>bad gateway</html>").await;
+
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", &url)
+        .env("MC_TOKEN", SECRET)
+        .run(["accounts", "list"])
+        .await;
+
+    out.assert_code(8);
+    assert!(out.stderr.contains("HTTP 502"), "{}", out.stderr);
+}
