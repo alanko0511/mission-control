@@ -1,6 +1,7 @@
 //! Structured records (transactions, balances, bills, usage, orders, tax
 //! room): idempotent batch upsert keyed by `source + external_id`, used by
-//! the MCP `add_records` tool.
+//! the MCP `add_records` tool and `POST /api/v1/records` (via
+//! `crate::operations::add_records`).
 //!
 //! A batch is all-or-nothing: every record is validated first, then all are
 //! written in one transaction, then indexed. Re-sending a record with the
