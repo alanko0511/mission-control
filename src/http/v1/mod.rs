@@ -22,7 +22,7 @@ use crate::documents::{self, Document};
 use crate::operations::{
     self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentView, SearchParams, SearchView,
 };
-use crate::records::{self, RecordList};
+use crate::records::{self, AccountList, RecordList};
 use error::V1Error;
 use extract::{Path, Query, Read, Write};
 
@@ -38,6 +38,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/documents/{id}/file", get(download))
         .route("/documents/{id}/description", put(set_description))
         .route("/records", get(list_records).post(add_records))
+        .route("/accounts", get(list_accounts))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }
@@ -220,4 +221,14 @@ async fn list_records(
     Query(params): Query<records::ListParams>,
 ) -> Result<Json<RecordList>, V1Error> {
     Ok(Json(records::list(&state.db, params).await?))
+}
+
+/// `GET /api/v1/accounts`: every account with its record count and first
+/// and last record date, by institution and name (`limit`, `offset`).
+async fn list_accounts(
+    State(state): State<AppState>,
+    _: Read,
+    Query(params): Query<records::AccountParams>,
+) -> Result<Json<AccountList>, V1Error> {
+    Ok(Json(records::accounts(&state.db, params).await?))
 }

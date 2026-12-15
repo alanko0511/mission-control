@@ -260,7 +260,7 @@ async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
 }
 
 /// Every list and report endpoint, for the checks they share.
-const READ_PATHS: [&str; 1] = ["/api/v1/records"];
+const READ_PATHS: [&str; 2] = ["/api/v1/records", "/api/v1/accounts"];
 
 #[sqlx::test]
 async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) {
@@ -305,4 +305,69 @@ async fn records_treat_a_hostile_filter_value_as_data(db: PgPool) {
         assert_eq!(record_ids(&api, &token, &query).await, expected, "{query}");
     }
     assert_eq!(record_ids(&api, &token, "").await.len(), 5, "table intact");
+}
+
+#[sqlx::test]
+async fn accounts_lists_every_account_with_record_stats(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.reader().await;
+    some_records(&api).await;
+    // An account no record uses yet (e.g. set up by the operator).
+    sqlx::query(
+        "INSERT INTO accounts (institution, name, kind, currency)
+         VALUES ('Example Broker', 'TFSA', 'brokerage', 'CAD')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let reply = api.get(Some(&token), "/api/v1/accounts").await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    let labels: Vec<&str> = body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Example Bank / Chequing",
+            "Example Broker / TFSA",
+            "Example Card / Visa"
+        ]
+    );
+    assert_eq!((&body["count"], &body["limit"]), (&json!(3), &json!(50)));
+    let bank = &body["accounts"][0];
+    assert!(bank["id"].is_i64());
+    assert_eq!(bank["institution"], "Example Bank");
+    assert_eq!(bank["name"], "Chequing");
+    assert_eq!(bank["records"], 2);
+    assert_eq!(bank["first_record_on"], "2026-02-10");
+    assert_eq!(bank["last_record_on"], "2026-02-28");
+    let broker = &body["accounts"][1];
+    assert_eq!(broker["kind"], "brokerage");
+    assert_eq!(broker["currency"], "CAD");
+    assert_eq!(broker["owner"], Value::Null);
+    assert_eq!(broker["records"], 0);
+    assert_eq!(broker["first_record_on"], Value::Null);
+
+    let bank_records = api
+        .get(
+            Some(&token),
+            &format!("/api/v1/records?account_id={}", bank["id"]),
+        )
+        .await
+        .json();
+    assert_eq!(ids(&bank_records, "records"), ["bal-feb", "tx-cafe"]);
+
+    let second = api
+        .get(Some(&token), "/api/v1/accounts?limit=1&offset=1")
+        .await
+        .json();
+    assert_eq!(second["accounts"][0]["label"], "Example Broker / TFSA");
+    rejected(&api, &token, "/api/v1/accounts?limit=501").await;
+    rejected(&api, &token, "/api/v1/accounts?sort=name").await;
 }

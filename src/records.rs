@@ -531,3 +531,67 @@ pub(crate) fn kind(value: Option<String>) -> Result<Option<String>, ListError> {
         kind => Ok(kind),
     }
 }
+
+/// An account with a summary of its records (`GET /api/v1/accounts`).
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Account {
+    pub id: i64,
+    pub institution: String,
+    pub name: String,
+    /// "Institution / Name", as records show their account.
+    pub label: String,
+    pub kind: Option<String>,
+    pub currency: Option<String>,
+    /// The owning person's name.
+    pub owner: Option<String>,
+    /// Records of this account.
+    pub records: i64,
+    /// `occurred_on` of its oldest and newest record.
+    pub first_record_on: Option<NaiveDate>,
+    pub last_record_on: Option<NaiveDate>,
+}
+
+/// Query parameters of `GET /api/v1/accounts`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountParams {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountList {
+    pub accounts: Vec<Account>,
+    pub count: usize,
+    #[serde(flatten)]
+    pub page: Page,
+}
+
+/// Every account (also those without records), by institution and name.
+pub async fn accounts(pool: &PgPool, params: AccountParams) -> Result<AccountList, ListError> {
+    let page = Page::new(params.limit, params.offset)?;
+    let accounts: Vec<Account> = sqlx::query_as(
+        "SELECT a.id, a.institution, a.name, a.institution || ' / ' || a.name AS label,
+                a.kind, a.currency, p.name AS owner,
+                count(r.id) AS records,
+                min(r.occurred_on) AS first_record_on,
+                max(r.occurred_on) AS last_record_on
+         FROM accounts a
+         LEFT JOIN people p ON p.id = a.owner_id
+         LEFT JOIN records r ON r.account_id = a.id
+         GROUP BY a.id, p.name
+         ORDER BY a.institution, a.name, a.id
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(page.limit)
+    .bind(page.offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(AccountList {
+        count: accounts.len(),
+        accounts,
+        page,
+    })
+}
