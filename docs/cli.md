@@ -1,0 +1,157 @@
+# `mc`, the command-line client
+
+`mc` talks to a mission-control server over the [REST API](api.md)
+(`/api/v1`): search, read and download documents, upload them, list
+records and accounts, and run money reports. Every command prints JSON
+on stdout, so it works the same for people, scripts and AI agents.
+
+**`mc --help` and `mc <command> --help` are the full, authoritative
+documentation**: every flag, examples, the output shape and the exit
+codes of each command. This page covers installing and configuring
+`mc` and gives an overview; when in doubt, run `--help`.
+
+## Install
+
+### From the `mc-latest` release
+
+Every push to `main` publishes Linux x86_64 and macOS arm64 (Apple
+silicon) builds to the rolling prerelease
+[`mc-latest`](https://github.com/alanko0511/mission-control/releases/tag/mc-latest).
+Each tarball holds the single `mc` binary and comes with a `.sha256`
+file.
+
+| platform | asset |
+|---|---|
+| Linux x86_64 (glibc 2.34 or newer, e.g. Ubuntu 22.04, Debian 12; built on Ubuntu 24.04) | `mc-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS arm64 | `mc-aarch64-apple-darwin.tar.gz` |
+
+Linux:
+
+```sh
+target=x86_64-unknown-linux-gnu
+base=https://github.com/alanko0511/mission-control/releases/download/mc-latest
+cd "$(mktemp -d)"
+curl -fsSLO "$base/mc-$target.tar.gz"
+curl -fsSLO "$base/mc-$target.tar.gz.sha256"
+sha256sum -c "mc-$target.tar.gz.sha256"
+tar xzf "mc-$target.tar.gz"
+install -D -m 755 mc ~/.local/bin/mc
+```
+
+macOS (Apple silicon):
+
+```sh
+target=aarch64-apple-darwin
+base=https://github.com/alanko0511/mission-control/releases/download/mc-latest
+cd "$(mktemp -d)"
+curl -fsSLO "$base/mc-$target.tar.gz"
+curl -fsSLO "$base/mc-$target.tar.gz.sha256"
+shasum -a 256 -c "mc-$target.tar.gz.sha256"
+tar xzf "mc-$target.tar.gz"
+mkdir -p ~/.local/bin && install -m 755 mc ~/.local/bin/mc
+```
+
+Make sure `~/.local/bin` is on your `PATH`, then check with
+`mc --version`. The binary is not signed: if macOS refuses to run it
+when downloaded through a browser, remove the quarantine flag with
+`xattr -d com.apple.quarantine ~/.local/bin/mc` (`curl` downloads are
+not quarantined).
+
+The release always holds the latest build of `main` (its tag moves with
+each push). Pull request builds are workflow artifacts (`mc-<target>`)
+on the pull request's run, kept for 30 days.
+
+### From source
+
+With Rust 1.95 or newer, from a checkout of this repository:
+
+```sh
+cargo install --locked --path crates/mc
+```
+
+This installs `mc` into `~/.cargo/bin`. It needs no OpenSSL or other
+system libraries (TLS is rustls with bundled web PKI roots).
+
+## Configure
+
+`mc` needs the server's base URL and an API token (see
+[Authentication and scopes](api.md#authentication-and-scopes); ask the
+operator for one with the scopes you need). Each setting is taken from
+the first place that has it:
+
+1. flags: `--endpoint URL`, `--token-file PATH`
+2. environment: `MC_ENDPOINT`, `MC_TOKEN`, `MC_TOKEN_FILE`
+3. config file: `$MC_CONFIG` if set (it must exist), else
+   `$XDG_CONFIG_HOME/mc/config.toml`, else `~/.config/mc/config.toml`
+
+```toml
+# ~/.config/mc/config.toml
+endpoint = "https://mc.example.com"
+token_file = "/home/me/.config/mc/token"   # or: token = "mc_..."
+```
+
+```sh
+mkdir -p ~/.config/mc
+printf '%s\n' 'mc_example_token' > ~/.config/mc/token
+chmod 600 ~/.config/mc/token
+```
+
+There is no `--token` flag, since command lines are visible to other
+users, and `mc` never prints the token. The precedence details are in
+`mc --help`.
+
+## Commands
+
+| command | scope | what it does |
+|---|---|---|
+| `mc search [QUERY]` | read | full-text search over documents and records |
+| `mc get ID` | read | one document: metadata, description, text, linked records |
+| `mc download ID` | read | the original file, verified against its SHA-256 |
+| `mc documents list` | read | document metadata, filtered, sorted, paged |
+| `mc records list` | read | records, filtered, sorted, paged |
+| `mc accounts list` | read | accounts with record counts and dates |
+| `mc report spending` | read | money out per counterparty |
+| `mc report monthly` | read | one record kind's totals per month |
+| `mc report balances` | read | latest balance per account |
+| `mc upload FILE --description TEXT` | write | upload a document (`--dry-run` checks it locally) |
+| `mc describe ID TEXT` | write | replace a document's description |
+| `mc records add [FILE]` | write | add or update a batch of records (JSON file or stdin) |
+
+A typical session:
+
+```sh
+mc search "example utility march" --target documents   # already stored?
+mc upload bill.pdf --description "March 2026 power bill from Example Utility; 61.20 CAD due April 15." \
+  --doc-type bill --doc-date 2026-03-31 --correspondent "Example Utility" --amount 61.20:CAD:due
+mc get 42
+mc report spending --from 2026-03-01 --to 2026-03-31
+```
+
+## Output and exit codes
+
+Results are pretty-printed JSON on stdout (`mc download --out -` writes
+the file's bytes instead). Errors go to stderr as
+`mc: HTTP <status> <code>: <message>`, using the API's
+[error codes](api.md#errors).
+
+| exit code | meaning |
+|---|---|
+| 0 | success; the result is on stdout |
+| 1 | unexpected error (e.g. a local I/O failure) |
+| 2 | usage error: bad arguments or bad local input (before any request) |
+| 3 | config error: no endpoint or token, unreadable token or config file |
+| 4 | network error: the server could not be reached |
+| 5 | auth error: token missing or invalid (401) or lacking the scope (403) |
+| 6 | not found: no such document (404) or its file is missing (410) |
+| 7 | invalid request: rejected by the server (400, 405, 413, 415, 422) |
+| 8 | server error (5xx) |
+| 9 | download failed its SHA-256 check; the partial file is deleted |
+
+## For AI agents
+
+Point the agent at `mc --help`. It explains what mission-control holds,
+the configuration, the upload workflow (search first, always write a
+description, add every amount) and the exit codes; each
+`mc <command> --help` lists the flags, examples and output fields. The
+help texts are tested (`crates/mc/tests/help.rs`), so they stay in step
+with the commands.

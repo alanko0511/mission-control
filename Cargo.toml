@@ -7,6 +7,12 @@ description = "Self-hosted home data warehouse: documents, records, search and M
 license = "MIT"
 publish = false
 
+# The server is the root package; `mc`, the command-line client, is a light
+# crate of its own. Plain `cargo build` / `cargo test` cover both.
+[workspace]
+members = [".", "crates/mc"]
+default-members = [".", "crates/mc"]
+
 [dependencies]
 anyhow = "1"
 anydoc = "0.2.5"

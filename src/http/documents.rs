@@ -14,7 +14,7 @@ use super::original::{self, Disposition};
 use super::upload_form::{self, Fields, UploadForm};
 use crate::description::Description;
 use crate::documents::{self, Document};
-use crate::ingest::Upload;
+use crate::operations::{self, BotUpload, Uploaded};
 
 #[derive(Debug, Serialize)]
 pub struct UploadResponse {
@@ -45,27 +45,18 @@ pub async fn upload(
     } = upload_form::read(form, state.max_upload_bytes, Fields::WithSourceBot)
         .await
         .map_err(|e| ApiError::Status(e.status, e.message))?;
-    let source = source_bot
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bot.name.clone());
-    let mut extra = serde_json::Map::new();
-    extra.insert("uploaded_by".into(), bot.name.into());
-
-    let ingested = state
-        .ingestor
-        .ingest(Upload {
+    let Uploaded { ingested, document } = operations::upload_document(
+        &state,
+        &bot,
+        BotUpload {
             filename,
             bytes,
-            description: Some(description),
+            description,
             metadata,
-            source,
-            extra,
-        })
-        .await?;
-    let document = documents::get(&state.db, ingested.document_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+            source: source_bot,
+        },
+    )
+    .await?;
     let status = if ingested.duplicate {
         StatusCode::OK
     } else {
@@ -142,5 +133,5 @@ pub async fn original(
         Disposition::Inline,
     )
     .await
-    .map_err(ApiError::Internal)
+    .map_err(|e| ApiError::Internal(e.to_string()))
 }

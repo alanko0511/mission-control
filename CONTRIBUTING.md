@@ -22,7 +22,7 @@ case in `scripts/test-deploy.sh` for the deploy command) before changing
 
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres  # a role that can CREATE DATABASE
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 scripts/check-config.sh
 ```
 

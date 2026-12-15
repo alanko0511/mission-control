@@ -1,18 +1,23 @@
 //! Structured records (transactions, balances, bills, usage, orders, tax
 //! room): idempotent batch upsert keyed by `source + external_id`, used by
-//! the MCP `add_records` tool.
+//! the MCP `add_records` tool and `POST /api/v1/records` (via
+//! `crate::operations::add_records`).
 //!
 //! A batch is all-or-nothing: every record is validated first, then all are
 //! written in one transaction, then indexed. Re-sending a record with the
 //! same values changes nothing (`unchanged`); different values update it in
 //! place (`updated`).
+//!
+//! Also the read side for `/api/v1`: [`list`] (filtered, sorted, paged
+//! records with exact decimal amounts) and [`accounts`].
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::ingest::is_decimal;
+use crate::listing::{ListError, Page, check_range, money, text};
 use crate::search::{self, RecordEntry, SearchIndex};
 
 /// Most records accepted in one call.
@@ -353,4 +358,243 @@ pub async fn for_document(
     .bind(document_id)
     .fetch_all(pool)
     .await
+}
+
+/// A stored record as listed by `GET /api/v1/records`. `amount` is the
+/// exact decimal as a string ("-12.50"); `account` is "Institution / Name".
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Record {
+    pub id: i64,
+    pub kind: String,
+    pub source: String,
+    pub external_id: String,
+    pub occurred_on: NaiveDate,
+    pub period_start: Option<NaiveDate>,
+    pub period_end: Option<NaiveDate>,
+    pub amount: Option<String>,
+    pub currency: Option<String>,
+    pub account_id: Option<i64>,
+    pub account: Option<String>,
+    pub document_id: Option<i64>,
+    pub counterparty: Option<String>,
+    pub description: Option<String>,
+    pub data: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Query parameters of `GET /api/v1/records`. Every filter is optional;
+/// a blank text value is the same as leaving it out.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    /// One of [`KINDS`].
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The record's producer, exact.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Case-insensitive text in the counterparty or description.
+    #[serde(default)]
+    pub q: Option<String>,
+    /// Case-insensitive text in the account label "Institution / Name".
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The account's id (see `GET /api/v1/accounts`).
+    #[serde(default)]
+    pub account_id: Option<i64>,
+    /// Records linked to this document.
+    #[serde(default)]
+    pub document_id: Option<i64>,
+    /// Earliest `occurred_on`, YYYY-MM-DD (inclusive).
+    #[serde(default)]
+    pub from: Option<NaiveDate>,
+    /// Latest `occurred_on`, YYYY-MM-DD (inclusive).
+    #[serde(default)]
+    pub to: Option<NaiveDate>,
+    /// Smallest amount, a decimal like "-12.50" (records without an
+    /// amount never match an amount filter).
+    #[serde(default)]
+    pub min_amount: Option<String>,
+    /// Largest amount, a decimal.
+    #[serde(default)]
+    pub max_amount: Option<String>,
+    #[serde(default)]
+    pub sort: RecordSort,
+    /// 1 to [`crate::listing::MAX_LIMIT`] (default 50).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+/// Order of `GET /api/v1/records`; ties are broken by id in the same direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordSort {
+    /// Newest `occurred_on` first (default).
+    #[default]
+    DateDesc,
+    DateAsc,
+    /// Largest amount first; records without an amount last.
+    AmountDesc,
+    /// Smallest (most negative) amount first; records without an amount last.
+    AmountAsc,
+}
+
+impl RecordSort {
+    fn order_by(self) -> &'static str {
+        match self {
+            RecordSort::DateDesc => "r.occurred_on DESC, r.id DESC",
+            RecordSort::DateAsc => "r.occurred_on ASC, r.id ASC",
+            RecordSort::AmountDesc => "r.amount DESC NULLS LAST, r.id DESC",
+            RecordSort::AmountAsc => "r.amount ASC NULLS LAST, r.id ASC",
+        }
+    }
+}
+
+/// One page of records.
+#[derive(Debug, Serialize)]
+pub struct RecordList {
+    pub records: Vec<Record>,
+    /// Records in this page.
+    pub count: usize,
+    #[serde(flatten)]
+    pub page: Page,
+}
+
+/// Records matching `params`, one page.
+pub async fn list(pool: &PgPool, params: ListParams) -> Result<RecordList, ListError> {
+    let page = Page::new(params.limit, params.offset)?;
+    let kind = kind(params.kind)?;
+    check_range(params.from, params.to)?;
+    let min_amount = decimal("min_amount", params.min_amount)?;
+    let max_amount = decimal("max_amount", params.max_amount)?;
+    let records: Vec<Record> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT r.id, r.kind, r.source, r.external_id, r.occurred_on, r.period_start,
+                r.period_end, {amount} AS amount, r.currency, r.account_id,
+                a.institution || ' / ' || a.name AS account, r.document_id, r.counterparty,
+                r.description, r.data, r.created_at, r.updated_at
+         FROM records r LEFT JOIN accounts a ON a.id = r.account_id
+         WHERE ($1::text IS NULL OR r.kind = $1)
+           AND ($2::text IS NULL OR r.source = $2)
+           AND ($3::bigint IS NULL OR r.document_id = $3)
+           AND ($4::date IS NULL OR r.occurred_on >= $4)
+           AND ($5::date IS NULL OR r.occurred_on <= $5)
+           AND ($6::text IS NULL
+                OR strpos(lower(concat_ws(' ', r.counterparty, r.description)), lower($6)) > 0)
+           AND ($7::text IS NULL
+                OR strpos(lower(a.institution || ' / ' || a.name), lower($7)) > 0)
+           AND ($8::bigint IS NULL OR r.account_id = $8)
+           AND ($9::numeric IS NULL OR r.amount >= $9::numeric)
+           AND ($10::numeric IS NULL OR r.amount <= $10::numeric)
+         ORDER BY {order_by}
+         LIMIT $11 OFFSET $12",
+        amount = money("r.amount"),
+        order_by = params.sort.order_by(),
+    )))
+    .bind(kind)
+    .bind(text(params.source))
+    .bind(params.document_id)
+    .bind(params.from)
+    .bind(params.to)
+    .bind(text(params.q))
+    .bind(text(params.account))
+    .bind(params.account_id)
+    .bind(min_amount)
+    .bind(max_amount)
+    .bind(page.limit)
+    .bind(page.offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(RecordList {
+        count: records.len(),
+        records,
+        page,
+    })
+}
+
+/// An amount filter: a decimal string like "-12.50", or nothing if blank.
+fn decimal(name: &str, value: Option<String>) -> Result<Option<String>, ListError> {
+    match text(value) {
+        Some(value) if !is_decimal(&value) => Err(ListError::Invalid(format!(
+            "{name} {value:?} is not a decimal number like \"-12.50\""
+        ))),
+        value => Ok(value),
+    }
+}
+
+/// A kind filter: one of [`KINDS`], or nothing if blank.
+pub(crate) fn kind(value: Option<String>) -> Result<Option<String>, ListError> {
+    match text(value) {
+        Some(kind) if !KINDS.contains(&kind.as_str()) => Err(ListError::Invalid(format!(
+            "kind {kind:?} is not one of {}",
+            KINDS.join(", ")
+        ))),
+        kind => Ok(kind),
+    }
+}
+
+/// An account with a summary of its records (`GET /api/v1/accounts`).
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Account {
+    pub id: i64,
+    pub institution: String,
+    pub name: String,
+    /// "Institution / Name", as records show their account.
+    pub label: String,
+    pub kind: Option<String>,
+    pub currency: Option<String>,
+    /// The owning person's name.
+    pub owner: Option<String>,
+    /// Records of this account.
+    pub records: i64,
+    /// `occurred_on` of its oldest and newest record.
+    pub first_record_on: Option<NaiveDate>,
+    pub last_record_on: Option<NaiveDate>,
+}
+
+/// Query parameters of `GET /api/v1/accounts`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountParams {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountList {
+    pub accounts: Vec<Account>,
+    pub count: usize,
+    #[serde(flatten)]
+    pub page: Page,
+}
+
+/// Every account (also those without records), by institution and name.
+pub async fn accounts(pool: &PgPool, params: AccountParams) -> Result<AccountList, ListError> {
+    let page = Page::new(params.limit, params.offset)?;
+    let accounts: Vec<Account> = sqlx::query_as(
+        "SELECT a.id, a.institution, a.name, a.institution || ' / ' || a.name AS label,
+                a.kind, a.currency, p.name AS owner,
+                count(r.id) AS records,
+                min(r.occurred_on) AS first_record_on,
+                max(r.occurred_on) AS last_record_on
+         FROM accounts a
+         LEFT JOIN people p ON p.id = a.owner_id
+         LEFT JOIN records r ON r.account_id = a.id
+         GROUP BY a.id, p.name
+         ORDER BY a.institution, a.name, a.id
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(page.limit)
+    .bind(page.offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(AccountList {
+        count: accounts.len(),
+        accounts,
+        page,
+    })
 }

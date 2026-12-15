@@ -1,0 +1,237 @@
+//! Operations shared by the bot interfaces: the MCP tools (`crate::mcp`)
+//! and the REST API under `/api/v1` (`crate::http::v1`). Both are thin
+//! adapters over these functions, so they return the same data.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::description::Description;
+use crate::documents::{self, Document, DocumentSummary};
+use crate::http::AppState;
+use crate::ingest::{IngestError, Ingested, Metadata, Upload};
+use crate::listing::{ListError, Page};
+use crate::records::{self, NewRecord, RecordsError, Upserted};
+use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
+use crate::tokens::Bot;
+
+/// A document with its linked records and its page in the web UI.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentView {
+    #[serde(flatten)]
+    pub document: Document,
+    /// The document's page in the web UI (original file next to its text).
+    pub url: String,
+    /// Records linked to this document.
+    pub records: Vec<RecordEntry>,
+}
+
+/// Link to a document's page in the web UI.
+pub fn document_url(state: &AppState, id: i64) -> String {
+    format!("{}/documents/{id}", state.public_base_url)
+}
+
+/// One document with its records; `None` if there is no document `id`.
+pub async fn get_document(state: &AppState, id: i64) -> Result<Option<DocumentView>, sqlx::Error> {
+    let Some(document) = documents::get(&state.db, id).await? else {
+        return Ok(None);
+    };
+    let records = records::for_document(&state.db, document.id).await?;
+    Ok(Some(DocumentView {
+        url: document_url(state, document.id),
+        document,
+        records,
+    }))
+}
+
+/// Most hits per index a search may ask for.
+const MAX_SEARCH_LIMIT: usize = 100;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchParams {
+    /// Words to look for (typo-tolerant). Empty matches everything.
+    #[serde(default)]
+    pub query: String,
+    /// documents, records or all (default).
+    #[serde(default)]
+    pub target: Target,
+    /// Document type (e.g. "bill") or record kind (e.g. "transaction").
+    #[serde(default, rename = "type")]
+    pub r#type: Option<String>,
+    /// Who supplied it (bot name, "inbox", "ui").
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Earliest document date / record date, YYYY-MM-DD.
+    #[serde(default)]
+    pub date_from: Option<chrono::NaiveDate>,
+    /// Latest document date / record date, YYYY-MM-DD (inclusive).
+    #[serde(default)]
+    pub date_to: Option<chrono::NaiveDate>,
+    /// Smallest amount (records: the amount; documents: any of their amounts).
+    #[serde(default)]
+    pub amount_min: Option<f64>,
+    /// Largest amount.
+    #[serde(default)]
+    pub amount_max: Option<f64>,
+    /// Hits per index, 1 to 100 (default 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DocumentHitView {
+    #[serde(flatten)]
+    pub hit: DocumentHit,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SearchView {
+    pub documents: Vec<DocumentHitView>,
+    pub records: Vec<RecordEntry>,
+}
+
+/// Run a search; document hits get their page URL.
+pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView, SearchError> {
+    let request = SearchRequest {
+        query: params.query,
+        target: params.target,
+        r#type: params.r#type,
+        source: params.source,
+        correspondent: None,
+        owner: None,
+        date_from: params.date_from,
+        date_to: params.date_to,
+        amount_min: params.amount_min,
+        amount_max: params.amount_max,
+        limit: params
+            .limit
+            .unwrap_or(SearchRequest::DEFAULT_LIMIT)
+            .clamp(1, MAX_SEARCH_LIMIT),
+    };
+    let results = state.search.search(&request).await?;
+    Ok(SearchView {
+        documents: results
+            .documents
+            .into_iter()
+            .map(|hit| DocumentHitView {
+                url: document_url(state, hit.id),
+                hit,
+            })
+            .collect(),
+        records: results.records,
+    })
+}
+
+/// A file uploaded by a bot (HTTP upload, `/api/v1`, MCP `upload_document`).
+pub struct BotUpload {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub description: Description,
+    pub metadata: Metadata,
+    /// The document's source; blank or `None` means the bot's name.
+    pub source: Option<String>,
+}
+
+/// What [`upload_document`] stored (or found, for a duplicate).
+pub struct Uploaded {
+    pub ingested: Ingested,
+    pub document: Document,
+}
+
+/// Ingest a bot's upload: the source defaults to the bot's name and the
+/// bot is recorded as `extra.uploaded_by`.
+pub async fn upload_document(
+    state: &AppState,
+    bot: &Bot,
+    upload: BotUpload,
+) -> Result<Uploaded, IngestError> {
+    let source = upload
+        .source
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| bot.name.clone());
+    let mut extra = serde_json::Map::new();
+    extra.insert("uploaded_by".into(), bot.name.clone().into());
+    let ingested = state
+        .ingestor
+        .ingest(Upload {
+            filename: upload.filename,
+            bytes: upload.bytes,
+            description: Some(upload.description),
+            metadata: upload.metadata,
+            source,
+            extra,
+        })
+        .await?;
+    let document = documents::get(&state.db, ingested.document_id)
+        .await?
+        .ok_or(IngestError::Database(sqlx::Error::RowNotFound))?;
+    Ok(Uploaded { ingested, document })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AddRecordsParams {
+    /// Up to 1000 records. Each is upserted by (source, external_id).
+    pub records: Vec<NewRecord>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AddRecordsResult {
+    /// One entry per submitted record, in order.
+    pub records: Vec<Upserted>,
+}
+
+/// Upsert a batch of records (all-or-nothing, idempotent on
+/// `source + external_id`); `source` defaults to the bot's name.
+pub async fn add_records(
+    state: &AppState,
+    bot: &Bot,
+    params: AddRecordsParams,
+) -> Result<AddRecordsResult, RecordsError> {
+    let records =
+        records::upsert(&state.db, state.search.as_ref(), &bot.name, params.records).await?;
+    Ok(AddRecordsResult { records })
+}
+
+#[derive(Debug, Serialize)]
+pub struct DocumentSummaryView {
+    #[serde(flatten)]
+    pub document: DocumentSummary,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+/// One page of documents (`GET /api/v1/documents`).
+#[derive(Debug, Serialize)]
+pub struct DocumentList {
+    pub documents: Vec<DocumentSummaryView>,
+    /// Documents in this page.
+    pub count: usize,
+    #[serde(flatten)]
+    pub page: Page,
+}
+
+/// Documents matching `params`, one page, each with its page URL.
+pub async fn list_documents(
+    state: &AppState,
+    params: documents::ListParams,
+) -> Result<DocumentList, ListError> {
+    let (filter, sort, page) = params.parse()?;
+    let documents: Vec<DocumentSummaryView> =
+        documents::list_sorted(&state.db, &filter, sort, page.limit, page.offset)
+            .await?
+            .into_iter()
+            .map(|document| DocumentSummaryView {
+                url: document_url(state, document.id),
+                document,
+            })
+            .collect();
+    Ok(DocumentList {
+        count: documents.len(),
+        documents,
+        page,
+    })
+}

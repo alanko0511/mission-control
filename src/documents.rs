@@ -1,10 +1,11 @@
 //! Reading documents back out of Postgres, and editing their description.
 
 use chrono::{DateTime, NaiveDate, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::description::Description;
+use crate::listing::{ListError, Page, check_range, text};
 use crate::search::{self, DocumentHit, SearchIndex};
 
 /// A document with its metadata and extracted text.
@@ -60,6 +61,134 @@ pub struct ListFilter {
     pub owner: Option<String>,
     pub date_from: Option<NaiveDate>,
     pub date_to: Option<NaiveDate>,
+    /// Who supplied it (bot name, "ui", "inbox").
+    pub source: Option<String>,
+    /// Tags the document must all have (exact).
+    pub tags: Vec<String>,
+}
+
+/// Order of a document list; ties are broken by id in the same direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentSort {
+    /// Newest document date first, undated last (default).
+    #[default]
+    DocDateDesc,
+    /// Oldest document date first, undated last.
+    DocDateAsc,
+    /// Newest upload first.
+    CreatedDesc,
+    CreatedAsc,
+}
+
+impl DocumentSort {
+    fn order_by(self) -> &'static str {
+        match self {
+            DocumentSort::DocDateDesc => "d.doc_date DESC NULLS LAST, d.id DESC",
+            DocumentSort::DocDateAsc => "d.doc_date ASC NULLS LAST, d.id ASC",
+            DocumentSort::CreatedDesc => "d.created_at DESC, d.id DESC",
+            DocumentSort::CreatedAsc => "d.created_at ASC, d.id ASC",
+        }
+    }
+}
+
+/// Query parameters of `GET /api/v1/documents`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListParams {
+    /// Document type, exact (e.g. "bill").
+    #[serde(default)]
+    pub doc_type: Option<String>,
+    /// Correspondent, exact.
+    #[serde(default)]
+    pub correspondent: Option<String>,
+    /// The owning person's name, exact.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Comma-separated tags; a document must have all of them.
+    #[serde(default)]
+    pub tags: Option<String>,
+    /// Who supplied it (bot name, "ui", "inbox"), exact.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Earliest document date, YYYY-MM-DD (inclusive; undated documents
+    /// never match a date filter).
+    #[serde(default)]
+    pub from: Option<NaiveDate>,
+    /// Latest document date, YYYY-MM-DD (inclusive).
+    #[serde(default)]
+    pub to: Option<NaiveDate>,
+    #[serde(default)]
+    pub sort: DocumentSort,
+    /// 1 to [`crate::listing::MAX_LIMIT`] (default 50).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+impl ListParams {
+    /// The validated filter, sort and page.
+    pub fn parse(self) -> Result<(ListFilter, DocumentSort, Page), ListError> {
+        let page = Page::new(self.limit, self.offset)?;
+        check_range(self.from, self.to)?;
+        let tags = self
+            .tags
+            .iter()
+            .flat_map(|tags| tags.split(','))
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let filter = ListFilter {
+            doc_type: text(self.doc_type),
+            correspondent: text(self.correspondent),
+            owner: text(self.owner),
+            date_from: self.from,
+            date_to: self.to,
+            source: text(self.source),
+            tags,
+        };
+        Ok((filter, self.sort, page))
+    }
+}
+
+/// A document as listed: metadata without its text.
+#[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
+pub struct DocumentSummary {
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub original_filename: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub doc_type: Option<String>,
+    pub doc_date: Option<NaiveDate>,
+    pub correspondent: Option<String>,
+    pub owner: Option<String>,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub extraction_status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<DocumentSummary> for DocumentHit {
+    fn from(d: DocumentSummary) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            description: d.description,
+            original_filename: d.original_filename,
+            correspondent: d.correspondent,
+            doc_type: d.doc_type,
+            doc_date: d.doc_date.map(|date| date.format("%Y-%m-%d").to_string()),
+            owner: d.owner,
+            tags: d.tags,
+            source: d.source,
+            snippet: None,
+        }
+    }
 }
 
 /// Documents matching `filter`, newest document date first (undated
@@ -69,26 +198,41 @@ pub async fn list(
     filter: &ListFilter,
     limit: i64,
     offset: i64,
-) -> Result<Vec<DocumentHit>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT d.id, d.title, d.description, d.original_filename, d.correspondent,
-                d.doc_type,
-                to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date, p.name AS owner, d.tags,
-                d.source, NULL::text AS snippet
+) -> Result<Vec<DocumentSummary>, sqlx::Error> {
+    list_sorted(pool, filter, DocumentSort::default(), limit, offset).await
+}
+
+/// Documents matching `filter`, in `sort` order.
+pub async fn list_sorted(
+    pool: &PgPool,
+    filter: &ListFilter,
+    sort: DocumentSort,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<DocumentSummary>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT d.id, d.title, d.description, d.original_filename, d.mime, d.size_bytes,
+                d.doc_type, d.doc_date, d.correspondent, p.name AS owner, d.tags, d.source,
+                d.extraction_status, d.created_at, d.updated_at
          FROM documents d LEFT JOIN people p ON p.id = d.owner_id
          WHERE ($1::text IS NULL OR d.doc_type = $1)
            AND ($2::text IS NULL OR d.correspondent = $2)
            AND ($3::text IS NULL OR p.name = $3)
            AND ($4::date IS NULL OR d.doc_date >= $4)
            AND ($5::date IS NULL OR d.doc_date <= $5)
-         ORDER BY d.doc_date DESC NULLS LAST, d.id DESC
-         LIMIT $6 OFFSET $7",
-    )
+           AND ($6::text IS NULL OR d.source = $6)
+           AND d.tags @> $7::text[]
+         ORDER BY {}
+         LIMIT $8 OFFSET $9",
+        sort.order_by()
+    )))
     .bind(&filter.doc_type)
     .bind(&filter.correspondent)
     .bind(&filter.owner)
     .bind(filter.date_from)
     .bind(filter.date_to)
+    .bind(&filter.source)
+    .bind(&filter.tags)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

@@ -3,6 +3,11 @@
 #   CI (rust, config) -> build -> deploy
 # Pull requests: CI, then a dry-run image build (no push, no deploy).
 # Pushes to main: CI, then build and push the image to GHCR, then deploy.
+# Beside it, never holding up a deploy:
+#   mc -> mc-release
+# mc builds the `mc` client for Linux x86_64 and macOS arm64 and uploads
+# the tarballs as workflow artifacts on every run; on pushes to main,
+# mc-release publishes them to the rolling mc-latest prerelease.
 # Host setup, secrets and the production environment: docs/deployment.md.
 
 name: Pipeline
@@ -56,14 +61,15 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      # The whole Cargo workspace: the server and crates/mc.
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
-        run: cargo build --locked
+        run: cargo build --workspace --locked
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   config:
     runs-on: ubuntu-24.04
@@ -150,6 +156,105 @@ jobs:
           # Pull requests only read the layer cache that main writes, so they
           # cannot evict main's layers from the repository's cache quota.
           cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=linux-arm64,mode=max' || '' }}
+
+  # The mc client, built natively per target (the rust job tests it).
+  # Artifacts on every run, pull requests included.
+  mc:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p mc --target ${{ matrix.target }}
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          # macOS tar: no AppleDouble (._mc) entries in the tarball.
+          COPYFILE_DISABLE: "1"
+        # shasum ships on both runners (sha256sum is GNU only); its output
+        # checks with `sha256sum -c` and `shasum -a 256 -c` alike.
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf "dist/mc-$TARGET.tar.gz" -C "target/$TARGET/release" mc
+          cd dist
+          shasum -a 256 "mc-$TARGET.tar.gz" > "mc-$TARGET.tar.gz.sha256"
+          cat "mc-$TARGET.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mc-${{ matrix.target }}
+          path: |
+            dist/mc-${{ matrix.target }}.tar.gz
+            dist/mc-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  # Pushes to main: publish the mc tarballs to the rolling mc-latest
+  # prerelease, its tag moved to the pushed commit. The one job that may
+  # write to the repository; nothing waits for it.
+  mc-release:
+    needs: mc
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # One publish at a time, never cancelled halfway through.
+    concurrency:
+      group: mc-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mc-*
+          path: dist
+          merge-multiple: true
+      - name: Publish mc-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: mc-latest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          # Create the tag or move it to this commit.
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          title="mc (latest main build)"
+          notes="The mc command-line client, built from $GITHUB_SHA on main. See docs/cli.md to install it."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease --title "$title" --notes "$notes"
+          else
+            gh release create "$TAG" --verify-tag --prerelease --title "$title" --notes "$notes"
+          fi
+          gh release upload "$TAG" ./*.tar.gz ./*.sha256 --clobber
 
   deploy:
     needs: build

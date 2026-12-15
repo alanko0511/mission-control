@@ -1,5 +1,6 @@
-//! Document ingestion: the one entry point used by the HTTP upload, the
-//! inbox watcher and the MCP `upload_document` tool.
+//! Document ingestion: the one entry point used by the HTTP uploads
+//! (`/api/documents`, `/api/v1/documents`, web UI), the inbox watcher and
+//! the MCP `upload_document` tool.
 //!
 //! [`Ingestor::ingest`] validates the metadata, then, tracked by an
 //! `ingestion_jobs` row: deduplicates by SHA-256, stores the original,

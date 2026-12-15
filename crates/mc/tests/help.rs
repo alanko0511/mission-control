@@ -1,0 +1,255 @@
+//! `--help` is the only documentation agents get: these tests pin the
+//! sections each help text must have.
+
+mod common;
+
+use common::{Mc, Output};
+
+async fn help(args: &[&str]) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let mut args = args.to_vec();
+    args.push("--help");
+    let out: Output = Mc::new(home.path()).run(&args).await;
+    out.assert_code(0);
+    out.stdout()
+}
+
+fn assert_contains(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+}
+
+#[tokio::test]
+async fn top_level_help_explains_mc_config_workflow_output_and_exit_codes() {
+    let text = help(&[]).await;
+
+    assert_contains(
+        &text,
+        &[
+            // Overview
+            "mission-control",
+            "self-hosted",
+            "documents",
+            "records",
+            // Configuration and precedence
+            "MC_ENDPOINT",
+            "MC_TOKEN",
+            "MC_TOKEN_FILE",
+            "MC_CONFIG",
+            "$XDG_CONFIG_HOME/mc/config.toml",
+            "~/.config/mc/config.toml",
+            "endpoint = \"https://mc.example.com\"",
+            "token_file = ",
+            "MC_TOKEN wins over MC_TOKEN_FILE",
+            "--endpoint",
+            "--token-file",
+            // Workflow
+            "mc search",
+            "duplicate",
+            "--description",
+            "--amount AMT[:CUR[:LABEL]]",
+            "mc get",
+            "mc records list",
+            "mc accounts list",
+            "mc report spending",
+            "mc report monthly",
+            "mc report balances",
+            // Output
+            "JSON on stdout",
+            "stderr",
+            // Exit codes
+            "Exit codes:",
+        ],
+    );
+    for code in 0..=9 {
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with(&format!("{code}  "))),
+            "exit code {code} is not in the table:\n{text}"
+        );
+    }
+}
+
+/// Sections every command's help has: a usage line, a copy-paste example,
+/// the JSON output shape and its exit codes.
+async fn command_help(path: &[&str], extra: &[&str]) {
+    let text = help(path).await;
+    let example = format!("  mc {}", path.join(" "));
+    assert_contains(&text, &["Examples:", &example, "Output:", "Exit codes:"]);
+    assert_contains(&text, extra);
+}
+
+#[tokio::test]
+async fn search_help() {
+    command_help(
+        &["search"],
+        &[
+            "--target",
+            "all",
+            "documents",
+            "records",
+            "YYYY-MM-DD",
+            "--min-amount",
+            "1 to 100 (default 20)",
+            "\"documents\"",
+            "\"records\"",
+            "5 auth error",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn get_help() {
+    command_help(
+        &["get"],
+        &[
+            "\"description\"",
+            "\"markdown\"",
+            "\"records\"",
+            "\"url\"",
+            "6 not found",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn download_help() {
+    command_help(
+        &["download"],
+        &[
+            "X-Content-SHA256",
+            "--out -",
+            "--force",
+            "\"sha256\"",
+            "\"path\"",
+            "\"size_bytes\"",
+            "9 SHA-256 mismatch",
+            "6 not found",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn upload_help() {
+    command_help(
+        &["upload"],
+        &[
+            "AMT[:CUR[:LABEL]]",
+            "--amount 61.20:CAD:due",
+            "--currency",
+            "repeat",
+            "--tags",
+            "YYYY-MM-DD",
+            "--dry-run",
+            "mc search",
+            "\"duplicate\"",
+            "\"document\"",
+            "what the document is",
+            "2 usage error",
+            "7 invalid request",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn describe_help() {
+    command_help(&["describe"], &["\"description\"", "2000", "6 not found"]).await;
+}
+
+#[tokio::test]
+async fn records_add_help() {
+    command_help(
+        &["records", "add"],
+        &[
+            "\"records\"",
+            "\"kind\"",
+            "\"external_id\"",
+            "\"occurred_on\"",
+            "\"amount\"",
+            "\"currency\"",
+            "\"account\"",
+            "\"document_id\"",
+            "inserted",
+            "updated",
+            "unchanged",
+            "1000",
+            "stdin",
+            "7 invalid request",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
+    use mission_control::records::KINDS;
+
+    let mut records_list = vec![
+        "date_desc",
+        "date_asc",
+        "amount_desc",
+        "amount_asc",
+        "default 50",
+        "max 500",
+        "--offset",
+        "YYYY-MM-DD",
+        "\"records\"",
+        "\"count\"",
+        "\"limit\"",
+        "\"offset\"",
+    ];
+    records_list.extend(KINDS);
+    command_help(&["records", "list"], &records_list).await;
+
+    command_help(
+        &["accounts", "list"],
+        &[
+            "default 50",
+            "max 500",
+            "\"accounts\"",
+            "\"label\"",
+            "\"records\"",
+        ],
+    )
+    .await;
+    command_help(
+        &["documents", "list"],
+        &[
+            "doc_date_desc",
+            "doc_date_asc",
+            "created_desc",
+            "created_asc",
+            "default 50",
+            "max 500",
+            "--tags",
+            "YYYY-MM-DD",
+            "\"documents\"",
+            "\"count\"",
+        ],
+    )
+    .await;
+    command_help(
+        &["report", "spending"],
+        &["YYYY-MM-DD", "default", "\"counterparties\"", "\"totals\""],
+    )
+    .await;
+    let mut monthly = vec!["YYYY-MM-DD", "\"months\"", "\"month\"", "transaction"];
+    monthly.extend(KINDS);
+    command_help(&["report", "monthly"], &monthly).await;
+    command_help(
+        &["report", "balances"],
+        &[
+            "--as-of",
+            "YYYY-MM-DD",
+            "today",
+            "\"balances\"",
+            "\"as_of\"",
+        ],
+    )
+    .await;
+}

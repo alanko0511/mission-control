@@ -28,7 +28,7 @@ workflows use `ghcr.io/${{ github.repository }}`.
 
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres  # role that can CREATE DATABASE
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh; CI runs it with CHECK_CONFIG_STRICT=1
 ```
 
@@ -47,6 +47,17 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
   services (`records`, `query`, `search`, `ingest`); test them through
   `/mcp` in `tests/mcp.rs`. Postgres is the source of truth; the search index is
   derived and rebuilt by `reindex`.
+- `/api/v1` (`src/http/v1/`) handlers are thin adapters too: over
+  `operations` (shared with MCP) and the read-only `records`, `documents`
+  and `reports` services, all errors in the one `V1Error` shape. No SQL
+  endpoint: lists and reports use fixed, parameterized SQL (sort via an
+  enum mapped to constant `ORDER BY`s, paging via `listing::Page`).
+  Contract in `docs/api.md`.
+- `crates/mc` is the `mc` client, a light workspace member (clap, ureq
+  with rustls/ring, no server deps outside dev-dependencies). Its tests
+  in `crates/mc/tests/` run the binary against the real router in-process;
+  `--help` is the agent-facing documentation, pinned by `tests/help.rs`,
+  so change help and its test together.
 - Queries are runtime-checked (`sqlx::query*`, no `query!` macros) so the
   build needs no database. Migrations in `migrations/` are append-only.
 - Extraction stays local: anydoc's hosted OCR is never enabled.
@@ -63,10 +74,14 @@ Integration tests use `#[sqlx::test]` (a throwaway database per test),
 `Dockerfile`, `compose.yaml` (production, run with `-f compose.yaml`),
 `compose.override.yaml` (local dev only), `.github/workflows/pipeline.yml`
 (the only workflow: jobs `rust`, `config` → `build` → `deploy`; pull
-requests stop at a dry-run build, only pushes to `main` push and deploy),
+requests stop at a dry-run build, only pushes to `main` push and deploy;
+beside them `mc` → `mc-release` build the client and, on `main`, publish
+the `mc-latest` prerelease),
 `deploy/deploy.sh` (example host command). Their contract (who may deploy,
 what CI may run on the host, ports, secrets, permissions) is in
 `docs/deployment.md` and enforced by `scripts/check_config.py`: change the
 check together with the contract. Keep ports on `${BIND_IP:-127.0.0.1}`,
-secrets as `${VAR:?...}`, `packages: write` on the build job only, and
+secrets as `${VAR:?...}`, `packages: write` on the build job only,
+`contents: write` on `mc-release` only, nothing in build/deploy needing
+the `mc` jobs, and
 host-side actions inside the forced `deploy` command.
