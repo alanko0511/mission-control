@@ -3,9 +3,10 @@ personal setup. See CONTRIBUTING.md ("Repo hygiene check").
 
 Scans the repository's files, the commit messages of base..head and the
 pull request title and body for public patterns (below) and the patterns
-of a private denylist. Inputs (env, all optional): HYGIENE_DENYLIST or
-MC_HYGIENE_DENYLIST_FILE, HYGIENE_BASE_SHA, HYGIENE_HEAD_SHA,
-HYGIENE_PR_TITLE, HYGIENE_PR_BODY. Exceptions: scripts/hygiene-allow.txt.
+of a private denylist. Inputs (env, all optional except the denylist in
+CI, GITHUB_ACTIONS=true): HYGIENE_DENYLIST or MC_HYGIENE_DENYLIST_FILE,
+HYGIENE_BASE_SHA, HYGIENE_HEAD_SHA, HYGIENE_PR_TITLE, HYGIENE_PR_BODY.
+Exceptions: scripts/hygiene-allow.txt.
 
 --extra-path DIR (repeatable) also scans every file under DIR, a directory
 outside the repository such as CI evidence: contents line by line (files
@@ -156,6 +157,13 @@ def scrub(line, path=None):
 
 class ConfigError(Exception):
     """A setup problem; its message never contains scanned text or patterns."""
+
+
+# In CI the private denylist is mandatory (no way to turn this off).
+NO_DENYLIST_IN_CI = (
+    "no private denylist: the repository secret HYGIENE_DENYLIST is not available "
+    "to this run (missing or empty, or no patterns; pull requests from forks get no secrets)"
+)
 
 
 def load_denylist():
@@ -414,6 +422,8 @@ def run(extra_paths=()):
     # The denylist first: a relative MC_HYGIENE_DENYLIST_FILE is relative
     # to where the check was started.
     private = load_denylist()
+    if not private and os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ConfigError(NO_DENYLIST_IN_CI)
     extra_paths = [os.path.abspath(p) for p in extra_paths]
     os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
     errors = []

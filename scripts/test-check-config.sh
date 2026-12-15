@@ -325,6 +325,24 @@ e2e_denylist_outside_the_evidence_scan_fails() {
   expect_rule_fails "e2e reads HYGIENE_DENYLIST only in steps that run check_hygiene.py --extra-path"
 }
 
+hygiene_scan_without_the_denylist_fails() {
+  local rule="every step that runs the hygiene check gets HYGIENE_DENYLIST: \${{ secrets.HYGIENE_DENYLIST }}"
+  # The evidence scan, the comment scan: CI fails a hygiene run without it.
+  edit .github/workflows/pipeline.yml "          HYGIENE_DENYLIST: \${{ secrets.HYGIENE_DENYLIST }}
+        run: python3 scripts/check_hygiene.py" "          OTHER: x
+        run: python3 scripts/check_hygiene.py"
+  expect_rule_fails "$rule"
+  setup
+  edit .github/workflows/pipeline.yml "          HYGIENE_DENYLIST: \${{ secrets.HYGIENE_DENYLIST }}
+        run: |
+          set -euo pipefail
+          marker=" "          OTHER: x
+        run: |
+          set -euo pipefail
+          marker="
+  expect_rule_fails "$rule"
+}
+
 e2e_unscanned_evidence_fails() {
   edit .github/workflows/pipeline.yml "        if: always() && steps.evidence-scan.outcome == 'success' # artifact" \
     "        if: always() # artifact"
@@ -403,6 +421,7 @@ for t in \
   e2e_without_teardown_fails \
   e2e_unmasked_token_fails \
   e2e_denylist_outside_the_evidence_scan_fails \
+  hygiene_scan_without_the_denylist_fails \
   e2e_unscanned_evidence_fails \
   e2e_comment_on_fork_pull_requests_fails \
   e2e_comment_without_scan_fails \

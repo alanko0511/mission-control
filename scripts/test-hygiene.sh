@@ -233,14 +233,60 @@ denylist_from_env_works_and_wins_over_the_file() {
   expect_contains "$(output)" "notes.txt:1: private pattern #2"
 }
 
-a_missing_denylist_is_a_notice_not_a_failure() {
+# Locally (GITHUB_ACTIONS unset or not "true") a missing denylist is only
+# a notice; set explicitly, since CI runs these tests with GITHUB_ACTIONS=true.
+a_missing_denylist_is_a_notice_locally() {
   put notes.txt "secret-host-zz9"
   local status=0
-  run GITHUB_ACTIONS=true || status=$?
+  run GITHUB_ACTIONS=false || status=$?
   expect_status 0 "$status"
   expect_contains "$(output)" "NOTICE: no private denylist"
-  expect_contains "$(output)" "::notice::"
   expect_contains "$(output)" "private denylist: not applied"
+}
+
+# expect_ci_denylist_failure: the last run failed because CI had no usable
+# denylist, naming the secret and nothing else.
+expect_ci_denylist_failure() {
+  expect_contains "$(output)" "hygiene: FAIL: no private denylist"
+  expect_contains "$(output)" "the repository secret HYGIENE_DENYLIST is not available to this run"
+  expect_not_contains "$(output)" "private denylist: not applied"
+  expect_not_contains "$(output)" "Traceback"
+}
+
+in_ci_a_missing_denylist_fails() {
+  local status=0
+  run GITHUB_ACTIONS=true || status=$?
+  expect_status 1 "$status"
+  expect_ci_denylist_failure
+}
+
+in_ci_a_denylist_from_env_or_file_passes() {
+  denylist
+  local status=0
+  run GITHUB_ACTIONS=true MC_HYGIENE_DENYLIST_FILE="$WORK/case/denylist" || status=$?
+  expect_status 0 "$status" "with the file"
+  expect_contains "$(output)" "private denylist: 2 patterns; OK"
+  expect_no_private_text
+  status=0
+  run GITHUB_ACTIONS=true HYGIENE_DENYLIST="$(cat "$WORK/case/denylist")" || status=$?
+  expect_status 0 "$status" "with the env list"
+  expect_contains "$(output)" "private denylist: 2 patterns; OK"
+  expect_no_private_text
+}
+
+in_ci_a_denylist_without_patterns_fails() {
+  local list status
+  for list in "" "$(printf '  \n\t\n')" "$(printf '# only a comment\n\n  # another\n')"; do
+    status=0
+    run GITHUB_ACTIONS=true HYGIENE_DENYLIST="$list" || status=$?
+    expect_status 1 "$status" "for env ${list@Q}"
+    expect_ci_denylist_failure
+    printf '%s\n' "$list" >"$WORK/case/denylist"
+    status=0
+    run GITHUB_ACTIONS=true MC_HYGIENE_DENYLIST_FILE="$WORK/case/denylist" || status=$?
+    expect_status 1 "$status" "for file ${list@Q}"
+    expect_ci_denylist_failure
+  done
 }
 
 an_invalid_regex_fails_without_echoing_it() {
@@ -583,7 +629,10 @@ for t in \
   flags_token_shapes \
   private_pattern_in_a_file_fails_without_echoing_it \
   denylist_from_env_works_and_wins_over_the_file \
-  a_missing_denylist_is_a_notice_not_a_failure \
+  a_missing_denylist_is_a_notice_locally \
+  in_ci_a_missing_denylist_fails \
+  in_ci_a_denylist_without_patterns_fails \
+  in_ci_a_denylist_from_env_or_file_passes \
   an_invalid_regex_fails_without_echoing_it \
   an_unexpected_error_prints_no_details \
   private_pattern_in_a_file_path_fails_without_naming_the_file \
