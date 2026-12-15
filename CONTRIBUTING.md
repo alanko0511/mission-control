@@ -90,14 +90,19 @@ and PEM private keys.
 A private denylist adds patterns that would themselves reveal what they
 protect. It is a repository secret, `HYGIENE_DENYLIST` (one Python regex
 per line; blank lines and `#` comments allowed), that only the `config`
-job and the `e2e` job's evidence scans read. Pull requests from forks do not get secrets, so for them the
-check runs the public patterns only. On a hit the check prints only where
+job and the `e2e` job's evidence scans read. On a hit the check prints only where
 (`file:line`, `commit <sha>`, `pr-title`, `pr-body`, or "tracked file
 path" for a file name) and which pattern (a public pattern's name, or
 `private pattern #N`, N being the line number in the denylist), never the
-matched text or the pattern. Without a denylist it prints a notice and
-checks the public patterns only; making the denylist mandatory in CI is
-planned.
+matched text or the pattern.
+
+In CI (`GITHUB_ACTIONS=true`) the denylist is mandatory: when it is
+missing, empty or has no patterns (only blank lines and comments), the
+check fails, saying "the repository secret HYGIENE_DENYLIST is not
+available to this run". There is no switch to turn this off. Pull
+requests from forks do not get secrets, so their `config` and `e2e` jobs
+fail this check by design. Locally, without a denylist, the check prints a
+notice and checks the public patterns only.
 
 Run it locally:
 

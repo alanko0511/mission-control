@@ -297,7 +297,7 @@ jobs:
         run: docker compose --env-file "$RUNNER_TEMP/ci.env" down -v
       # Run logs, artifacts, the summary and comments are public: the
       # evidence passes the repo hygiene check (with the private denylist,
-      # when this run has it) before any of them; on a hit nothing is
+      # mandatory in CI) before any of them; on a hit nothing is
       # published (fail closed). The checker prints locations only.
       - name: Evidence hygiene scan
         id: evidence-scan

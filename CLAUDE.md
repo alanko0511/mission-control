@@ -23,7 +23,7 @@ IPs, usernames, bot names and secrets live outside the repo; only
 `.env.example` is committed. The one exception is the default image path
 `ghcr.io/alanko0511/mission-control` in `compose.yaml` and the docs;
 workflows use `ghcr.io/${{ github.repository }}`. `scripts/check_hygiene.py`
-enforces this (public patterns plus a private denylist in CI); exceptions
+enforces this (public patterns plus a private denylist, mandatory in CI); exceptions
 go in `scripts/hygiene-allow.txt` with a reason, see CONTRIBUTING.md.
 
 ## Checks

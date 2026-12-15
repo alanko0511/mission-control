@@ -501,6 +501,7 @@ def check_pipeline():
     for tool in ("actionlint", "shellcheck"):
         tool_is_pinned(config, tool)
     check_hygiene_inputs(config)
+    check_hygiene_denylist_everywhere(jobs)
 
     # Build stage.
     check(build.get("runs-on") == "ubuntu-24.04-arm", "the image builds on native arm64")
@@ -628,6 +629,23 @@ def check_hygiene_inputs(config):
             env.get(key) == value,
             f"{PIPELINE}: the check-config step gets {key}: {value} through env:",
         )
+
+
+HYGIENE_RUNS = ("check_hygiene.py", "check-config.sh")
+
+
+def check_hygiene_denylist_everywhere(jobs):
+    """In CI the hygiene check fails without its private denylist, so every
+    step that runs it gets the secret (docs/deployment.md)."""
+    value = "${{ secrets.%s }}" % HYGIENE_SECRET
+    for job in jobs.values():
+        for step in job.get("steps") or []:
+            if any(run in str(step.get("run", "")) for run in HYGIENE_RUNS):
+                check(
+                    (step.get("env") or {}).get(HYGIENE_SECRET) == value,
+                    f"{PIPELINE}: every step that runs the hygiene check gets "
+                    f"{HYGIENE_SECRET}: {value}",
+                )
 
 
 E2E_ACTIONS = ("actions/", "docker/", "Swatinem/rust-cache@")

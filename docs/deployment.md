@@ -396,8 +396,9 @@ One **repository secret** (not an environment secret: the `config` job
 has no environment): `HYGIENE_DENYLIST`, the private denylist of the repo
 hygiene check (one regex per line; CONTRIBUTING.md). Only the `config`
 job and the `e2e` job's evidence scans (the steps that run
-`check_hygiene.py --extra-path`) read it. While it is unset the check runs the public patterns only
-and leaves a notice in the run.
+`check_hygiene.py --extra-path`) read it, and every step that runs the
+check must get it: in CI the check fails when the denylist is missing or
+has no patterns (so fork pull requests, which get no secrets, fail it).
 
 ### GitHub settings
 
