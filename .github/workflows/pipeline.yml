@@ -8,6 +8,10 @@
 # mc builds the `mc` client for Linux x86_64 and macOS arm64 and uploads
 # the tarballs as workflow artifacts on every run; on pushes to main,
 # mc-release publishes them to the rolling mc-latest prerelease.
+#   CI (rust, config) -> e2e
+# e2e runs the app in Compose with real mc commands and publishes the
+# evidence (artifact, step summary, pull request comment); not a required
+# check, and nothing waits for it.
 # Host setup, secrets and the production environment: docs/deployment.md.
 
 name: Pipeline
@@ -167,6 +171,212 @@ jobs:
           # Pull requests only read the layer cache that main writes, so they
           # cannot evict main's layers from the repository's cache quota.
           cache-to: ${{ github.event_name == 'push' && 'type=gha,scope=linux-arm64,mode=max' || '' }}
+
+  # End to end, on pull requests and pushes alike: build the image like the
+  # build job (kept local, layer cache only read), start the stack of
+  # compose.ci.yaml (example-only settings), run real mc commands against it
+  # (scripts/e2e.sh), take screenshots of the UI and run the ignored
+  # Meilisearch tests. The evidence (transcript, pages, screenshots, logs)
+  # passes the repo hygiene check before it is uploaded as an artifact,
+  # written to the step summary and, on same-repo pull requests, linked in
+  # one sticky comment. Nothing needs this job: it never holds up a deploy.
+  # Contract: docs/deployment.md, "The e2e job".
+  e2e:
+    needs: [rust, config]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30 # e2e: at most 30 (scripts/check_config.py)
+    # pull-requests: write is only for the evidence comment; fork pull
+    # requests get a read-only token and skip the comment.
+    permissions:
+      contents: read
+      pull-requests: write
+    services:
+      # For the ignored Meilisearch tests (#[sqlx::test] creates a database
+      # per test); the app's own Postgres stays unpublished in compose.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mc_test
+          POSTGRES_PASSWORD: mc_test
+          POSTGRES_DB: mc_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mc_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      COMPOSE_FILE: compose.ci.yaml
+      MC_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Evidence directory
+        run: |
+          set -euo pipefail
+          echo "EVIDENCE_DIR=$RUNNER_TEMP/e2e-evidence" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/e2e-evidence"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: mission-control:ci
+          cache-from: type=gha,scope=linux-arm64
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build mc and the Meilisearch tests
+        run: |
+          cargo build --locked -p mc
+          cargo test --locked --test meili --no-run
+      - name: Start the stack
+        # Example values only, from literals (compose.ci.yaml has the same
+        # defaults).
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ci.env" <<'EOF'
+          POSTGRES_PASSWORD=ci-example-postgres-password
+          MEILI_MASTER_KEY=ci-example-meili-master-key
+          MC_PORT=8080
+          RUST_LOG=info
+          EOF
+          docker compose --env-file "$RUNNER_TEMP/ci.env" up -d --wait --wait-timeout 180
+      - name: Create the bot tokens
+        id: tokens
+        # Each token is masked before anything else happens to it and only
+        # reaches later steps through GITHUB_ENV; it is never printed.
+        run: |
+          set -euo pipefail
+          create() {
+            docker compose --env-file "$RUNNER_TEMP/ci.env" exec -T app \
+              mission-control create-token "$@" 2>/dev/null
+          }
+          rw=$(create --name e2e-bot --scope read --scope write)
+          echo "::add-mask::$rw"
+          ro=$(create --name e2e-reader --scope read)
+          echo "::add-mask::$ro"
+          for token in "$rw" "$ro"; do
+            [[ $token =~ ^mc_[0-9a-f]{64}$ ]] || { echo "create-token printed no token"; exit 1; }
+          done
+          {
+            echo "E2E_RW_TOKEN=$rw"
+            echo "E2E_RO_TOKEN=$ro"
+          } >> "$GITHUB_ENV"
+      - name: End-to-end test (scripts/e2e.sh)
+        id: e2e
+        env:
+          MC_BIN: ${{ github.workspace }}/target/debug/mc
+        run: scripts/e2e.sh
+      - name: Screenshots
+        if: ${{ !cancelled() && steps.tokens.outcome == 'success' }}
+        run: scripts/e2e-screenshots.sh
+      - name: Meilisearch tests (ignored by default)
+        if: ${{ !cancelled() && steps.tokens.outcome == 'success' }}
+        env:
+          DATABASE_URL: postgres://mc_test:mc_test@127.0.0.1:5432/mc_test
+          MEILI_URL: http://127.0.0.1:7700
+          MEILI_MASTER_KEY: ci-example-meili-master-key
+        run: |
+          set -euo pipefail
+          cargo test --locked --test meili -- --ignored 2>&1 | tee "$EVIDENCE_DIR/meili-tests.txt"
+      - name: Compose logs
+        if: always()
+        run: |
+          set -euo pipefail
+          docker compose --env-file "$RUNNER_TEMP/ci.env" logs --no-color --timestamps --tail 300 2>&1 \
+            | sed -E 's/mc_[0-9a-f]{64}/mc_<redacted>/g' > "$EVIDENCE_DIR/compose.log"
+          echo "compose.log: $(wc -l < "$EVIDENCE_DIR/compose.log") lines"
+      - name: Stop the stack
+        if: always()
+        run: docker compose --env-file "$RUNNER_TEMP/ci.env" down -v
+      # Run logs, artifacts, the summary and comments are public: the
+      # evidence passes the repo hygiene check (with the private denylist,
+      # when this run has it) before any of them; on a hit nothing is
+      # published (fail closed). The checker prints locations only.
+      - name: Evidence hygiene scan
+        id: evidence-scan
+        if: always()
+        env:
+          HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
+        run: python3 scripts/check_hygiene.py --extra-path "$EVIDENCE_DIR"
+      - name: Upload the evidence
+        id: artifact
+        if: always() && steps.evidence-scan.outcome == 'success' # artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-evidence
+          path: ${{ env.EVIDENCE_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Step summary
+        if: always() && steps.evidence-scan.outcome == 'success'
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        # The summary is limited to 1 MiB: the tally, the artifact link and
+        # at most 512 KiB of the transcript.
+        run: |
+          set -euo pipefail
+          transcript="$EVIDENCE_DIR/transcript.txt"
+          {
+            echo "## End-to-end test"
+            echo
+            if [[ -f $transcript ]]; then echo "**$(head -n 1 "$transcript")**"; else echo "**e2e: no transcript (the test did not run)**"; fi
+            echo
+            if [[ -n $ARTIFACT_URL ]]; then echo "Evidence: [e2e-evidence artifact]($ARTIFACT_URL)"; fi
+            echo
+            if [[ -f $transcript ]]; then
+              echo '````text'
+              head -c 524288 "$transcript"
+              if (( $(wc -c < "$transcript") > 524288 )); then
+                echo
+                echo "... (truncated; the full transcript is in the artifact)"
+              fi
+              echo '````'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      # One comment per pull request, updated on each run. Same-repo pull
+      # requests only (fork runs have a read-only token; their evidence is in
+      # the step summary and the artifact).
+      - name: Evidence comment
+        if: always() && steps.evidence-scan.outcome == 'success' && steps.artifact.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
+        run: |
+          set -euo pipefail
+          marker='<!-- mc-e2e-evidence -->'
+          tally=$(head -n 1 "$EVIDENCE_DIR/transcript.txt" 2>/dev/null || echo "e2e: no transcript (the test did not run)")
+          mkdir -p "$RUNNER_TEMP/e2e-comment"
+          body="$RUNNER_TEMP/e2e-comment/comment.md"
+          {
+            echo "$marker"
+            echo "### End-to-end test: $tally"
+            echo
+            echo "Commit ${HEAD_SHA:0:12}: [run]($RUN_URL), [evidence artifact]($ARTIFACT_URL) (transcript, pages, screenshots, Meilisearch tests, compose log; kept 14 days)."
+          } > "$body"
+          python3 scripts/check_hygiene.py --extra-path "$RUNNER_TEMP/e2e-comment"
+          # The first earlier evidence comment, if any (no `| head`: with
+          # pipefail, an early-closed pipe could fail the step).
+          ids=$(gh api --paginate "repos/$GH_REPO/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id")
+          id=${ids%%$'\n'*}
+          if [[ -n $id ]]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@"$body" > /dev/null
+          else
+            gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/comments" -F body=@"$body" > /dev/null
+          fi
+          echo "evidence comment updated on pull request #$PR_NUMBER"
 
   # The mc client, built natively per target (the rust job tests it).
   # Artifacts on every run, pull requests included.

@@ -1,0 +1,108 @@
+# mission-control for the e2e CI job: the production stack of compose.yaml
+# with throwaway, example-only settings. Standalone, not an overlay:
+# compose interpolates every file it loads, so on top of compose.yaml it
+# would still demand the SMB share's MC_SMB_* values.
+#
+#   docker compose -f compose.ci.yaml --env-file ci.env up -d --wait
+#
+# Differences from compose.yaml: the app image is the one the e2e job built
+# and loaded (mission-control:ci, never pulled), the documents share is a
+# local tmpfs volume, every secret is an obvious example value, nothing
+# restarts, and Meilisearch is published on loopback for the ignored
+# Meilisearch tests. scripts/check_config.py keeps the images, the app's
+# hardening and its environment in step with compose.yaml.
+
+name: mission-control-ci
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  app:
+    image: mission-control:ci
+    pull_policy: never
+    restart: "no"
+    <<: *hardening
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://mission_control:${POSTGRES_PASSWORD:-ci-example-postgres-password}@postgres:5432/mission_control
+      MEILI_URL: http://meilisearch:7700
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-ci-example-meili-master-key}
+      ORIGINALS_DIR: /data/share/originals
+      MAX_UPLOAD_BYTES: ""
+      # Document links point at the published port.
+      PUBLIC_BASE_URL: http://127.0.0.1:${MC_PORT:-8080}
+      # No basic auth: the e2e script and the screenshots read the UI directly.
+      UI_BASIC_AUTH_USER: ""
+      UI_BASIC_AUTH_PASSWORD: ""
+      OCR_LANGUAGE: ""
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - originals:/data/share
+    ports:
+      - "127.0.0.1:${MC_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "mission-control", "healthcheck"]
+      interval: 5s
+      timeout: 6s
+      start_period: 30s
+      retries: 12
+
+  postgres:
+    image: postgres:17
+    restart: "no"
+    <<: *hardening
+    environment:
+      POSTGRES_USER: mission_control
+      POSTGRES_DB: mission_control
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ci-example-postgres-password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mission_control", "-d", "mission_control"]
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.60.1
+    restart: "no"
+    <<: *hardening
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-ci-example-meili-master-key}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - meili:/meili_data
+    # Loopback only, for the ignored tests in tests/meili.rs.
+    ports:
+      - "127.0.0.1:7700:7700"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7700/health"]
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+
+volumes:
+  pgdata:
+  meili:
+  # The documents share: a throwaway tmpfs owned by the app user (uid/gid
+  # 1000, as the SMB mount options give in production).
+  originals:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=1000,gid=1000,mode=0770,size=64m"

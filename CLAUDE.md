@@ -89,7 +89,8 @@ fails on a suppression attribute or a package without
 (the only workflow: jobs `rust`, `config` → `build` → `deploy`; pull
 requests stop at a dry-run build, only pushes to `main` push and deploy;
 beside them `mc` → `mc-release` build the client and, on `main`, publish
-the `mc-latest` prerelease),
+the `mc-latest` prerelease, and `e2e` runs `scripts/e2e.sh` against
+`compose.ci.yaml` and posts hygiene-checked evidence; nothing needs it),
 `deploy/deploy.sh` (example host command). Their contract (who may deploy,
 what CI may run on the host, ports, secrets, permissions) is in
 `docs/deployment.md` and enforced by `scripts/check_config.py`: change the
