@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::listing::{ListError, Page, check_range, money};
+use crate::records;
 
 /// Query parameters of `GET /api/v1/reports/spending`.
 #[derive(Debug, Default, Deserialize)]
@@ -106,5 +107,77 @@ pub async fn spending(pool: &PgPool, params: SpendingParams) -> Result<Spending,
         counterparties,
         limit: page.limit,
         totals,
+    })
+}
+
+/// Query parameters of `GET /api/v1/reports/monthly`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonthlyParams {
+    /// Record kind to sum (default "transaction").
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// First day, YYYY-MM-DD (default: the first day of the month eleven
+    /// months before `to`'s, so twelve months in all).
+    #[serde(default)]
+    pub from: Option<NaiveDate>,
+    /// Last day, YYYY-MM-DD, inclusive (default: today).
+    #[serde(default)]
+    pub to: Option<NaiveDate>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MonthTotal {
+    /// YYYY-MM.
+    pub month: String,
+    pub currency: Option<String>,
+    /// Signed sum of the amounts (money out is negative).
+    pub total: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Monthly {
+    pub kind: String,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// By month, then currency; months without records are left out.
+    pub months: Vec<MonthTotal>,
+}
+
+/// Sum and count of one kind's amounts per month and currency (records
+/// without an amount are left out).
+pub async fn monthly(pool: &PgPool, params: MonthlyParams) -> Result<Monthly, ListError> {
+    let kind = records::kind(params.kind)?.unwrap_or_else(|| "transaction".to_owned());
+    let (from, to): (NaiveDate, NaiveDate) = sqlx::query_as(
+        "SELECT coalesce($1::date, (date_trunc('month', coalesce($2::date, current_date))
+                                    - interval '11 months')::date),
+                coalesce($2::date, current_date)",
+    )
+    .bind(params.from)
+    .bind(params.to)
+    .fetch_one(pool)
+    .await?;
+    check_range(Some(from), Some(to))?;
+    let months = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT to_char(occurred_on, 'YYYY-MM') AS month, currency,
+                {total} AS total, count(*) AS count
+         FROM records
+         WHERE kind = $1 AND amount IS NOT NULL
+           AND occurred_on BETWEEN $2::date AND $3::date
+         GROUP BY 1, currency
+         ORDER BY 1, currency",
+        total = money("sum(amount)"),
+    )))
+    .bind(&kind)
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+    Ok(Monthly {
+        kind,
+        from,
+        to,
+        months,
     })
 }

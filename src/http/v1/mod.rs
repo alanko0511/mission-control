@@ -24,7 +24,7 @@ use crate::operations::{
     SearchView,
 };
 use crate::records::{self, AccountList, RecordList};
-use crate::reports::{self, Spending};
+use crate::reports::{self, Monthly, Spending};
 use error::V1Error;
 use extract::{Path, Query, Read, Write};
 
@@ -44,6 +44,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/records", get(list_records).post(add_records))
         .route("/accounts", get(list_accounts))
         .route("/reports/spending", get(spending))
+        .route("/reports/monthly", get(monthly))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
 }
@@ -256,4 +257,14 @@ async fn spending(
     Query(params): Query<reports::SpendingParams>,
 ) -> Result<Json<Spending>, V1Error> {
     Ok(Json(reports::spending(&state.db, params).await?))
+}
+
+/// `GET /api/v1/reports/monthly`: one kind's totals per month and currency
+/// (see [`reports::monthly`]).
+async fn monthly(
+    State(state): State<AppState>,
+    _: Read,
+    Query(params): Query<reports::MonthlyParams>,
+) -> Result<Json<Monthly>, V1Error> {
+    Ok(Json(reports::monthly(&state.db, params).await?))
 }

@@ -657,8 +657,81 @@ async fn reports_reject_bad_parameters(db: PgPool) {
         ),
         ("/api/v1/reports/spending?limit=501", "500"),
         ("/api/v1/reports/spending?kind=bill", "kind"),
+        ("/api/v1/reports/monthly?kind=spaceship", "transaction"),
+        ("/api/v1/reports/monthly?to=2026-1-1x", "to"),
+        (
+            "/api/v1/reports/monthly?from=2026-03-01&to=2026-02-01",
+            "from",
+        ),
     ] {
         let message = rejected(&api, &token, path).await;
         assert!(message.contains(mentions), "{path}: {message}");
     }
+}
+
+#[sqlx::test]
+async fn monthly_sums_one_kind_per_month_and_currency(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_spending(&api).await;
+    api.add_records(json!([record("bill", "bill-mar", "2026-03-31", "61.20")]))
+        .await;
+
+    let reply = api
+        .get(
+            Some(&token),
+            "/api/v1/reports/monthly?from=2026-02-01&to=2026-03-31",
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(
+        (&body["kind"], &body["from"], &body["to"]),
+        (
+            &json!("transaction"),
+            &json!("2026-02-01"),
+            &json!("2026-03-31")
+        )
+    );
+    assert_eq!(
+        body["months"],
+        json!([
+            {"month": "2026-02", "currency": "CAD", "total": "2410.25", "count": 4},
+            {"month": "2026-02", "currency": "USD", "total": "-9.99", "count": 1},
+            {"month": "2026-03", "currency": "CAD", "total": "-120.00", "count": 1}
+        ])
+    );
+
+    let bills = api
+        .get(
+            Some(&token),
+            "/api/v1/reports/monthly?kind=bill&from=2026-03-01&to=2026-03-31",
+        )
+        .await
+        .json();
+    assert_eq!(
+        bills["months"],
+        json!([{"month": "2026-03", "currency": "CAD", "total": "61.20", "count": 1}])
+    );
+}
+
+#[sqlx::test]
+async fn monthly_defaults_to_the_last_twelve_months(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.reader().await;
+    let (from, today): (String, String) = sqlx::query_as(
+        "SELECT to_char(date_trunc('month', current_date) - interval '11 months', 'YYYY-MM-DD'),
+                to_char(current_date, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    let body = api
+        .get(Some(&token), "/api/v1/reports/monthly")
+        .await
+        .json();
+    assert_eq!((&body["from"], &body["to"]), (&json!(from), &json!(today)));
+    assert_eq!(body["months"], json!([]));
 }
