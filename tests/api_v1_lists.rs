@@ -619,6 +619,50 @@ async fn spending_totals_money_out_per_counterparty_and_currency(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn spending_groups_records_without_a_counterparty_by_their_description(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let imported = |external_id: &str, amount: &str, counterparty: Value, description: Value| {
+        json!({
+            "kind": "transaction", "external_id": external_id, "occurred_on": "2026-02-10",
+            "amount": amount, "currency": "CAD",
+            "counterparty": counterparty, "description": description
+        })
+    };
+    api.add_records(json!([
+        imported("i1", "-10.00", Value::Null, json!("EXAMPLE PHARMACY #12")),
+        imported("i2", "-5.00", Value::Null, json!("EXAMPLE PHARMACY #12")),
+        imported("i3", "-30.00", json!("  "), json!("EXAMPLE TRANSIT")),
+        imported("i4", "-1.00", Value::Null, Value::Null),
+        imported(
+            "i5",
+            "-20.00",
+            json!("Example Cafe"),
+            json!("latte and a muffin")
+        ),
+    ]))
+    .await;
+
+    let body = api
+        .get(
+            Some(&token),
+            "/api/v1/reports/spending?from=2026-02-01&to=2026-02-28",
+        )
+        .await
+        .json();
+
+    assert_eq!(
+        body["counterparties"],
+        json!([
+            {"counterparty": "EXAMPLE TRANSIT", "currency": "CAD", "total": "30.00", "count": 1},
+            {"counterparty": "Example Cafe", "currency": "CAD", "total": "20.00", "count": 1},
+            {"counterparty": "EXAMPLE PHARMACY #12", "currency": "CAD", "total": "15.00", "count": 2},
+            {"counterparty": null, "currency": "CAD", "total": "1.00", "count": 1}
+        ])
+    );
+}
+
+#[sqlx::test]
 async fn spending_defaults_to_the_current_month(db: PgPool) {
     let api = Api::new(db.clone());
     let token = api.reader().await;

@@ -335,8 +335,10 @@ counterparty and currency.
 200: `{"from", "to", "counterparties": [{"counterparty", "currency",
 "total", "count"}, ...], "count", "limit", "totals": [{"currency",
 "total", "count"}, ...]}`. Counterparties come largest total first;
-`total` is a positive decimal string; `counterparty` is `null` for
-spending without one. `totals` cover all counterparties, not only the
+`total` is a positive decimal string. Records without a counterparty
+(null or blank) are grouped by their description instead, since imported
+records often carry the payee only there; `counterparty` is `null` only
+for spending with neither. `totals` cover all counterparties, not only the
 rows returned.
 
 ```sh

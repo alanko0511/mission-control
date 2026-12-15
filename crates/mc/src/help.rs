@@ -258,7 +258,10 @@ mc documents list --tags power,house --from 2026-01-01 --sort created_desc
 pub const SPENDING: &str = "\
 Money out (transaction records with a negative amount) per counterparty and
 currency between two dates, largest first. Dates are YYYY-MM-DD; by default
-the period is the current month up to today.";
+the period is the current month up to today.
+Records with no counterparty are grouped by their description instead
+(imports often carry the payee only there); \"counterparty\" is null only
+when both are missing.";
 
 pub fn spending() -> String {
     page(

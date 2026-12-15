@@ -235,7 +235,13 @@ async fn list_and_report_help_lists_accepted_values_limits_and_shapes() {
     .await;
     command_help(
         &["report", "spending"],
-        &["YYYY-MM-DD", "default", "\"counterparties\"", "\"totals\""],
+        &[
+            "YYYY-MM-DD",
+            "default",
+            "\"counterparties\"",
+            "\"totals\"",
+            "no counterparty are grouped by their description",
+        ],
     )
     .await;
     let mut monthly = vec!["YYYY-MM-DD", "\"months\"", "\"month\"", "transaction"];
