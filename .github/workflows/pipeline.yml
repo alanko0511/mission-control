@@ -293,10 +293,15 @@ jobs:
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
             -o BatchMode=yes
             -o ConnectTimeout=30
+            -o LogLevel=ERROR
+            -q
           )
           # The commit sha is meant to expand here; the host validates it.
+          # Run logs are public: keep ssh quiet and mask any IPv4 address that
+          # still reaches stderr.
           # shellcheck disable=SC2029
-          ssh "${ssh_opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA"
+          ssh "${ssh_opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA" \
+            2> >(sed -E 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<host>/g' >&2)
       - name: Remove the SSH key
         if: always()
         run: rm -f "$HOME/.ssh/deploy_key"
