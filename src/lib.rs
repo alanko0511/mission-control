@@ -21,3 +21,4 @@ pub mod search;
 pub mod telemetry;
 pub mod tokens;
 pub mod ui;
+pub mod validation;

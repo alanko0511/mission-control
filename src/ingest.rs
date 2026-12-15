@@ -1,9 +1,13 @@
 //! Document ingestion: the one entry point used by the HTTP uploads
 //! (`/api/documents`, `/api/v1/documents`, web UI) and the inbox watcher.
 //!
-//! [`Ingestor::ingest`] validates the metadata, then, tracked by an
-//! `ingestion_jobs` row: deduplicates by SHA-256, stores the original,
-//! extracts Markdown, inserts the `documents` row and indexes it.
+//! [`Ingestor::ingest`] checks the metadata's format and deduplicates by
+//! SHA-256: identical bytes return the stored document. A new document
+//! from a bot or the web UI must then meet the rules of
+//! [`crate::validation::check_new_document`] (description, amounts);
+//! inbox drops are exempt ([`Origin`]). Then, tracked by an
+//! `ingestion_jobs` row, it stores the original, extracts Markdown,
+//! inserts the `documents` row and indexes it.
 //! Extraction failures do not fail the ingest: the document is kept with
 //! `extraction_status = 'failed'` or `'unsupported'` and the reason.
 //! A search-index failure is logged only; `reindex` repairs the index.
@@ -19,11 +23,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
-use crate::description::Description;
+use crate::description::{Description, DescriptionError};
 use crate::digest;
 use crate::extract::{ExtractError, Extracted, Extractor, FileKind};
 use crate::originals::OriginalsStore;
 use crate::search::{self, SearchIndex};
+use crate::validation::{self, AmountError, CurrencyError, Rejection};
 
 /// Extraction (especially OCR) is CPU-heavy; cap how many run at once.
 const CONCURRENT_EXTRACTIONS: usize = 2;
@@ -44,14 +49,29 @@ pub struct Metadata {
 }
 
 /// One amount on a document, e.g. `{"label": "total", "amount": "42.50", "currency": "CAD"}`.
-/// `amount` is a decimal string so no precision is lost.
+/// `amount` is a decimal string so no precision is lost. `currency` is
+/// required; it is an `Option` only so that a missing one is rejected as
+/// `invalid_currency` rather than as an unreadable form. Stored amounts
+/// always have one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Amount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub amount: String,
-    pub currency: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+}
+
+/// Where an upload comes from, which decides the rules a new document
+/// must meet. A duplicate of stored bytes is never checked against them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A bot or the web UI: see [`validation::check_new_document`].
+    Client,
+    /// A file dropped in the watched inbox: it has no description or
+    /// metadata, so only the file itself is checked.
+    Inbox,
 }
 
 /// A file to ingest.
@@ -59,9 +79,11 @@ pub struct Amount {
 pub struct Upload {
     pub filename: String,
     pub bytes: Vec<u8>,
-    /// Required from bots and the web UI; `None` for inbox drops.
-    pub description: Option<Description>,
+    /// The description, or why there is none (missing or blank). Required
+    /// for a new document from a [`Origin::Client`].
+    pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
+    pub origin: Origin,
     /// Who supplied it: a bot name, `ui` or `inbox`.
     pub source: String,
     /// Stored in `documents.extra` (must be a JSON object).
@@ -81,8 +103,8 @@ pub struct Ingested {
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     /// The caller sent something unusable (HTTP 400).
-    #[error("{0}")]
-    Invalid(String),
+    #[error(transparent)]
+    Rejected(#[from] Rejection),
     #[error("cannot store the original: {0}")]
     Storage(#[from] std::io::Error),
     #[error(transparent)]
@@ -145,9 +167,14 @@ impl Ingestor {
         let filename = clean_filename(&upload.filename);
         let metadata = normalize(upload.metadata)?;
         if upload.bytes.is_empty() {
-            return Err(IngestError::Invalid("the file is empty".into()));
+            return Err(Rejection::EmptyFile.into());
         }
         let source = upload.source.trim().to_owned();
+        let sha256 = digest::sha256_hex(&upload.bytes);
+        let existing = self.find(&sha256).await?;
+        if existing.is_none() && upload.origin == Origin::Client {
+            validation::check_new_document(&upload.description, &metadata)?;
+        }
 
         let job_id: i64 = sqlx::query_scalar(
             "INSERT INTO ingestion_jobs (status, source, original_filename, attempts, started_at)
@@ -161,8 +188,10 @@ impl Ingestor {
 
         let pending = Pending {
             filename,
+            sha256,
+            existing,
             bytes: Arc::new(upload.bytes),
-            description: upload.description,
+            description: upload.description.ok(),
             metadata,
             source,
             extra: upload.extra,
@@ -204,8 +233,8 @@ impl Ingestor {
 
     /// Returns `(document_id, duplicate)`.
     async fn run(&self, upload: Pending) -> Result<(i64, bool), IngestError> {
-        let sha256 = digest::sha256_hex(&upload.bytes);
-        if let Some(id) = self.find(&sha256).await? {
+        let sha256 = upload.sha256;
+        if let Some(id) = upload.existing {
             self.fill_description(id, upload.description.as_ref())
                 .await?;
             return Ok((id, true));
@@ -437,6 +466,9 @@ impl Outcome {
 
 struct Pending {
     filename: String,
+    sha256: String,
+    /// The stored document with the same bytes, found before the job.
+    existing: Option<i64>,
     bytes: Arc<Vec<u8>>,
     description: Option<Description>,
     metadata: Metadata,
@@ -461,8 +493,10 @@ pub fn clean_filename(raw: &str) -> String {
     }
 }
 
-/// Trim text fields (blank becomes unset), dedupe tags, validate amounts.
-fn normalize(metadata: Metadata) -> Result<Metadata, IngestError> {
+/// Trim text fields (blank becomes unset), dedupe tags, check the format
+/// of amounts and currencies. These checks apply to duplicates too, as
+/// they did before the required-field rules existed.
+fn normalize(metadata: Metadata) -> Result<Metadata, Rejection> {
     let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let mut tags: Vec<String> = Vec::new();
     for tag in metadata.tags {
@@ -476,22 +510,20 @@ fn normalize(metadata: Metadata) -> Result<Metadata, IngestError> {
         .into_iter()
         .map(|amount| {
             let value = amount.amount.trim();
-            if !is_decimal(value) {
-                return Err(IngestError::Invalid(format!(
-                    "amount {value:?} is not a decimal number like \"-12.50\""
+            if !validation::is_decimal(value) {
+                return Err(Rejection::InvalidAmount(AmountError::NotDecimal(
+                    value.to_owned(),
                 )));
             }
-            let currency = amount.currency.trim().to_ascii_uppercase();
-            if currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()) {
-                return Err(IngestError::Invalid(format!(
-                    "currency {:?} is not an ISO 4217 code like \"CAD\"",
-                    amount.currency
-                )));
-            }
+            let raw = amount
+                .currency
+                .ok_or(Rejection::InvalidCurrency(CurrencyError::Missing))?;
+            let currency = validation::currency_code(&raw)
+                .ok_or(Rejection::InvalidCurrency(CurrencyError::NotIso(raw)))?;
             Ok(Amount {
                 label: text(amount.label),
                 amount: value.to_owned(),
-                currency,
+                currency: Some(currency),
             })
         })
         .collect::<Result<_, _>>()?;
@@ -504,17 +536,6 @@ fn normalize(metadata: Metadata) -> Result<Metadata, IngestError> {
         amounts,
         tags,
     })
-}
-
-/// `-?digits(.digits)?`
-pub(crate) fn is_decimal(value: &str) -> bool {
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
-    let (whole, fraction) = match unsigned.split_once('.') {
-        Some((whole, fraction)) => (whole, Some(fraction)),
-        None => (unsigned, None),
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    digits(whole) && fraction.is_none_or(digits)
 }
 
 #[cfg(test)]
@@ -534,16 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn decimals() {
-        for ok in ["0", "12", "-12.50", "1234567.0001"] {
-            assert!(is_decimal(ok), "{ok}");
-        }
-        for bad in ["", "-", "1.", ".5", "1,5", "1e3", "12.5.0", "+1", " 1"] {
-            assert!(!is_decimal(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn metadata_is_trimmed_and_deduplicated() {
         let metadata = normalize(Metadata {
             title: Some("  ".into()),
@@ -552,7 +563,7 @@ mod tests {
             amounts: vec![Amount {
                 label: Some(" total ".into()),
                 amount: " 42.50 ".into(),
-                currency: "cad".into(),
+                currency: Some("cad".into()),
             }],
             ..Metadata::default()
         })
@@ -565,25 +576,31 @@ mod tests {
             [Amount {
                 label: Some("total".into()),
                 amount: "42.50".into(),
-                currency: "CAD".into()
+                currency: Some("CAD".into())
             }]
         );
     }
 
     #[test]
-    fn bad_amounts_are_rejected() {
-        for (amount, currency) in [("12,50", "CAD"), ("12.50", "dollars"), ("1", "C1D")] {
+    fn bad_amounts_and_currencies_are_rejected() {
+        for (amount, currency, code) in [
+            ("12,50", Some("CAD"), "invalid_amount"),
+            ("12.50", Some("dollars"), "invalid_currency"),
+            ("1", Some("C1D"), "invalid_currency"),
+            ("1", None, "invalid_currency"),
+        ] {
             let result = normalize(Metadata {
                 amounts: vec![Amount {
                     label: None,
                     amount: amount.into(),
-                    currency: currency.into(),
+                    currency: currency.map(str::to_owned),
                 }],
                 ..Metadata::default()
             });
-            assert!(
-                matches!(result, Err(IngestError::Invalid(_))),
-                "{amount} {currency}"
+            assert_eq!(
+                result.map_err(|e| e.code().as_str()),
+                Err(code),
+                "{amount} {currency:?}"
             );
         }
     }

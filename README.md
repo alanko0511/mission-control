@@ -211,20 +211,23 @@ Errors are JSON: `{"error": "..."}`.
 | `GET /api/documents/{id}/original` | read | the original file |
 
 Upload fields: `file` (required, one per request), `description`
-(required: a short plain-text summary of what the file is about, at most
-2000 characters after trimming), and optional `title`,
+(required for a new document: a short plain-text summary of what the file
+is about, at most 2000 characters after trimming), and optional `title`,
 `correspondent`, `doc_type`, `doc_date` (`YYYY-MM-DD`), `owner` (person
 name; created if new), `amounts` (JSON array of
 `{"label": "total", "amount": "42.50", "currency": "CAD"}`, amounts as
-decimal strings), `tags` (repeat the field or separate with commas) and
+decimal strings; required for a bill, invoice or receipt, and a statement
+needs its closing balance labelled `balance`), `tags` (repeat the field or separate with commas) and
 `source_bot` (stored as the document's `source`; defaults to the token's
 bot name, which is always kept as `extra.uploaded_by`). Unknown fields are
 rejected. Files up to `MAX_UPLOAD_BYTES`; larger requests get 413.
 
 A missing, blank or too-long description is a 400 naming the field, e.g.
-`{"error": "description must not be blank"}`. A duplicate upload still
-needs a valid description; it does not overwrite the stored one, but fills
-it in if the stored document has none. The full bot contract (rules,
+`{"error": "description must not be blank"}`; so is a missing or
+malformed amount. A duplicate upload needs no description or amounts
+(a too-long description or malformed amount is still refused); it does
+not overwrite the stored description, but fills it in if the stored
+document has none. Inbox drops are exempt too. The full bot contract (rules,
 every error message) is in
 [docs/api.md](docs/api.md#bot-contract-document-descriptions).
 

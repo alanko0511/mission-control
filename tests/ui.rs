@@ -8,10 +8,10 @@ use chrono::NaiveDate;
 use std::sync::Arc;
 
 use http_body_util::BodyExt;
-use mission_control::description::Description;
+use mission_control::description::{Description, DescriptionError};
 use mission_control::extract::{ExtractError, Extracted, Extractor, FileKind, Method};
 use mission_control::http::{AppState, router};
-use mission_control::ingest::{Amount, Metadata, Upload};
+use mission_control::ingest::{Amount, Metadata, Origin, Upload};
 use mission_control::search::MemoryIndex;
 use mission_control::tokens::{self, Scope};
 use mission_control::ui::auth::BasicCredentials;
@@ -121,11 +121,17 @@ impl Ui {
         description: Option<&str>,
         metadata: Metadata,
     ) -> anyhow::Result<i64> {
+        // No description: an inbox drop, which is exempt from the rules.
+        let (description, origin) = match description {
+            Some(text) => (Ok(Description::parse(text)?), Origin::Client),
+            None => (Err(DescriptionError::Missing), Origin::Inbox),
+        };
         let upload = Upload {
             filename: filename.into(),
             bytes: bytes.to_vec(),
-            description: description.map(Description::parse).transpose()?,
+            description,
             metadata,
+            origin,
             source: "test-bot".into(),
             extra: serde_json::Map::new(),
         };
@@ -163,7 +169,7 @@ fn bill() -> Metadata {
         amounts: vec![Amount {
             label: Some("total".into()),
             amount: "42.50".into(),
-            currency: "CAD".into(),
+            currency: Some("CAD".into()),
         }],
         tags: vec!["utilities".into(), "2026".into()],
     }
@@ -372,7 +378,7 @@ async fn document_page_lists_linked_records(db: PgPool) -> anyhow::Result<()> {
             {"kind": "usage", "external_id": "u-1", "occurred_on": "2026-03-31",
              "amount": "0.1234", "currency": "CAD", "document_id": id},
             {"kind": "transaction", "external_id": "other", "occurred_on": "2026-03-03",
-             "counterparty": "Unlinked Shop"}
+             "amount": "-1.00", "currency": "CAD", "counterparty": "Unlinked Shop"}
         ]))
         .unwrap();
     mission_control::records::upsert(&db, ui.harness.index.as_ref(), "bank-bot", records)
@@ -427,6 +433,11 @@ async fn library(ui: &Ui) -> anyhow::Result<[i64; 3]> {
                 correspondent: Some("Example Bank".into()),
                 doc_type: Some("statement".into()),
                 doc_date: NaiveDate::from_ymd_opt(2026, 4, 1),
+                amounts: vec![Amount {
+                    label: Some("balance".into()),
+                    amount: "1200.00".into(),
+                    currency: Some("CAD".into()),
+                }],
                 ..Metadata::default()
             },
         )
@@ -579,6 +590,11 @@ async fn document_list_is_paginated_and_keeps_filters(db: PgPool) -> anyhow::Res
         let metadata = Metadata {
             doc_type: Some("receipt".into()),
             doc_date: NaiveDate::from_ymd_opt(2026, 1, n),
+            amounts: vec![Amount {
+                label: Some("total".into()),
+                amount: format!("{n}.00"),
+                currency: Some("CAD".into()),
+            }],
             ..Metadata::default()
         };
         ids.push(
@@ -638,6 +654,7 @@ async fn upload_page_has_a_multipart_form(db: PgPool) -> anyhow::Result<()> {
         "doc_type",
         "doc_date",
         "owner",
+        "amounts",
         "tags",
     ] {
         assert!(page.body.contains(&format!(r#"name="{field}""#)), "{field}");
@@ -656,6 +673,10 @@ async fn uploading_stores_the_document_with_its_metadata(db: PgPool) -> anyhow::
             ("doc_type", "bill"),
             ("doc_date", "2026-05-31"),
             ("owner", "Sam Example"),
+            (
+                "amounts",
+                r#"[{"label": "due", "amount": "38.10", "currency": "cad"}]"#,
+            ),
             ("tags", "utilities, water"),
         ],
         Some(("water.pdf", b"%PDF-1.4 water")),
@@ -1215,5 +1236,50 @@ async fn the_upload_form_requires_a_description(db: PgPool) -> anyhow::Result<()
         "{}",
         page.body
     );
+    Ok(())
+}
+
+/// The form has no rules of its own: the server's rejections are shown
+/// under the form, which is rendered again, and nothing is stored.
+#[sqlx::test]
+async fn the_upload_form_shows_the_servers_rule_errors(db: PgPool) -> anyhow::Result<()> {
+    let ui = Ui::new(db)?;
+    let file = Some(("x.pdf", b"%PDF-1.4 x".as_slice()));
+    for (fields, error) in [
+        (
+            vec![("description", DESCRIPTION), ("doc_type", "Receipt")],
+            r#"doc_type "receipt" needs at least one amount"#,
+        ),
+        (
+            vec![
+                ("description", DESCRIPTION),
+                ("doc_type", "statement"),
+                (
+                    "amounts",
+                    r#"[{"label": "due", "amount": "5", "currency": "CAD"}]"#,
+                ),
+            ],
+            r#"doc_type "statement" needs its closing balance"#,
+        ),
+        (
+            vec![
+                ("description", DESCRIPTION),
+                ("amounts", r#"[{"amount": "1.00001", "currency": "CAD"}]"#),
+            ],
+            r#"amount "1.00001" has more than 4 decimal places"#,
+        ),
+    ] {
+        for htmx in [&[][..], &[("HX-Request", "true")][..]] {
+            let page = ui.upload(multipart(&fields, file), htmx).await?;
+            assert_eq!(page.status, StatusCode::BAD_REQUEST, "{}", page.body);
+            assert!(
+                unescape(&page.body).contains(error),
+                "{error}: {}",
+                page.body
+            );
+            assert_eq!(page.body.contains("<form"), htmx.is_empty());
+            assert!(linked_ids(&page.body).is_empty());
+        }
+    }
     Ok(())
 }

@@ -211,3 +211,44 @@ async fn dry_run_prints_the_request_without_sending_it() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// mc has no copy of the server's amount rules yet: the server refuses,
+/// and mc exits 7 with the server's code and message.
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn upload_relays_the_servers_rule_errors(db: PgPool) -> anyhow::Result<()> {
+    let server = Server::start(db).await?;
+    let token = server.admin().await?;
+    let path = file(&server, "bill.pdf", b"%PDF-1.4 bill")?;
+    let described = |extra: &[&'static str]| {
+        let mut args = vec!["upload", path.as_str(), "--description", "A power bill."];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    for (extra, code, message) in [
+        (
+            vec!["--doc-type", "bill"],
+            "amounts_required",
+            r#"doc_type "bill" needs at least one amount"#,
+        ),
+        (
+            vec!["--doc-type", "statement", "--amount", "5:CAD:due"],
+            "amounts_required",
+            r#"doc_type "statement" needs its closing balance"#,
+        ),
+        (
+            vec!["--amount", "1.00001:CAD"],
+            "invalid_amount",
+            r#"amount "1.00001" has more than 4 decimal places"#,
+        ),
+    ] {
+        let out = server.mc(&token).run(described(&extra)).await?;
+        out.assert_code(7).assert_hides(&token);
+        assert!(out.stdout.is_empty(), "{}", out.stdout());
+        assert!(
+            out.stderr.contains(&format!("HTTP 400 {code}: {message}")),
+            "{}",
+            out.stderr
+        );
+    }
+    Ok(())
+}

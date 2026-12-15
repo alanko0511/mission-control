@@ -156,6 +156,10 @@ search amounts as JSON numbers plus an internal `occurred_on_ts` field.
 | 8 | server error (5xx) |
 | 9 | download failed its SHA-256 check; the partial file is deleted |
 
+On a server rejection, stderr carries the status and the server's code and
+message, e.g. `mc: HTTP 400 amounts_required: doc_type "bill" needs at least
+one amount, ...`; the codes are listed in [api.md](api.md#errors).
+
 ## For AI agents
 
 Point the agent at `mc --help`. It starts with the client's version

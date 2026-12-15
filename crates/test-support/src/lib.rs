@@ -23,7 +23,7 @@ use mission_control::extract::{
     ExtractError, Extracted, Extractor, FileKind, LocalExtractor, Method,
 };
 use mission_control::http::AppState;
-use mission_control::ingest::{Ingestor, Metadata, Upload};
+use mission_control::ingest::{Ingestor, Metadata, Origin, Upload};
 use mission_control::originals::OriginalsStore;
 use mission_control::records::{self, NewRecord};
 use mission_control::search::{MemoryIndex, SearchIndex};
@@ -121,8 +121,9 @@ impl Harness {
         let upload = Upload {
             filename: filename.into(),
             bytes: bytes.to_vec(),
-            description: Some(Description::parse(DESCRIPTION)?),
+            description: Ok(Description::parse(DESCRIPTION)?),
             metadata,
+            origin: Origin::Client,
             source: "test-bot".into(),
             extra: serde_json::Map::new(),
         };

@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use image::RgbImage;
-use mission_control::description::Description;
+use mission_control::description::{Description, DescriptionError};
 use mission_control::extract::ocr::{Ocr, OcrError};
 use mission_control::extract::{ExtractError, LocalExtractor};
-use mission_control::ingest::{Amount, IngestError, Metadata, Upload};
+use mission_control::ingest::{Amount, IngestError, Metadata, Origin, Upload};
 use mission_control::search::{self, MemoryIndex};
+use mission_control::validation::{AmountError, Rejection};
 use sqlx::PgPool;
 use test_support::{FakeExtractor, Harness, pdf};
 
@@ -18,8 +19,9 @@ fn upload(filename: &str, bytes: &[u8]) -> anyhow::Result<Upload> {
     Ok(Upload {
         filename: filename.into(),
         bytes: bytes.to_vec(),
-        description: Some(Description::parse("A test document.")?),
+        description: Ok(Description::parse("A test document.")?),
         metadata: Metadata::default(),
+        origin: Origin::Client,
         source: "test-bot".into(),
         extra: serde_json::Map::new(),
     })
@@ -87,7 +89,7 @@ async fn ingest_stores_extracts_inserts_and_indexes(db: PgPool) -> anyhow::Resul
         amounts: vec![Amount {
             label: Some("total".into()),
             amount: "84.20".into(),
-            currency: "cad".into(),
+            currency: Some("cad".into()),
         }],
         tags: vec!["utilities".into(), "utilities".into()],
     };
@@ -212,19 +214,104 @@ async fn a_search_outage_does_not_fail_the_ingest(db: PgPool) -> anyhow::Result<
 async fn invalid_uploads_are_rejected_before_any_work(db: PgPool) -> anyhow::Result<()> {
     let harness = Harness::basic(&db)?;
     let empty = harness.ingestor.ingest(upload("a.pdf", b"")?).await;
-    assert!(matches!(empty, Err(IngestError::Invalid(_))));
+    assert!(matches!(
+        empty,
+        Err(IngestError::Rejected(Rejection::EmptyFile))
+    ));
 
     let mut bad_amount = upload("a.pdf", b"%PDF")?;
-    bad_amount.metadata.amounts = vec![Amount {
-        label: None,
-        amount: "ten".into(),
-        currency: "CAD".into(),
-    }];
+    bad_amount.metadata.amounts = vec![cad(None, "ten")];
     let bad = harness.ingestor.ingest(bad_amount).await;
-    assert!(matches!(bad, Err(IngestError::Invalid(_))));
+    assert!(matches!(
+        bad,
+        Err(IngestError::Rejected(Rejection::InvalidAmount(
+            AmountError::NotDecimal(_)
+        )))
+    ));
+
+    let mut no_description = upload("a.pdf", b"%PDF")?;
+    no_description.description = Err(DescriptionError::Missing);
+    let refused = harness.ingestor.ingest(no_description).await;
+    assert!(matches!(
+        refused,
+        Err(IngestError::Rejected(Rejection::Description(
+            DescriptionError::Missing
+        )))
+    ));
+
+    let mut bill = upload("a.pdf", b"%PDF")?;
+    bill.metadata.doc_type = Some("Bill".into());
+    let refused = harness.ingestor.ingest(bill).await;
+    assert!(
+        matches!(
+            refused,
+            Err(IngestError::Rejected(Rejection::AmountsRequired(_)))
+        ),
+        "{refused:?}"
+    );
 
     assert_eq!(count(&db, "ingestion_jobs").await?, 0);
     assert_eq!(count(&db, "documents").await?, 0);
+    Ok(())
+}
+
+fn cad(label: Option<&str>, amount: &str) -> Amount {
+    Amount {
+        label: label.map(str::to_owned),
+        amount: amount.into(),
+        currency: Some("CAD".into()),
+    }
+}
+
+/// Re-uploading stored bytes returns the stored document without the
+/// required-field rules: no description, a bill without amounts and a
+/// too precise amount are all fine. The format checks that ran before
+/// the rules existed still come first.
+#[sqlx::test]
+async fn a_duplicate_is_returned_without_the_required_field_rules(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let mut first = upload("bill.pdf", b"%PDF-1.4 bill")?;
+    first.metadata.doc_type = Some("bill".into());
+    first.metadata.amounts = vec![cad(Some("due"), "61.20")];
+    let stored = harness.ingestor.ingest(first).await?;
+
+    let mut again = upload("again.pdf", b"%PDF-1.4 bill")?;
+    again.description = Err(DescriptionError::Missing);
+    again.metadata.doc_type = Some("bill".into());
+    let duplicate = harness.ingestor.ingest(again.clone()).await?;
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.document_id, stored.document_id);
+
+    again.metadata.amounts = vec![cad(None, "1.00001")];
+    let duplicate = harness.ingestor.ingest(again.clone()).await?;
+    assert_eq!(duplicate.document_id, stored.document_id);
+
+    again.metadata.amounts = vec![cad(None, "1,00")];
+    let refused = harness.ingestor.ingest(again).await;
+    assert!(
+        matches!(
+            refused,
+            Err(IngestError::Rejected(Rejection::InvalidAmount(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(count(&db, "documents").await?, 1);
+    Ok(())
+}
+
+/// Files dropped in the inbox carry no description or amounts.
+#[sqlx::test]
+async fn inbox_drops_are_exempt_from_the_required_field_rules(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let mut dropped = upload("scan.pdf", b"%PDF-1.4 scan")?;
+    dropped.origin = Origin::Inbox;
+    dropped.description = Err(DescriptionError::Missing);
+    dropped.metadata.doc_type = Some("statement".into());
+    let ingested = harness.ingestor.ingest(dropped).await?;
+    assert!(!ingested.duplicate);
+    assert_eq!(count(&db, "documents").await?, 1);
     Ok(())
 }
 

@@ -141,9 +141,16 @@ fn transaction(external_id: &str, amount: &str) -> Value {
     })
 }
 
+/// A bill gets its amount due, a statement its closing balance.
 fn dated(doc_type: &str, date: &str) -> anyhow::Result<Metadata> {
+    let label = if doc_type == "statement" {
+        "balance"
+    } else {
+        "due"
+    };
     Ok(serde_json::from_value(json!({
-        "doc_type": doc_type, "doc_date": date, "correspondent": "Example"
+        "doc_type": doc_type, "doc_date": date, "correspondent": "Example",
+        "amounts": [{"label": label, "amount": "50.00", "currency": "CAD"}]
     }))?)
 }
 
@@ -512,20 +519,26 @@ async fn upload_needs_a_valid_write_token(db: PgPool) -> anyhow::Result<()> {
 }
 
 #[sqlx::test]
-async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) -> anyhow::Result<()> {
+async fn upload_rejects_bad_forms_with_their_codes(db: PgPool) -> anyhow::Result<()> {
     let api = Api::new(db.clone())?;
     let token = api.writer().await?;
     let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
     let too_long = "x".repeat(2001);
-    let cases: Vec<(&str, Vec<u8>)> = vec![
-        ("no description", multipart(&[], file)),
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "no description",
+            multipart(&[], file),
+            "description_required",
+        ),
         (
             "blank description",
             multipart(&[("description", "   ")], file),
+            "description_required",
         ),
         (
             "description too long",
             multipart(&[("description", &too_long)], file),
+            "invalid_request",
         ),
         (
             "bad doc_date",
@@ -533,10 +546,12 @@ async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) -> anyhow::Resu
                 &[("description", DESCRIPTION), ("doc_date", "31/03/2026")],
                 file,
             ),
+            "invalid_request",
         ),
         (
             "bad amounts",
             multipart(&[("description", DESCRIPTION), ("amounts", "12.34")], file),
+            "invalid_request",
         ),
         (
             "bad amount value",
@@ -547,18 +562,25 @@ async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) -> anyhow::Resu
                 ],
                 file,
             ),
+            "invalid_amount",
         ),
         (
             "unknown field",
             multipart(&[("description", DESCRIPTION), ("titel", "typo")], file),
+            "invalid_request",
         ),
-        ("no file", multipart(&[("description", DESCRIPTION)], None)),
+        (
+            "no file",
+            multipart(&[("description", DESCRIPTION)], None),
+            "invalid_request",
+        ),
         (
             "empty file",
             multipart(&[("description", DESCRIPTION)], Some(("a.pdf", b""))),
+            "invalid_request",
         ),
     ];
-    for (case, body) in cases {
+    for (case, body, code) in cases {
         let reply = api
             .post_form(Some(&token), "/api/v1/documents", body)
             .await?;
@@ -568,7 +590,7 @@ async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) -> anyhow::Resu
             "{case}: {}",
             reply.json()?
         );
-        assert_eq!(reply.error_code()?, "invalid_request", "{case}");
+        assert_eq!(reply.error_code()?, code, "{case}");
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
         .fetch_one(&db)
@@ -784,13 +806,33 @@ async fn add_records_writes_nothing_if_any_record_is_invalid(db: PgPool) -> anyh
         .await?;
 
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply.error_code()?, "invalid_request");
-    let message = reply.json()?["error"]["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(message.starts_with("records[2]: "), "{message}");
-    assert!(message.contains("currency"), "{message}");
+    assert_eq!(reply.error_code()?, "invalid_currency");
+    assert_eq!(
+        reply.json()?["error"]["message"],
+        "records[2]: currency is required when amount is set"
+    );
+
+    let mut no_amount = batch();
+    no_amount["records"].as_array_mut().unwrap().insert(
+        1,
+        json!({"kind": "balance", "external_id": "bal-x", "occurred_on": "2026-02-11"}),
+    );
+    let reply = api
+        .send_json("POST", Some(&token), "/api/v1/records", &no_amount)
+        .await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.error_code()?, "amounts_required");
+    assert_eq!(
+        reply.json()?["error"]["message"],
+        r#"records[1]: amount is required for kind "balance""#
+    );
+
+    let mut too_precise = batch();
+    too_precise["records"][0]["amount"] = json!("-4.50001");
+    let reply = api
+        .send_json("POST", Some(&token), "/api/v1/records", &too_precise)
+        .await?;
+    assert_eq!(reply.error_code()?, "invalid_amount");
 
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM records")
         .fetch_one(&db)
@@ -844,7 +886,7 @@ async fn add_records_rejects_a_link_to_an_unknown_document(db: PgPool) -> anyhow
     let token = api.writer().await?;
     let body = json!({"records": [{
         "kind": "bill", "external_id": "b-1", "occurred_on": "2026-03-31",
-        "document_id": 999999
+        "amount": "61.20", "currency": "CAD", "document_id": 999999
     }]});
     let reply = api
         .send_json("POST", Some(&token), "/api/v1/records", &body)
@@ -863,5 +905,241 @@ async fn bots_reach_the_server_only_through_the_rest_api(db: PgPool) -> anyhow::
     let reply = api.send_json("POST", Some(&token), "/mcp", &ping).await?;
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// The messages of rejections that existed before the typed error codes;
+/// their wording is pinned so the codes can change without the messages
+/// drifting.
+#[sqlx::test]
+async fn existing_rejection_messages_are_unchanged(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
+    let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
+    let amounts = |json: &'static str| [("description", DESCRIPTION), ("amounts", json)];
+    let uploads: Vec<(Vec<u8>, &str)> = vec![
+        (
+            multipart(&[("description", DESCRIPTION)], Some(("a.pdf", b""))),
+            "the file is empty",
+        ),
+        (
+            multipart(
+                &amounts(r#"[{"amount": "12,50", "currency": "CAD"}]"#),
+                file,
+            ),
+            r#"amount "12,50" is not a decimal number like "-12.50""#,
+        ),
+        (
+            multipart(
+                &amounts(r#"[{"amount": "1", "currency": " dollars"}]"#),
+                file,
+            ),
+            r#"currency " dollars" is not an ISO 4217 code like "CAD""#,
+        ),
+        (
+            multipart(&amounts(r#"[{"amount": "1", "currency": ""}]"#), file),
+            r#"currency "" is not an ISO 4217 code like "CAD""#,
+        ),
+        (
+            multipart(
+                &[("description", DESCRIPTION), ("doc_date", "31/03/2026")],
+                file,
+            ),
+            r#"doc_date "31/03/2026" is not YYYY-MM-DD"#,
+        ),
+        (
+            multipart(&[("description", DESCRIPTION), ("titel", "typo")], file),
+            r#"unknown field "titel""#,
+        ),
+        (
+            multipart(&[("description", DESCRIPTION)], None),
+            r#"missing the "file" field"#,
+        ),
+        (
+            multipart(&[("description", &"x".repeat(2001))], file),
+            "description is 2001 characters long; the maximum is 2000",
+        ),
+    ];
+    for (body, message) in uploads {
+        let reply = api
+            .post_form(Some(&token), "/api/v1/documents", body)
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(reply.json()?["error"]["message"], message);
+    }
+
+    let records = [
+        (
+            json!({"amount": "12,50"}),
+            r#"records[0]: amount "12,50" is not a decimal number like "-12.50""#,
+        ),
+        (
+            json!({"currency": "dollars"}),
+            r#"records[0]: currency "DOLLARS" is not an ISO 4217 code like "CAD""#,
+        ),
+        (
+            json!({"currency": null}),
+            "records[0]: currency is required when amount is set",
+        ),
+        (
+            json!({"kind": "gift"}),
+            r#"records[0]: kind "gift" is not one of transaction, balance, bill, usage, order, tax_room"#,
+        ),
+    ];
+    for (patch, message) in records {
+        let mut record = transaction("tx-1", "-1.00");
+        for (key, value) in patch.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        let reply = api
+            .send_json(
+                "POST",
+                Some(&token),
+                "/api/v1/records",
+                &json!({ "records": [record] }),
+            )
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(reply.json()?["error"]["message"], message);
+    }
+    Ok(())
+}
+
+/// The required-field rules for a new document, with their codes and
+/// messages; nothing is stored.
+#[sqlx::test]
+async fn upload_enforces_the_required_field_rules(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
+    let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
+    /// Form fields besides the description, the code and the message.
+    type Case = (
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+        &'static str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            vec![("doc_type", " Bill ")],
+            "amounts_required",
+            r#"doc_type "bill" needs at least one amount, e.g. amounts [{"label": "total", "amount": "42.50", "currency": "CAD"}]"#,
+        ),
+        (
+            vec![
+                ("doc_type", "statement"),
+                (
+                    "amounts",
+                    r#"[{"label": "opening", "amount": "5", "currency": "CAD"}]"#,
+                ),
+            ],
+            "amounts_required",
+            r#"doc_type "statement" needs its closing balance: an amount labelled "balance", "closing balance" or "closing", e.g. amounts [{"label": "balance", "amount": "1234.56", "currency": "CAD"}]"#,
+        ),
+        (
+            vec![("amounts", r#"[{"amount": "12.34567", "currency": "CAD"}]"#)],
+            "invalid_amount",
+            r#"amount "12.34567" has more than 4 decimal places"#,
+        ),
+        (
+            vec![(
+                "amounts",
+                r#"[{"amount": "1234567890123456", "currency": "CAD"}]"#,
+            )],
+            "invalid_amount",
+            r#"amount "1234567890123456" has more than 15 digits before the decimal point"#,
+        ),
+        (
+            vec![("amounts", r#"[{"amount": "1.00", "currency": "dollars"}]"#)],
+            "invalid_currency",
+            r#"currency "dollars" is not an ISO 4217 code like "CAD""#,
+        ),
+        (
+            vec![("amounts", r#"[{"amount": "1.00"}]"#)],
+            "invalid_currency",
+            "currency is required when amount is set",
+        ),
+    ];
+    for (mut fields, code, message) in cases {
+        fields.push(("description", DESCRIPTION));
+        let reply = api
+            .post_form(Some(&token), "/api/v1/documents", multipart(&fields, file))
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(reply.error_code()?, code, "{message}");
+        assert_eq!(reply.json()?["error"]["message"], message);
+    }
+    let accepted = api
+        .post_form(
+            Some(&token),
+            "/api/v1/documents",
+            multipart(
+                &[
+                    ("description", DESCRIPTION),
+                    ("doc_type", "Statement"),
+                    (
+                        "amounts",
+                        r#"[{"label": "Closing Balance", "amount": "-999999999999999.9999", "currency": "cad"}]"#,
+                    ),
+                ],
+                file,
+            ),
+        )
+        .await?;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.json()?);
+    assert_eq!(
+        accepted.json()?["document"]["amounts"][0]["amount"],
+        "-999999999999999.9999",
+        "stored exactly"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+/// Re-uploading stored bytes returns the existing document as before:
+/// the new rules (description, amounts) do not apply to it.
+#[sqlx::test]
+async fn a_duplicate_without_a_description_returns_the_existing_document(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.writer().await?;
+    let bytes = b"%PDF-1.4 stored bill".as_slice();
+    let first = api
+        .post_form(
+            Some(&token),
+            "/api/v1/documents",
+            multipart(
+                &[
+                    ("description", DESCRIPTION),
+                    ("doc_type", "bill"),
+                    (
+                        "amounts",
+                        r#"[{"label": "due", "amount": "61.20", "currency": "CAD"}]"#,
+                    ),
+                ],
+                Some(("bill.pdf", bytes)),
+            ),
+        )
+        .await?;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.json()?);
+
+    for fields in [vec![], vec![("description", " "), ("doc_type", "bill")]] {
+        let again = api
+            .post_form(
+                Some(&token),
+                "/api/v1/documents",
+                multipart(&fields, Some(("again.pdf", bytes))),
+            )
+            .await?;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.json()?);
+        let body = again.json()?;
+        assert_eq!(body["duplicate"], true);
+        assert_eq!(body["id"], first.json()?["id"]);
+        assert_eq!(body["document"]["description"], DESCRIPTION);
+    }
     Ok(())
 }

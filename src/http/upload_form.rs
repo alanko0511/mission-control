@@ -1,7 +1,9 @@
 //! The multipart upload form shared by the bot API and the web UI.
 //!
-//! Fields: `file` (required, one), `description` (required: a short
-//! plain-text summary, see [`Description`]) plus optional text fields `title`,
+//! Fields: `file` (required, one), `description` (a short plain-text
+//! summary, see [`Description`]; required for a new document, which
+//! [`crate::ingest`] checks after looking for a duplicate, so here only a
+//! too-long one is refused) plus optional text fields `title`,
 //! `correspondent`, `doc_type`, `doc_date` (YYYY-MM-DD), `owner`, `amounts`
 //! (JSON array of `{"label", "amount", "currency"}`), `tags` (repeatable,
 //! or comma-separated) and, for bots only, `source_bot`. Unknown fields are
@@ -12,7 +14,7 @@ use axum::extract::multipart::MultipartError;
 use axum::http::StatusCode;
 use chrono::NaiveDate;
 
-use crate::description::Description;
+use crate::description::{Description, DescriptionError};
 use crate::ingest::{Amount, Metadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +29,8 @@ pub enum Fields {
 pub struct UploadForm {
     pub filename: String,
     pub bytes: Vec<u8>,
-    pub description: Description,
+    /// The description, or why there is none (missing or blank).
+    pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
     pub source_bot: Option<String>,
 }
@@ -100,8 +103,12 @@ pub async fn read(
         }
     }
     let (filename, bytes) = file.ok_or_else(|| bad_request("missing the \"file\" field"))?;
-    let description =
-        Description::required(description.as_deref()).map_err(|e| bad_request(e.to_string()))?;
+    let description = match Description::required(description.as_deref()) {
+        Err(too_long @ DescriptionError::TooLong(_)) => {
+            return Err(bad_request(too_long.to_string()));
+        }
+        other => other,
+    };
     Ok(UploadForm {
         filename,
         bytes,

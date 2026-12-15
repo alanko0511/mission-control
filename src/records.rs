@@ -14,9 +14,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::ingest::is_decimal;
 use crate::listing::{ListError, Page, check_range, money, text};
 use crate::search::{self, SearchIndex};
+use crate::validation::{
+    self, AmountError, Code, CurrencyError, MissingAmount, Rejection, is_decimal,
+};
 
 /// Most records accepted in one call.
 pub const MAX_BATCH: usize = 1000;
@@ -29,6 +31,10 @@ pub const KINDS: [&str; 6] = [
     "order",
     "tax_room",
 ];
+
+/// Kinds that are about money: they need an amount and a currency.
+/// `usage` (e.g. kWh) does not.
+pub const MONEY_KINDS: [&str; 5] = ["transaction", "balance", "bill", "order", "tax_room"];
 
 /// One record as supplied by a bot.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -116,11 +122,45 @@ pub struct Upserted {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordsError {
-    /// A record is unusable; the message starts with `records[<index>]`.
+    /// The batch or a record is unusable (`invalid_request`); for a record
+    /// the message starts with `records[<index>]`.
     #[error("{0}")]
     Invalid(String),
+    /// A record breaks a rule with its own code ([`Rejection::code`]).
+    #[error("records[{index}]: {rejection}")]
+    Rejected { index: usize, rejection: Rejection },
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+impl RecordsError {
+    /// The `/api/v1` error code of a client error; `None` for a database
+    /// failure.
+    pub fn code(&self) -> Option<Code> {
+        match self {
+            RecordsError::Invalid(_) => Some(Code::InvalidRequest),
+            RecordsError::Rejected { rejection, .. } => Some(rejection.code()),
+            RecordsError::Database(_) => None,
+        }
+    }
+}
+
+/// Why one record is unusable.
+enum Problem {
+    Invalid(String),
+    Rejected(Rejection),
+}
+
+impl From<String> for Problem {
+    fn from(message: String) -> Self {
+        Problem::Invalid(message)
+    }
+}
+
+impl From<&str> for Problem {
+    fn from(message: &str) -> Self {
+        Problem::Invalid(message.to_owned())
+    }
 }
 
 /// A record after validation and normalization.
@@ -140,11 +180,11 @@ struct Valid {
     data: serde_json::Map<String, serde_json::Value>,
 }
 
-fn validate(record: NewRecord, default_source: &str) -> Result<Valid, String> {
+fn validate(record: NewRecord, default_source: &str) -> Result<Valid, Problem> {
     let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let kind = record.kind.trim().to_owned();
     if !KINDS.contains(&kind.as_str()) {
-        return Err(format!("kind {kind:?} is not one of {}", KINDS.join(", ")));
+        return Err(format!("kind {kind:?} is not one of {}", KINDS.join(", ")).into());
     }
     let source = match record.source {
         None => default_source.trim().to_owned(),
@@ -158,23 +198,26 @@ fn validate(record: NewRecord, default_source: &str) -> Result<Valid, String> {
         return Err("external_id must not be empty".into());
     }
     let amount = record.amount.as_ref().map(Decimal::as_string);
-    if let Some(amount) = &amount
-        && !is_decimal(amount)
-    {
-        return Err(format!(
-            "amount {amount:?} is not a decimal number like \"-12.50\""
-        ));
+    if let Some(amount) = &amount {
+        validation::check_amount(amount)
+            .map_err(|e: AmountError| Problem::Rejected(Rejection::InvalidAmount(e)))?;
+    } else if MONEY_KINDS.contains(&kind.as_str()) {
+        return Err(Problem::Rejected(Rejection::AmountsRequired(
+            MissingAmount::Record(kind),
+        )));
     }
-    let currency = text(record.currency).map(|c| c.to_ascii_uppercase());
-    if let Some(currency) = &currency
-        && (currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()))
-    {
-        return Err(format!(
-            "currency {currency:?} is not an ISO 4217 code like \"CAD\""
-        ));
-    }
+    let currency = match text(record.currency) {
+        None => None,
+        Some(raw) => Some(validation::currency_code(&raw).ok_or_else(|| {
+            Problem::Rejected(Rejection::InvalidCurrency(CurrencyError::NotIso(
+                raw.to_ascii_uppercase(),
+            )))
+        })?),
+    };
     if amount.is_some() && currency.is_none() {
-        return Err("currency is required when amount is set".into());
+        return Err(Problem::Rejected(Rejection::InvalidCurrency(
+            CurrencyError::Missing,
+        )));
     }
     if let (Some(start), Some(end)) = (record.period_start, record.period_end)
         && start > end
@@ -228,9 +271,13 @@ pub async fn upsert(
     let valid = records
         .into_iter()
         .enumerate()
-        .map(|(i, record)| {
-            validate(record, default_source)
-                .map_err(|reason| RecordsError::Invalid(format!("records[{i}]: {reason}")))
+        .map(|(index, record)| {
+            validate(record, default_source).map_err(|problem| match problem {
+                Problem::Invalid(reason) => {
+                    RecordsError::Invalid(format!("records[{index}]: {reason}"))
+                }
+                Problem::Rejected(rejection) => RecordsError::Rejected { index, rejection },
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
 

@@ -20,7 +20,7 @@ use crate::documents::{self, Document, ListFilter};
 use crate::http::AppState;
 use crate::http::original::{self, Disposition};
 use crate::http::upload_form::{self, Fields, UploadForm};
-use crate::ingest::{IngestError, Upload};
+use crate::ingest::{IngestError, Origin, Upload};
 use crate::records::{self, Record};
 use crate::search::{DocumentHit, SearchRequest, Target};
 
@@ -565,14 +565,15 @@ async fn ingest_form(
         .ingest(Upload {
             filename,
             bytes,
-            description: Some(description),
+            description,
             metadata,
+            origin: Origin::Client,
             source: "ui".into(),
             extra: serde_json::Map::new(),
         })
         .await
         .map_err(|e| match e {
-            IngestError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+            IngestError::Rejected(rejection) => (StatusCode::BAD_REQUEST, rejection.to_string()),
             other => {
                 tracing::error!("UI upload failed: {other}");
                 (
