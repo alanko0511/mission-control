@@ -539,3 +539,126 @@ async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(db: Pg
         "table intact"
     );
 }
+
+fn spend(external_id: &str, date: &str, amount: &str, currency: &str, counterparty: &str) -> Value {
+    json!({
+        "kind": "transaction", "external_id": external_id, "occurred_on": date,
+        "amount": amount, "currency": currency, "counterparty": counterparty
+    })
+}
+
+/// Spending in Feb and Mar 2026, plus things that are not spending.
+async fn some_spending(api: &Api) {
+    api.add_records(json!([
+        spend("c1", "2026-02-03", "-4.50", "CAD", "Example Cafe"),
+        spend("c2", "2026-02-17", "-5.25", "CAD", "Example Cafe"),
+        spend("g1", "2026-02-20", "-80", "CAD", "Example Grocer"),
+        spend("h1", "2026-03-02", "-120.00", "CAD", "Example Hardware"),
+        spend("u1", "2026-02-11", "-9.99", "USD", "Example Streaming"),
+        spend("pay", "2026-02-25", "2500.00", "CAD", "Example Employer"),
+        record("bill", "bill-feb", "2026-02-28", "-61.20"),
+        record("balance", "bal-feb", "2026-02-28", "-300.00"),
+    ]))
+    .await;
+}
+
+#[sqlx::test]
+async fn spending_totals_money_out_per_counterparty_and_currency(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_spending(&api).await;
+
+    let reply = api
+        .get(
+            Some(&token),
+            "/api/v1/reports/spending?from=2026-02-01&to=2026-02-28",
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["from"], "2026-02-01");
+    assert_eq!(body["to"], "2026-02-28");
+    assert_eq!(
+        body["counterparties"],
+        json!([
+            {"counterparty": "Example Grocer", "currency": "CAD", "total": "80.00", "count": 1},
+            {"counterparty": "Example Streaming", "currency": "USD", "total": "9.99", "count": 1},
+            {"counterparty": "Example Cafe", "currency": "CAD", "total": "9.75", "count": 2}
+        ])
+    );
+    assert_eq!(
+        body["totals"],
+        json!([
+            {"currency": "CAD", "total": "89.75", "count": 3},
+            {"currency": "USD", "total": "9.99", "count": 1}
+        ])
+    );
+    assert_eq!((&body["count"], &body["limit"]), (&json!(3), &json!(50)));
+
+    let top = api
+        .get(
+            Some(&token),
+            "/api/v1/reports/spending?from=2026-02-01&to=2026-03-31&limit=1",
+        )
+        .await
+        .json();
+    assert_eq!(top["counterparties"][0]["counterparty"], "Example Hardware");
+    assert_eq!(top["counterparties"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        top["totals"][0]["total"], "209.75",
+        "totals cover every counterparty, not just the page"
+    );
+}
+
+#[sqlx::test]
+async fn spending_defaults_to_the_current_month(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.reader().await;
+    let (first, today): (String, String) = sqlx::query_as(
+        "SELECT to_char(date_trunc('month', current_date), 'YYYY-MM-DD'),
+                to_char(current_date, 'YYYY-MM-DD')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    api.add_records(json!([
+        spend("now", &today, "-3.00", "CAD", "Example Cafe"),
+        spend("old", "2000-01-01", "-50.00", "CAD", "Example Cafe")
+    ]))
+    .await;
+
+    let body = api
+        .get(Some(&token), "/api/v1/reports/spending")
+        .await
+        .json();
+    assert_eq!((&body["from"], &body["to"]), (&json!(first), &json!(today)));
+    assert_eq!(
+        body["totals"],
+        json!([{"currency": "CAD", "total": "3.00", "count": 1}])
+    );
+
+    let since = api
+        .get(Some(&token), "/api/v1/reports/spending?from=1999-12-01")
+        .await
+        .json();
+    assert_eq!(since["totals"][0]["total"], "53.00");
+}
+
+#[sqlx::test]
+async fn reports_reject_bad_parameters(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    for (path, mentions) in [
+        ("/api/v1/reports/spending?from=2026-02-30", "from"),
+        (
+            "/api/v1/reports/spending?from=2026-03-01&to=2026-02-01",
+            "from",
+        ),
+        ("/api/v1/reports/spending?limit=501", "500"),
+        ("/api/v1/reports/spending?kind=bill", "kind"),
+    ] {
+        let message = rejected(&api, &token, path).await;
+        assert!(message.contains(mentions), "{path}: {message}");
+    }
+}

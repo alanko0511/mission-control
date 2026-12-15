@@ -18,6 +18,7 @@ pub mod operations;
 pub mod originals;
 pub mod query;
 pub mod records;
+pub mod reports;
 pub mod search;
 pub mod telemetry;
 pub mod tokens;
