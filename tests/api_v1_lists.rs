@@ -260,7 +260,7 @@ async fn records_reject_bad_parameters_with_a_clear_message(db: PgPool) {
 }
 
 /// Every list and report endpoint, for the checks they share.
-const READ_PATHS: [&str; 2] = ["/api/v1/records", "/api/v1/accounts"];
+const READ_PATHS: [&str; 3] = ["/api/v1/records", "/api/v1/accounts", "/api/v1/documents"];
 
 #[sqlx::test]
 async fn lists_and_reports_need_a_valid_token_with_read_scope(db: PgPool) {
@@ -370,4 +370,172 @@ async fn accounts_lists_every_account_with_record_stats(db: PgPool) {
     assert_eq!(second["accounts"][0]["label"], "Example Broker / TFSA");
     rejected(&api, &token, "/api/v1/accounts?limit=501").await;
     rejected(&api, &token, "/api/v1/accounts?sort=name").await;
+}
+
+fn metadata(value: Value) -> Metadata {
+    serde_json::from_value(value).unwrap()
+}
+
+/// Four documents, uploaded in this order: jan-bill, feb-bill (tagged
+/// power+home), statement (other source), undated note. Returns their ids.
+async fn some_documents(api: &Api) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for (name, meta) in [
+        (
+            "jan-bill.pdf",
+            json!({"title": "January power", "doc_type": "bill", "doc_date": "2026-01-31",
+                   "correspondent": "Example Utility", "tags": ["power"]}),
+        ),
+        (
+            "feb-bill.pdf",
+            json!({"title": "February power", "doc_type": "bill", "doc_date": "2026-02-28",
+                   "correspondent": "Example Utility", "tags": ["power", "home"]}),
+        ),
+        (
+            "statement.pdf",
+            json!({"doc_type": "statement", "doc_date": "2026-02-15",
+                   "correspondent": "Example Bank", "tags": ["home"]}),
+        ),
+        ("note.txt", json!({"doc_type": "note"})),
+    ] {
+        ids.push(api.add(name, name.as_bytes(), metadata(meta)).await);
+    }
+    sqlx::query(
+        "UPDATE documents SET source = 'scanner' WHERE original_filename = 'statement.pdf'",
+    )
+    .execute(&api.db)
+    .await
+    .unwrap();
+    ids
+}
+
+fn filenames(body: &Value) -> Vec<String> {
+    body["documents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no documents: {body}"))
+        .iter()
+        .map(|d| d["original_filename"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn document_names(api: &Api, token: &str, query: &str) -> Vec<String> {
+    let reply = api
+        .get(Some(token), &format!("/api/v1/documents?{query}"))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json());
+    filenames(&reply.json())
+}
+
+#[sqlx::test]
+async fn documents_lists_metadata_and_page_url_newest_document_date_first(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    let ids = some_documents(&api).await;
+
+    let reply = api.get(Some(&token), "/api/v1/documents").await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(
+        filenames(&body),
+        ["feb-bill.pdf", "statement.pdf", "jan-bill.pdf", "note.txt"]
+    );
+    assert_eq!((&body["count"], &body["limit"]), (&json!(4), &json!(50)));
+    let feb = &body["documents"][0];
+    assert_eq!(feb["id"], ids[1]);
+    assert_eq!(feb["title"], "February power");
+    assert_eq!(feb["description"], common::DESCRIPTION);
+    assert_eq!(feb["doc_type"], "bill");
+    assert_eq!(feb["doc_date"], "2026-02-28");
+    assert_eq!(feb["correspondent"], "Example Utility");
+    assert_eq!(feb["tags"], json!(["power", "home"]));
+    assert_eq!(feb["source"], "test-bot");
+    assert_eq!(feb["mime"], "application/pdf");
+    assert_eq!(feb["size_bytes"], 12);
+    assert_eq!(feb["extraction_status"], "succeeded");
+    assert!(feb["created_at"].is_string());
+    assert_eq!(
+        feb["url"],
+        format!("https://records.example.com/documents/{}", ids[1])
+    );
+    assert!(feb.get("markdown").is_none(), "no full text in lists");
+    assert!(feb.get("file_ref").is_none());
+}
+
+#[sqlx::test]
+async fn documents_filter_and_sort(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_documents(&api).await;
+
+    for (query, expected) in [
+        ("doc_type=bill", vec!["feb-bill.pdf", "jan-bill.pdf"]),
+        ("correspondent=Example+Bank", vec!["statement.pdf"]),
+        ("tags=home", vec!["feb-bill.pdf", "statement.pdf"]),
+        ("tags=power,+home", vec!["feb-bill.pdf"]),
+        ("tags=home,garden", vec![]),
+        ("source=scanner", vec!["statement.pdf"]),
+        ("from=2026-02-01", vec!["feb-bill.pdf", "statement.pdf"]),
+        ("to=2026-02-15", vec!["statement.pdf", "jan-bill.pdf"]),
+        ("from=2026-02-01&to=2026-02-20", vec!["statement.pdf"]),
+        (
+            "doc_type=bill&tags=home&from=2026-01-01",
+            vec!["feb-bill.pdf"],
+        ),
+        (
+            "sort=doc_date_desc",
+            vec!["feb-bill.pdf", "statement.pdf", "jan-bill.pdf", "note.txt"],
+        ),
+        (
+            "sort=doc_date_asc",
+            vec!["jan-bill.pdf", "statement.pdf", "feb-bill.pdf", "note.txt"],
+        ),
+        (
+            "sort=created_desc",
+            vec!["note.txt", "statement.pdf", "feb-bill.pdf", "jan-bill.pdf"],
+        ),
+        (
+            "sort=created_asc",
+            vec!["jan-bill.pdf", "feb-bill.pdf", "statement.pdf", "note.txt"],
+        ),
+        (
+            "sort=created_asc&limit=2&offset=1",
+            vec!["feb-bill.pdf", "statement.pdf"],
+        ),
+    ] {
+        assert_eq!(
+            document_names(&api, &token, query).await,
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn documents_reject_bad_parameters_and_treat_hostile_values_as_data(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.reader().await;
+    some_documents(&api).await;
+    for (query, mentions) in [
+        ("from=31-01-2026", "from"),
+        ("sort=title", "doc_date_desc"),
+        ("limit=501", "500"),
+        ("from=2026-03-01&to=2026-02-01", "from"),
+        ("q=power", "q"),
+    ] {
+        let message = rejected(&api, &token, &format!("/api/v1/documents?{query}")).await;
+        assert!(message.contains(mentions), "{query}: {message}");
+    }
+    for name in ["doc_type", "correspondent", "tags", "source", "owner"] {
+        let query = format!("{name}={HOSTILE}");
+        assert!(
+            document_names(&api, &token, &query).await.is_empty(),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        document_names(&api, &token, "").await.len(),
+        4,
+        "table intact"
+    );
 }

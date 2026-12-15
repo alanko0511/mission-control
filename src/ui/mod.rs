@@ -293,6 +293,7 @@ impl Filters {
             owner: Self::text(&self.owner),
             date_from: Self::date("date_from", &self.date_from)?,
             date_to: Self::date("date_to", &self.date_to)?,
+            ..ListFilter::default()
         })
     }
 
@@ -473,13 +474,16 @@ async fn list_page(
             .ok_or_else(|| UiError::BadRequest("page must be a positive number".into()))?,
     };
     let filters = query.filters;
-    let mut hits = documents::list(
+    let mut hits: Vec<DocumentHit> = documents::list(
         &state.db,
         &filters.list_filter()?,
         PAGE_SIZE + 1,
         (page - 1) * PAGE_SIZE,
     )
-    .await?;
+    .await?
+    .into_iter()
+    .map(DocumentHit::from)
+    .collect();
     let has_next = hits.len() > PAGE_SIZE as usize;
     hits.truncate(PAGE_SIZE as usize);
     let pager = Pager {

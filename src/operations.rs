@@ -6,9 +6,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::description::Description;
-use crate::documents::{self, Document};
+use crate::documents::{self, Document, DocumentSummary};
 use crate::http::AppState;
 use crate::ingest::{IngestError, Ingested, Metadata, Upload};
+use crate::listing::{ListError, Page};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
 use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
 use crate::tokens::Bot;
@@ -193,4 +194,44 @@ pub async fn add_records(
     let records =
         records::upsert(&state.db, state.search.as_ref(), &bot.name, params.records).await?;
     Ok(AddRecordsResult { records })
+}
+
+#[derive(Debug, Serialize)]
+pub struct DocumentSummaryView {
+    #[serde(flatten)]
+    pub document: DocumentSummary,
+    /// The document's page in the web UI.
+    pub url: String,
+}
+
+/// One page of documents (`GET /api/v1/documents`).
+#[derive(Debug, Serialize)]
+pub struct DocumentList {
+    pub documents: Vec<DocumentSummaryView>,
+    /// Documents in this page.
+    pub count: usize,
+    #[serde(flatten)]
+    pub page: Page,
+}
+
+/// Documents matching `params`, one page, each with its page URL.
+pub async fn list_documents(
+    state: &AppState,
+    params: documents::ListParams,
+) -> Result<DocumentList, ListError> {
+    let (filter, sort, page) = params.parse()?;
+    let documents: Vec<DocumentSummaryView> =
+        documents::list_sorted(&state.db, &filter, sort, page.limit, page.offset)
+            .await?
+            .into_iter()
+            .map(|document| DocumentSummaryView {
+                url: document_url(state, document.id),
+                document,
+            })
+            .collect();
+    Ok(DocumentList {
+        count: documents.len(),
+        documents,
+        page,
+    })
 }

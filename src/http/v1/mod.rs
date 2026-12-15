@@ -20,7 +20,8 @@ use super::upload_form::{self, Fields, UploadForm};
 use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::operations::{
-    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentView, SearchParams, SearchView,
+    self, AddRecordsParams, AddRecordsResult, BotUpload, DocumentList, DocumentView, SearchParams,
+    SearchView,
 };
 use crate::records::{self, AccountList, RecordList};
 use error::V1Error;
@@ -32,7 +33,9 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/search", get(search))
         .route(
             "/documents",
-            axum::routing::post(upload).layer(DefaultBodyLimit::max(upload_limit)),
+            axum::routing::post(upload)
+                .layer(DefaultBodyLimit::max(upload_limit))
+                .get(list_documents),
         )
         .route("/documents/{id}", get(get_document))
         .route("/documents/{id}/file", get(download))
@@ -231,4 +234,14 @@ async fn list_accounts(
     Query(params): Query<records::AccountParams>,
 ) -> Result<Json<AccountList>, V1Error> {
     Ok(Json(records::accounts(&state.db, params).await?))
+}
+
+/// `GET /api/v1/documents`: document metadata (no text), filtered, sorted
+/// and paged (see [`documents::ListParams`]), each with its page URL.
+async fn list_documents(
+    State(state): State<AppState>,
+    _: Read,
+    Query(params): Query<documents::ListParams>,
+) -> Result<Json<DocumentList>, V1Error> {
+    Ok(Json(operations::list_documents(&state, params).await?))
 }
