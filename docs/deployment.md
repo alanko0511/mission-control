@@ -25,6 +25,7 @@ push to main
                       ├─ docker compose pull app && up -d   (MC_IMAGE_TAG=<sha>)
                       ├─ wait for the app's health check
                       └─ unhealthy: print logs, re-up the previous commit, fail
+        mc → mc-release  (beside the stages above: mc client tarballs → mc-latest prerelease)
 ```
 
 ## Why images come from GHCR
@@ -236,15 +237,19 @@ after the previous ones passed (`needs:`):
 | `rust`, `config` | | yes | yes |
 | `build` | `rust`, `config` | dry run: build, no login, no push | build and push to GHCR |
 | `deploy` | `build` | skipped | yes |
+| `mc` (matrix) | | build, upload artifacts | build, upload artifacts |
+| `mc-release` | `mc` | skipped | publish the `mc-latest` prerelease |
 
 The jobs have no display names, so the status checks are exactly
-`rust`, `config`, `build` (and `deploy`).
+`rust`, `config`, `build` (and `deploy`, `mc (<target>, <runner>)`,
+`mc-release`). The `mc` jobs sit beside the image stages: no stage
+needs them, so they never hold up or block a deploy.
 
-- **CI**: `rust` runs `cargo fmt --check`, `cargo clippy --all-targets
-  -- -D warnings`, `cargo build --locked` and `cargo test --locked`
-  (the workspace's `default-members` are the server and `crates/mc`, so
-  these cover both; `mc`'s tests run it against the server in-process)
-  against a Postgres 17 service container, with `Swatinem/rust-cache`;
+- **CI**: `rust` runs `cargo fmt --all --check`, `cargo clippy
+  --workspace --all-targets -- -D warnings`, `cargo build --workspace
+  --locked` and `cargo test --workspace --locked` over the whole Cargo
+  workspace (the server and `crates/mc`; `mc`'s tests run it against the
+  server in-process) against a Postgres 17 service container, with `Swatinem/rust-cache`;
   `config` runs `scripts/check-config.sh` in strict mode (policy checks,
   `docker compose config`, actionlint, shellcheck, deploy script tests).
   actionlint and shellcheck are release downloads pinned
@@ -273,6 +278,27 @@ The jobs have no display names, so the status checks are exactly
   `StrictHostKeyChecking=yes`, `UserKnownHostsFile` and `IdentitiesOnly=yes`.
   It does not run Docker itself: the host checks health and rolls back,
   and a failed deploy fails the ssh command and so the run.
+- **`mc`** (no `needs`, runs on pull requests and pushes alike,
+  `contents: read`, `fail-fast: false`): builds the `mc` client natively
+  with `cargo build --release --locked -p mc --target <target>` for
+  `x86_64-unknown-linux-gnu` on `ubuntu-24.04` and `aarch64-apple-darwin`
+  on `macos-15`, with `Swatinem/rust-cache` keyed by target. It packages
+  `mc-<target>.tar.gz` (the `mc` binary at the top level) and
+  `mc-<target>.tar.gz.sha256` (`shasum -a 256` format, which
+  `sha256sum -c` reads too) and uploads both as the workflow artifact
+  `mc-<target>` (`if-no-files-found: error`, kept 30 days).
+- **`mc-release`** (needs `mc`; only on push to `main`, same `if:` as
+  `deploy`): the only job with `contents: write`, and it has nothing
+  else. It does not check out the repository: it downloads this run's
+  `mc-*` artifacts, verifies them with `sha256sum -c`, and with the
+  preinstalled `gh` CLI (`GH_TOKEN: ${{ github.token }}`, no other
+  credential) creates the tag `mc-latest` or moves it to the pushed
+  commit, creates or updates the **prerelease** `mc-latest`, and uploads
+  the four files with `--clobber`, replacing the previous build's assets.
+  Its own concurrency group `mc-release` has `cancel-in-progress: false`,
+  so a publish is never cancelled halfway. A failed `mc` or `mc-release`
+  job fails the run but changes nothing for the image or the deploy.
+  docs/cli.md tells users how to install from the release.
 
 Concurrency: one group per ref
 (`pipeline-${{ github.workflow }}-${{ github.ref }}`),
@@ -303,7 +329,8 @@ secrets), so only the deploy job can read them:
 | `DEPLOY_SSH_KEY` | the private half of the deploy key (ed25519, no passphrase) |
 | `DEPLOY_KNOWN_HOSTS` | `known_hosts` lines for the app host's ed25519 key, for both its name and its address |
 
-`GITHUB_TOKEN` (automatic) pushes the image.
+`GITHUB_TOKEN` (automatic) pushes the image and publishes the
+`mc-latest` release.
 
 ### GitHub settings
 
@@ -316,7 +343,12 @@ secrets), so only the deploy job can read them:
   never receive secrets, and the `deploy` job does not run for pull requests.
 - **Branch protection on `main`**: require the status checks `rust`,
   `config` and `build` (not `deploy`, which pull requests skip) and a
-  review, so only reviewed code reaches the deploy job.
+  review, so only reviewed code reaches the deploy job. The `mc` checks
+  need not be required (the `rust` job already tests `mc`).
+- **Tags**: `mc-release` moves the `mc-latest` tag on every push to
+  `main`. If a tag ruleset protects tags, exclude `mc-latest` or allow
+  GitHub Actions to update it. The job's `contents: write` is granted
+  explicitly, so the read-only default workflow permission above stays.
 - **The package**: after the first push, open the package settings
   (`ghcr.io/<owner>/<repo>`) and set its visibility (private is assumed
   below) and that the repository has write access.

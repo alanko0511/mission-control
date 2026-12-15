@@ -15,6 +15,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE = "${MC_IMAGE:-ghcr.io/alanko0511/mission-control}:${MC_IMAGE_TAG:-main}"
 BIND = "${BIND_IP:-127.0.0.1}:"
 PIPELINE = "pipeline.yml"
+# The mc client binaries CI builds: target triple -> native runner.
+MC_TARGETS = {
+    "x86_64-unknown-linux-gnu": "ubuntu-24.04",
+    "aarch64-apple-darwin": "macos-15",
+}
+MC_TAG = "mc-latest"
+ON_MAIN = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 DEPLOY_SECRETS = {
     "TS_OAUTH_CLIENT_ID",
     "TS_OAUTH_SECRET",
@@ -276,8 +283,8 @@ def check_pipeline():
 
     jobs = pipeline.get("jobs") or {}
     check(
-        set(jobs) == {"rust", "config", "build", "deploy"},
-        f"{PIPELINE} jobs are rust, config, build, deploy (got {sorted(jobs)})",
+        set(jobs) == {"rust", "config", "build", "deploy", "mc", "mc-release"},
+        f"{PIPELINE} jobs are rust, config, build, deploy, mc, mc-release (got {sorted(jobs)})",
     )
     for name in ("rust", "config", "build"):
         check(
@@ -303,18 +310,42 @@ def check_pipeline():
             "if" not in (jobs.get(name) or {}),
             f"job {name} runs for pull requests and pushes alike (no if:)",
         )
-    check(
-        job.get("if") == "github.event_name == 'push' && github.ref == 'refs/heads/main'",
-        "deploy runs only on push to main (never for pull requests)",
-    )
+    check(job.get("if") == ON_MAIN, "deploy runs only on push to main (never for pull requests)")
+    # The mc client jobs sit beside the image pipeline: nothing in it waits
+    # for them, so they never hold up or block a deploy.
+    for name in ("rust", "config", "build", "deploy"):
+        needs = set(as_list((jobs.get(name) or {}).get("needs")))
+        check(
+            not needs & {"mc", "mc-release"},
+            f"job {name} does not need the mc jobs",
+        )
+    # Only the release job may write to the repository (it publishes the
+    # mc-latest release); every other job reads.
+    for name, other in jobs.items():
+        if name != "mc-release":
+            check(
+                (other.get("permissions") or {}).get("contents", "read") == "read",
+                f"job {name} has contents: read (only mc-release writes)",
+            )
+    for name, other in jobs.items():
+        for step in other.get("steps") or []:
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                check(
+                    (step.get("with") or {}).get("persist-credentials") is False,
+                    f"job {name}: checkout uses persist-credentials: false",
+                )
 
     # CI stage.
+    # The repo is a Cargo workspace (server + crates/mc): check all of it.
     rust_raw = yaml.safe_dump(rust, width=1000)
     for needle, rule in (
-        ("cargo fmt --check", "rust job checks formatting"),
-        ("cargo clippy --all-targets -- -D warnings", "rust job runs clippy -D warnings"),
-        ("cargo build", "rust job builds"),
-        ("cargo test", "rust job runs the tests"),
+        ("cargo fmt --all --check", "rust job checks formatting of the whole workspace"),
+        (
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "rust job runs clippy -D warnings on the whole workspace",
+        ),
+        ("cargo build --workspace --locked", "rust job builds the whole workspace"),
+        ("cargo test --workspace --locked", "rust job runs the whole workspace's tests"),
         ("postgres:17", "rust job tests against Postgres 17"),
         ("Swatinem/rust-cache", "rust job caches cargo"),
     ):
@@ -426,8 +457,98 @@ def check_pipeline():
             ),
             f"{secret} reaches the script through env:",
         )
+    check_mc_jobs(jobs)
     uses_are_pinned(PIPELINE, pipeline)
     no_secrets_in_scripts(PIPELINE, pipeline)
+
+
+def check_mc_jobs(jobs):
+    """mc: release binaries per target, as workflow artifacts on every run.
+    mc-release: on push to main, publish them to the rolling mc-latest
+    prerelease."""
+    mc = jobs.get("mc") or {}
+    check(not mc.get("needs"), "job mc starts first (no needs; builds beside CI)")
+    check("if" not in mc, "job mc runs for pull requests and pushes alike (no if:)")
+    check(mc.get("permissions") == {"contents": "read"}, "job mc: contents: read")
+    include = ((mc.get("strategy") or {}).get("matrix") or {}).get("include") or []
+    got = {str(i.get("target")): str(i.get("os")) for i in include}
+    check(got == MC_TARGETS, f"job mc builds {MC_TARGETS} natively (got {got})")
+    check(mc.get("runs-on") == "${{ matrix.os }}", "job mc runs on the matrix runner")
+    check(
+        (mc.get("strategy") or {}).get("fail-fast") is False,
+        "job mc: one target failing does not cancel the other (fail-fast: false)",
+    )
+    mc_steps = mc.get("steps") or []
+    mc_raw = yaml.safe_dump(mc, width=1000)
+    for needle, rule in (
+        (
+            "cargo build --release --locked -p mc --target ${{ matrix.target }}",
+            "job mc builds the mc release binary for the matrix target",
+        ),
+        ("Swatinem/rust-cache", "job mc caches cargo"),
+        ("mc-${{ matrix.target }}.tar.gz", "job mc packages mc-<target>.tar.gz"),
+        ("shasum -a 256", "job mc writes a .sha256 next to the tarball"),
+    ):
+        check(needle in mc_raw, rule)
+    uploads = [s for s in mc_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    check(len(uploads) == 1, "job mc uploads one workflow artifact per target")
+    inputs = (uploads[0].get("with") or {}) if uploads else {}
+    check(
+        inputs.get("name") == "mc-${{ matrix.target }}",
+        "job mc names its artifact mc-<target>",
+    )
+    check(inputs.get("if-no-files-found") == "error", "job mc fails when there is nothing to upload")
+    check(
+        isinstance(inputs.get("retention-days"), int) and 1 <= inputs["retention-days"] <= 90,
+        "job mc sets the artifact retention-days",
+    )
+    check(
+        all("if" not in s for s in uploads),
+        "job mc uploads artifacts on every run, pull requests included",
+    )
+
+    release = jobs.get("mc-release") or {}
+    check(as_list(release.get("needs")) == ["mc"], "mc-release needs mc")
+    check(release.get("if") == ON_MAIN, "mc-release runs only on push to main")
+    check(
+        release.get("permissions") == {"contents": "write"},
+        "mc-release alone gets contents: write (and nothing else)",
+    )
+    concurrency = release.get("concurrency") or {}
+    check(
+        concurrency.get("group") == "mc-release"
+        and concurrency.get("cancel-in-progress") is False,
+        "mc-release runs one at a time and is never cancelled mid-publish",
+    )
+    release_steps = release.get("steps") or []
+    check(
+        not any(str(s.get("uses", "")).startswith("actions/checkout@") for s in release_steps),
+        "mc-release does not check out the repository (it only publishes artifacts)",
+    )
+    check(
+        any(
+            str(s.get("uses", "")).startswith("actions/download-artifact@")
+            and (s.get("with") or {}).get("pattern") == "mc-*"
+            for s in release_steps
+        ),
+        "mc-release downloads the mc-* artifacts of this run",
+    )
+    publish = [s for s in release_steps if "gh release" in str(s.get("run", ""))]
+    check(len(publish) == 1, "mc-release publishes with the gh CLI in one step")
+    step = publish[0] if publish else {}
+    script = str(step.get("run", ""))
+    check(
+        (step.get("env") or {}).get("GH_TOKEN") == "${{ github.token }}",
+        "mc-release authenticates gh with github.token only",
+    )
+    for needle, rule in (
+        (f"TAG: {MC_TAG}", f"mc-release publishes the {MC_TAG} release"),
+        ("sha256sum -c", "mc-release verifies the checksums before publishing"),
+        ("--prerelease", f"{MC_TAG} is a prerelease"),
+        ("--clobber", f"mc-release replaces the {MC_TAG} assets"),
+        ("$GITHUB_SHA", f"mc-release points {MC_TAG} at the pushed commit"),
+    ):
+        check(needle in script or needle in yaml.safe_dump(step, width=1000), rule)
 
 
 def check_docker():
