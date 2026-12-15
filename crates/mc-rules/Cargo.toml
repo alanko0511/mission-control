@@ -13,3 +13,7 @@ workspace = true
 # std only: the server and the light `mc` client both depend on it, so it
 # must never pull anything in.
 [dependencies]
+
+# Test-only: property tests of the rules (tests/properties.rs).
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

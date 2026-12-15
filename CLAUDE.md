@@ -2,31 +2,21 @@
 
 ## We work test-first
 
-Every behaviour change follows red-green-refactor with the `tdd` skill
-(mattpocock-skills): write one failing test through a public interface,
-watch it go red, make it green with the minimal change, then refactor.
-Work in vertical slices (one test, one implementation). A bug fix starts
-with a test that reproduces it. Code without tests gets tests backfilled
-before new work builds on it; a backfilled test is checked by briefly
-breaking the code and watching it go red. For deployment files the test is
-a rule in `scripts/check_config.py` or a case in `scripts/test-deploy.sh`,
-written before the change.
-CI enforces it: `scripts/check_tests_touched.py` fails production changes
-without a test change; no bypass (CONTRIBUTING.md, "Tests-touched check").
+Behaviour changes go red-green-refactor with the `tdd` skill; a bug fix
+starts with a test that reproduces it, a deployment change with a rule in
+`scripts/check_config.py` or a case in `scripts/test-deploy.sh`. A
+backfilled test is checked by briefly breaking the code and watching it go
+red. `scripts/check_tests_touched.py` fails production changes without a
+test change (no bypass; CONTRIBUTING.md, "Tests-touched check").
 
 ## Public repo: keep it generic
 
-This repo is public. Everything in it (code, comments, docs, tests,
-fixtures, commit messages) describes a generic deployment: "storage host
-/ NAS", "app host", "documents share", "bots", "the operator", with
-placeholder values (`example.com`, `100.x.y.z`, `mc_...` tokens). The
-only personal name is the copyright line in `LICENSE`. Real hostnames,
-IPs, usernames, bot names and secrets live outside the repo; only
-`.env.example` is committed. The one exception is the default image path
-`ghcr.io/alanko0511/mission-control` in `compose.yaml` and the docs;
-workflows use `ghcr.io/${{ github.repository }}`. `scripts/check_hygiene.py`
-enforces this (public patterns plus a private denylist, mandatory in CI); exceptions
-go in `scripts/hygiene-allow.txt` with a reason, see CONTRIBUTING.md.
+Placeholders only (`example.com`, `100.x.y.z`, `mc_...` tokens):
+`scripts/check_hygiene.py` enforces it, exceptions with a reason in
+`scripts/hygiene-allow.txt`.
+Secrets stay out of the repo (only `.env.example` is committed); the token
+patterns (`TOKENS` in `scripts/check_hygiene.py`) catch common shapes, not
+`mc_` tokens.
 
 ## Checks
 
@@ -37,18 +27,11 @@ scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh, lint poli
 ```
 
 Integration tests use `#[sqlx::test]` (a throwaway database per test),
-`MemoryIndex` instead of Meilisearch and fake extractors from
-`crates/test-support` (a dev-only workspace crate shared by `tests/` and
-`crates/mc/tests/`; its helpers return `anyhow::Result`, tests use `?`).
-Real-Meilisearch tests are `#[ignore]`d.
+`MemoryIndex` instead of Meilisearch and the fake extractors in
+`crates/test-support`. Real-Meilisearch tests are `#[ignore]`d.
 
-Lints live in `[workspace.lints]` (root `Cargo.toml`), inherited by every
-package: unwrap/expect/panic/todo are denied outside tests (`clippy.toml`
-allows them in test functions only), `unsafe_code` is forbidden, and
-there are no `#[allow]`/`#[expect]` attributes: fix the code instead
-(return an error, make the invariant a type). `scripts/check_config.py`
-fails on a suppression attribute or a package without
-`[lints] workspace = true`.
+Lints: `[workspace.lints]` in the root `Cargo.toml`, enforced by clippy
+and `scripts/check_config.py` (no suppression attributes: fix the code).
 
 ## Conventions
 
@@ -70,14 +53,12 @@ fails on a suppression attribute or a package without
   Contract in `docs/api.md`.
 - The rules for new documents and records (amount format and limits,
   currencies, required amounts, record kinds, description limits, the
-  rule codes) live once in `crates/mc-rules` (std only, no
-  dependencies), used by `src/validation.rs` and by `mc` before it sends
-  anything: change a rule there, never copy it.
-- `crates/mc` is the `mc` client, a light workspace member (clap, ureq
-  with rustls/ring, no server deps outside dev-dependencies). Its tests
-  in `crates/mc/tests/` run the binary against the real router in-process;
-  `--help` is the agent-facing documentation, pinned by `tests/help.rs`,
-  so change help and its test together.
+  rule codes) live once in `crates/mc-rules` (std only), used by
+  `src/validation.rs` and by `mc` before it sends anything: change a rule
+  there, never copy it.
+- `crates/mc` is the `mc` client; its tests in `crates/mc/tests/` run the
+  binary against the real router in-process. `--help` is the agent-facing
+  documentation (pinned by `tests/help.rs`).
 - Queries are runtime-checked (`sqlx::query*`, no `query!` macros) so the
   build needs no database. Migrations in `migrations/` are append-only.
 - Extraction stays local: anydoc's hosted OCR is never enabled.
@@ -91,18 +72,6 @@ fails on a suppression attribute or a package without
 
 ## Deployment files
 
-`Dockerfile`, `compose.yaml` (production, run with `-f compose.yaml`),
-`compose.override.yaml` (local dev only), `.github/workflows/pipeline.yml`
-(the only workflow: jobs `rust`, `config` → `build` → `deploy`; pull
-requests stop at a dry-run build, only pushes to `main` push and deploy;
-beside them `mc` → `mc-release` build the client and, on `main`, publish
-the `mc-latest` prerelease, and `e2e` runs `scripts/e2e.sh` against
-`compose.ci.yaml` and posts hygiene-checked evidence; nothing needs it),
-`deploy/deploy.sh` (example host command). Their contract (who may deploy,
-what CI may run on the host, ports, secrets, permissions) is in
-`docs/deployment.md` and enforced by `scripts/check_config.py`: change the
-check together with the contract. Keep ports on `${BIND_IP:-127.0.0.1}`,
-secrets as `${VAR:?...}`, `packages: write` on the build job only,
-`contents: write` on `mc-release` only, nothing in build/deploy needing
-the `mc` jobs, and
-host-side actions inside the forced `deploy` command.
+`Dockerfile`, `compose*.yaml`, `.github/workflows/pipeline.yml` and
+`deploy/deploy.sh`: their contract is in `docs/deployment.md`, enforced by
+`scripts/check_config.py`; change the check together with the contract.
