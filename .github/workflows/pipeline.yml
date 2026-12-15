@@ -87,7 +87,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          # The repo hygiene check reads the commit messages of the range.
+          # The repo hygiene check reads the commit messages of the range;
+          # the tests-touched check diffs it from its merge base.
           fetch-depth: 0
       - name: Install actionlint
         run: |

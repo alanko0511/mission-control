@@ -1,5 +1,6 @@
-"""Policy checks for the deployment files (compose, workflows, Dockerfile)
-and the Rust lint policy (workspace lint table, no suppression attributes).
+"""Policy checks for the deployment files (compose, workflows, Dockerfile),
+the Rust lint policy (workspace lint table, no suppression attributes) and
+the wiring of the tests-touched check into scripts/check-config.sh.
 
 Run through scripts/check-config.sh. Each check states a rule from
 docs/deployment.md (the lint rule: CONTRIBUTING.md); a failure prints the
@@ -632,6 +633,18 @@ def check_hygiene_inputs(config):
 
 
 HYGIENE_RUNS = ("check_hygiene.py", "check-config.sh")
+# The tests-touched check (CONTRIBUTING.md) runs in the config job through
+# scripts/check-config.sh, over the range the hygiene inputs pass; each
+# command on a line of its own, nothing that would ignore its status.
+TESTS_TOUCHED_COMMANDS = ("scripts/test-tests-touched.sh", "python3 scripts/check_tests_touched.py")
+
+
+def check_tests_touched_wiring():
+    lines = {line.strip() for line in text("scripts/check-config.sh").splitlines()}
+    check(
+        all(command in lines for command in TESTS_TOUCHED_COMMANDS),
+        "scripts/check-config.sh runs " + " and ".join(TESTS_TOUCHED_COMMANDS),
+    )
 
 
 def check_hygiene_denylist_everywhere(jobs):
@@ -1010,6 +1023,7 @@ def main():
     check_env_example()
     check_rust_lints()
     check_light_client()
+    check_tests_touched_wiring()
     for rule in failures:
         print(f"FAIL: {rule}")
     if failures:

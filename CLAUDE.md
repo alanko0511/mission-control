@@ -11,6 +11,8 @@ before new work builds on it; a backfilled test is checked by briefly
 breaking the code and watching it go red. For deployment files the test is
 a rule in `scripts/check_config.py` or a case in `scripts/test-deploy.sh`,
 written before the change.
+CI enforces it: `scripts/check_tests_touched.py` fails production changes
+without a test change; no bypass (CONTRIBUTING.md, "Tests-touched check").
 
 ## Public repo: keep it generic
 
