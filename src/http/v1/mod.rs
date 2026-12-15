@@ -10,13 +10,14 @@ mod extract;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::AppState;
 use super::original::{self, Disposition, OriginalError};
 use super::upload_form::{self, Fields, UploadForm};
+use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::operations::{self, BotUpload, DocumentView, SearchParams, SearchView};
 use error::V1Error;
@@ -32,6 +33,7 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         )
         .route("/documents/{id}", get(get_document))
         .route("/documents/{id}/file", get(download))
+        .route("/documents/{id}/description", put(set_description))
         .fallback(not_found)
 }
 
@@ -157,4 +159,32 @@ async fn upload(
             document: uploaded.document,
         }),
     ))
+}
+
+/// Body of `PUT /api/v1/documents/{id}/description`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DescriptionBody {
+    // `Option` so a missing value gets the same message as a blank one.
+    description: Option<String>,
+}
+
+/// `PUT /api/v1/documents/{id}/description`, JSON `{"description": "..."}`:
+/// replace the description, re-index, and return the document as
+/// `GET /api/v1/documents/{id}` does.
+async fn set_description(
+    State(state): State<AppState>,
+    _: Write,
+    Path(id): Path<i64>,
+    extract::Json(body): extract::Json<DescriptionBody>,
+) -> Result<Json<DocumentView>, V1Error> {
+    let description = Description::required(body.description.as_deref())
+        .map_err(|e| V1Error::invalid(e.to_string()))?;
+    if !documents::set_description(&state.db, state.search.as_ref(), id, &description).await? {
+        return Err(V1Error::document_not_found(id));
+    }
+    operations::get_document(&state, id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| V1Error::document_not_found(id))
 }

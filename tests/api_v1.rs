@@ -116,6 +116,21 @@ impl Api {
         self.send(request).await
     }
 
+    /// Send a JSON body with `method`.
+    async fn send_json(
+        &self,
+        method: &str,
+        token: Option<&str>,
+        path: &str,
+        body: &Value,
+    ) -> Reply {
+        let request = Self::authorized(Request::builder().method(method).uri(path), token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send(request).await
+    }
+
     async fn get(&self, token: Option<&str>, path: &str) -> Reply {
         let mut request = Request::get(path);
         if let Some(token) = token {
@@ -591,4 +606,91 @@ async fn upload_of_a_file_over_the_limit_is_payload_too_large(db: PgPool) {
     let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(reply.error_code(), "payload_too_large");
+}
+
+#[sqlx::test]
+async fn put_description_replaces_it_and_returns_the_document(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.writer().await;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+
+    let reply = api
+        .send_json(
+            "PUT",
+            Some(&token),
+            &format!("/api/v1/documents/{id}/description"),
+            &json!({"description": "  Corrected: April power bill  "}),
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let body = reply.json();
+    assert_eq!(body["id"], id);
+    assert_eq!(body["description"], "Corrected: April power bill");
+    assert_eq!(body["title"], "March power bill");
+    assert_eq!(
+        body["url"],
+        format!("https://records.example.com/documents/{id}")
+    );
+    let found = api
+        .get(Some(&api.reader().await), "/api/v1/search?query=corrected")
+        .await
+        .json();
+    assert_eq!(found["documents"][0]["id"], id, "re-indexed: {found}");
+}
+
+#[sqlx::test]
+async fn put_description_errors(db: PgPool) {
+    let api = Api::new(db);
+    let writer = api.writer().await;
+    let reader = api.reader().await;
+    let id = api.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+    let path = format!("/api/v1/documents/{id}/description");
+    let valid = json!({"description": "New summary"});
+
+    for token in [None, Some("mc_not_a_real_token")] {
+        let reply = api.send_json("PUT", token, &path, &valid).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error_code(), "unauthorized");
+    }
+    let reply = api.send_json("PUT", Some(&reader), &path, &valid).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.error_code(), "forbidden");
+
+    let reply = api
+        .send_json(
+            "PUT",
+            Some(&writer),
+            "/api/v1/documents/999999/description",
+            &valid,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.error_code(), "not_found");
+
+    for body in [
+        json!({}),
+        json!({"description": "   "}),
+        json!({"description": "x".repeat(2001)}),
+        json!({"description": 7}),
+        json!({"description": "ok", "title": "not editable here"}),
+    ] {
+        let reply = api.send_json("PUT", Some(&writer), &path, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(reply.error_code(), "invalid_request", "{body}");
+    }
+
+    let not_json = Request::put(&path)
+        .header(header::AUTHORIZATION, format!("Bearer {writer}"))
+        .body(Body::from("description=x"))
+        .unwrap();
+    let reply = api.send(not_json).await;
+    assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(reply.error_code(), "invalid_request");
+
+    let stored = api
+        .get(Some(&reader), &format!("/api/v1/documents/{id}"))
+        .await
+        .json();
+    assert_eq!(stored["description"], DESCRIPTION, "unchanged");
 }

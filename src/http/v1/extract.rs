@@ -1,6 +1,8 @@
 //! Extractors for `/api/v1` whose rejections use the v1 error shape.
 
-use axum::extract::{FromRequestParts, rejection::PathRejection, rejection::QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
 use serde::de::DeserializeOwned;
 
@@ -66,5 +68,33 @@ where
             .await
             .map(|axum::extract::Query(value)| Query(value))
             .map_err(|e: QueryRejection| V1Error::InvalidRequest(e.status(), e.body_text()))
+    }
+}
+
+/// A JSON body. Malformed JSON or a value of the wrong shape (including
+/// unknown fields) is a 400 `invalid_request`; other rejections keep
+/// their status (e.g. 415 without a JSON content type).
+pub struct Json<T>(pub T);
+
+impl<T, S> FromRequest<S> for Json<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = V1Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, V1Error> {
+        axum::Json::<T>::from_request(request, state)
+            .await
+            .map(|axum::Json(value)| Json(value))
+            .map_err(|rejection| match rejection {
+                JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+                    V1Error::InvalidRequest(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid JSON body: {}", rejection.body_text()),
+                    )
+                }
+                other => V1Error::InvalidRequest(other.status(), other.body_text()),
+            })
     }
 }
