@@ -966,9 +966,18 @@ def check_light_client():
         "crates/mc [dependencies] name no workspace crate but mc-rules (mc stays light)"
         + (f": {', '.join(local)}" if local else ""),
     )
+    target_dependencies = [
+        spec.get(table)
+        for spec in rules.get("target", {}).values()
+        for table in ("dependencies", "build-dependencies")
+    ]
     check(
-        not rules.get("dependencies") and not rules.get("build-dependencies"),
-        "crates/mc-rules has no dependencies (std only; mc and the server share it)",
+        not rules.get("dependencies")
+        and not rules.get("build-dependencies")
+        and not any(target_dependencies),
+        "crates/mc-rules has no runtime dependencies: nothing in [dependencies], "
+        "[build-dependencies] or [target.*.dependencies] (std only; mc and the server "
+        "share it; [dev-dependencies] are fine)",
     )
 
 

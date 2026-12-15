@@ -375,12 +375,40 @@ mission-control = { path = "../.." }
   expect_rule_fails "crates/mc [dependencies] name no workspace crate but mc-rules (mc stays light)"
 }
 
+MC_RULES_RULE="crates/mc-rules has no runtime dependencies: nothing in [dependencies], [build-dependencies] or [target.*.dependencies] (std only; mc and the server share it; [dev-dependencies] are fine)"
+
 mc_rules_with_a_dependency_fails() {
   edit crates/mc-rules/Cargo.toml '[dependencies]
 ' '[dependencies]
 serde = "1"
 '
-  expect_rule_fails "crates/mc-rules has no dependencies (std only; mc and the server share it)"
+  expect_rule_fails "$MC_RULES_RULE"
+}
+
+mc_rules_with_a_target_dependency_fails() {
+  printf '\n[target.%s.dependencies]\nlibc = "0.2"\n' "'cfg(unix)'" >>"$TREE/crates/mc-rules/Cargo.toml"
+  expect_rule_fails "$MC_RULES_RULE"
+}
+
+mc_rules_with_a_dev_dependency_passes() {
+  cat >"$TREE/crates/mc-rules/Cargo.toml" <<'EOF'
+[package]
+name = "mc-rules"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+serde = "1"
+EOF
+  local status=0
+  run || status=$?
+  expect_status 0 "$status"
 }
 
 dockerignore_excluding_a_member_fails() {
@@ -436,6 +464,8 @@ for t in \
   new_member_without_workspace_lints_fails \
   mc_depending_on_the_server_fails \
   mc_rules_with_a_dependency_fails \
+  mc_rules_with_a_target_dependency_fails \
+  mc_rules_with_a_dev_dependency_passes \
   dockerignore_excluding_a_member_fails \
   ci_compose_port_off_loopback_fails \
   ci_compose_real_looking_secret_fails \

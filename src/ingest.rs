@@ -495,8 +495,9 @@ pub fn clean_filename(raw: &str) -> String {
 
 /// Trim text fields (blank becomes unset), dedupe tags, check the format
 /// of amounts and currencies. These checks apply to duplicates too, as
-/// they did before the required-field rules existed.
-fn normalize(metadata: Metadata) -> Result<Metadata, Rejection> {
+/// they did before the required-field rules existed. Public so the `mc`
+/// tests can hold mc's local checks to the server's, in-process.
+pub fn normalize(metadata: Metadata) -> Result<Metadata, Rejection> {
     let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let mut tags: Vec<String> = Vec::new();
     for tag in metadata.tags {
