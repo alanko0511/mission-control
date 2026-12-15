@@ -27,7 +27,8 @@ pub struct UploadResponse {
 }
 
 /// `POST /api/documents`, multipart form:
-/// `file` and `description` (required) plus optional text fields `title`, `correspondent`,
+/// `file` (required) and `description` (required for a new document) plus
+/// optional text fields `title`, `correspondent`,
 /// `doc_type`, `doc_date` (YYYY-MM-DD), `owner`, `amounts` (JSON array of
 /// `{"label", "amount", "currency"}`), `tags` (repeatable, or
 /// comma-separated) and `source_bot` (defaults to the token's bot name).

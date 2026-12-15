@@ -5,10 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::description::Description;
+use crate::description::{Description, DescriptionError};
 use crate::documents::{self, Document, DocumentSummary};
 use crate::http::AppState;
-use crate::ingest::{IngestError, Ingested, Metadata, Upload};
+use crate::ingest::{IngestError, Ingested, Metadata, Origin, Upload};
 use crate::listing::{ListError, Page, check_limit};
 use crate::records::{self, NewRecord, Record, RecordsError, Upserted};
 use crate::search::{DocumentHit, SearchError, SearchRequest, Target};
@@ -139,7 +139,8 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
 pub struct BotUpload {
     pub filename: String,
     pub bytes: Vec<u8>,
-    pub description: Description,
+    /// The description, or why there is none (missing or blank).
+    pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
     /// The document's source; blank or `None` means the bot's name.
     pub source: Option<String>,
@@ -170,8 +171,9 @@ pub async fn upload_document(
         .ingest(Upload {
             filename: upload.filename,
             bytes: upload.bytes,
-            description: Some(upload.description),
+            description: upload.description,
             metadata: upload.metadata,
+            origin: Origin::Client,
             source,
             extra,
         })

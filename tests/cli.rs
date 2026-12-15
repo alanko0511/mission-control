@@ -148,10 +148,11 @@ async fn ingest_one(db: &PgPool) -> anyhow::Result<(test_support::Harness, i64)>
         .ingest(mission_control::ingest::Upload {
             filename: "bill.pdf".into(),
             bytes: b"%PDF-1.4 bill".to_vec(),
-            description: Some(mission_control::description::Description::parse(
+            description: Ok(mission_control::description::Description::parse(
                 "A test document.",
             )?),
             metadata: Default::default(),
+            origin: mission_control::ingest::Origin::Client,
             source: "test-bot".into(),
             extra: serde_json::Map::new(),
         })
@@ -217,10 +218,11 @@ async fn reextract_runs_the_real_extractor_and_reports(db: PgPool) -> anyhow::Re
         .ingest(mission_control::ingest::Upload {
             filename: "bill.eml".into(),
             bytes: eml.as_bytes().to_vec(),
-            description: Some(mission_control::description::Description::parse(
+            description: Ok(mission_control::description::Description::parse(
                 "A test document.",
             )?),
             metadata: Default::default(),
+            origin: mission_control::ingest::Origin::Client,
             source: "test-bot".into(),
             extra: serde_json::Map::new(),
         })

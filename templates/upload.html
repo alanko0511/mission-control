@@ -12,6 +12,8 @@
   <label>Type <input name="doc_type" list="doc-types"></label>
   <label>Date <input type="date" name="doc_date"></label>
   <label>Owner <input name="owner" list="owners"></label>
+  <label>Amounts <input name="amounts"
+    placeholder='JSON, e.g. [{"label": "total", "amount": "42.50", "currency": "CAD"}]'></label>
   <label>Tags <input name="tags" placeholder="comma-separated"></label>
   <datalist id="doc-types">{% for v in facets.doc_types %}<option value="{{ v }}">{% endfor %}</datalist>
   <datalist id="correspondents">{% for v in facets.correspondents %}<option value="{{ v }}">{% endfor %}</datalist>

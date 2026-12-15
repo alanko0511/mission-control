@@ -431,6 +431,22 @@ async fn records_add_errors(db: PgPool) -> anyhow::Result<()> {
     out.assert_code(7);
     assert!(out.stderr.contains("records[0]"), "{}", out.stderr);
 
+    let out = server
+        .mc(&token)
+        .stdin(
+            r#"{"records": [{"kind": "balance", "external_id": "b", "occurred_on": "2026-03-01"}]}"#,
+        )
+        .run(["records", "add"])
+        .await?;
+    out.assert_code(7);
+    assert!(
+        out.stderr.contains(
+            r#"HTTP 400 amounts_required: records[0]: amount is required for kind "balance""#
+        ),
+        "{}",
+        out.stderr
+    );
+
     server
         .mc(&reader)
         .stdin(batch().to_string())

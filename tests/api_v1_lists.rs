@@ -183,29 +183,30 @@ async fn records_sort_and_page(db: PgPool) -> anyhow::Result<()> {
     let api = Api::new(db)?;
     let token = api.reader().await?;
     some_records(&api).await?;
+    // `usage` is the one kind that may have no amount.
     api.add_records(json!([{
-        "kind": "bill", "external_id": "bill-none", "occurred_on": "2026-01-01"
+        "kind": "usage", "external_id": "usage-none", "occurred_on": "2026-01-01"
     }]))
     .await?;
 
     for (query, expected) in [
         (
             "sort=date_desc",
-            vec!["bill-mar", "tx-shop", "bal-feb", "tx-cafe", "bill-none"],
+            vec!["bill-mar", "tx-shop", "bal-feb", "tx-cafe", "usage-none"],
         ),
         (
             "sort=date_asc",
-            vec!["bill-none", "tx-cafe", "bal-feb", "tx-shop", "bill-mar"],
+            vec!["usage-none", "tx-cafe", "bal-feb", "tx-shop", "bill-mar"],
         ),
         (
             "sort=amount_desc",
-            vec!["bal-feb", "bill-mar", "tx-cafe", "tx-shop", "bill-none"],
+            vec!["bal-feb", "bill-mar", "tx-cafe", "tx-shop", "usage-none"],
         ),
         (
             "sort=amount_asc",
-            vec!["tx-shop", "tx-cafe", "bill-mar", "bal-feb", "bill-none"],
+            vec!["tx-shop", "tx-cafe", "bill-mar", "bal-feb", "usage-none"],
         ),
-        ("sort=date_asc&limit=2", vec!["bill-none", "tx-cafe"]),
+        ("sort=date_asc&limit=2", vec!["usage-none", "tx-cafe"]),
         ("sort=date_asc&limit=2&offset=2", vec!["bal-feb", "tx-shop"]),
         ("sort=date_asc&limit=2&offset=4", vec!["bill-mar"]),
         ("offset=9", vec![]),
@@ -401,17 +402,20 @@ async fn some_documents(api: &Api) -> anyhow::Result<Vec<i64>> {
         (
             "jan-bill.pdf",
             json!({"title": "January power", "doc_type": "bill", "doc_date": "2026-01-31",
-                   "correspondent": "Example Utility", "tags": ["power"]}),
+                   "correspondent": "Example Utility", "tags": ["power"],
+                   "amounts": [{"label": "due", "amount": "58.40", "currency": "CAD"}]}),
         ),
         (
             "feb-bill.pdf",
             json!({"title": "February power", "doc_type": "bill", "doc_date": "2026-02-28",
-                   "correspondent": "Example Utility", "tags": ["power", "home"]}),
+                   "correspondent": "Example Utility", "tags": ["power", "home"],
+                   "amounts": [{"label": "due", "amount": "61.20", "currency": "CAD"}]}),
         ),
         (
             "statement.pdf",
             json!({"doc_type": "statement", "doc_date": "2026-02-15",
-                   "correspondent": "Example Bank", "tags": ["home"]}),
+                   "correspondent": "Example Bank", "tags": ["home"],
+                   "amounts": [{"label": "balance", "amount": "1200.00", "currency": "CAD"}]}),
         ),
         ("note.txt", json!({"doc_type": "note"})),
     ] {
@@ -887,11 +891,19 @@ async fn balances_are_the_latest_balance_per_account_as_of_a_date(
         balance("chq-jan", "2026-01-31", Some("1000"), Some("Chequing")),
         balance("chq-feb", "2026-02-28", Some("1520.75"), Some("Chequing")),
         balance("chq-mar", "2026-03-31", Some("900.10"), Some("Chequing")),
-        balance("chq-unknown", "2026-04-30", None, Some("Chequing")),
         balance("sav-feb", "2026-02-15", Some("-250.5"), Some("Savings")),
         balance("loose", "2026-02-01", Some("42"), None),
         spend("tx", "2026-03-01", "-5.00", "CAD", "Example Cafe"),
     ]))
+    .await?;
+    // A balance without an amount, stored before balances needed one:
+    // reports skip it.
+    sqlx::query(
+        "INSERT INTO records (kind, source, external_id, occurred_on, account_id)
+         SELECT 'balance', 'test-bot', 'chq-unknown', '2026-04-30', account_id
+         FROM records WHERE external_id = 'chq-jan'",
+    )
+    .execute(&api.db)
     .await?;
 
     let reply = api

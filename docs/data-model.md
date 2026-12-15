@@ -45,9 +45,9 @@ One row per distinct original file.
 | `sha256` | lowercase hex SHA-256 of the original bytes. **UNIQUE**: uploading the same bytes twice returns the existing document. |
 | `file_ref` | path of the original **relative to `ORIGINALS_DIR`** (unique, never absolute), so the store can be remounted elsewhere. New files are stored as `<aa>/<sha256>` (content only, no extension, so the same bytes under another name never make a second file); older refs with an extension stay valid. |
 | `mime`, `original_filename`, `size_bytes` | as uploaded / detected (`message/rfc822` for emails). `reextract` re-detects `mime` and re-runs extraction. |
-| `description` | short plain-text summary of what the file is about, written by the uploader. Required by every upload API (HTTP, `/api/v1`, web UI) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with `PUT /api/v1/documents/{id}/description` (`mc describe`) or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
+| `description` | short plain-text summary of what the file is about, written by the uploader. Required for a new document by every upload API (HTTP, `/api/v1`, web UI; re-uploads of stored bytes are exempt) but **nullable** in the table: documents stored before it existed and inbox drops have none (no backfill, no placeholder). A `CHECK` keeps a non-NULL value non-blank and at most 2000 characters; the API trims it first (`src/description.rs`, `MAX_DESCRIPTION_CHARS`). Set or replaced with `PUT /api/v1/documents/{id}/description` (`mc describe`) or `PATCH /api/documents/{id}`. Migration `20261214000001_documents_description.sql`. |
 | `title`, `correspondent`, `doc_type`, `doc_date`, `owner_id` | metadata supplied by the uploader (bot or UI). |
-| `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. |
+| `amounts` | jsonb array of `{"label", "amount", "currency"}` objects. Uploads check them (`src/validation.rs`): decimal strings with at most 4 decimal places and 15 digits before the point, a 3-letter currency; a new `bill`, `invoice` or `receipt` needs at least one, a new `statement` its closing balance, an amount labelled `balance` (also `closing balance` or `closing`). Inbox drops and older documents may have none. |
 | `tags` | `text[]` with a GIN index. |
 | `markdown` | extracted text (NULL until extraction succeeds). |
 | `extraction_method` | `anydoc`, `ocr`, `email` (email messages, see [extraction.md](extraction.md#email-messages-eml)) or `none`. |
@@ -73,7 +73,7 @@ Structured facts: `kind ∈ {transaction, balance, bill, usage, order, tax_room}
 | `source`, `external_id` | **UNIQUE together**. Producers (bots/importers) choose a stable `external_id` within their `source`, which makes `add_records` an idempotent upsert (`ON CONFLICT (source, external_id) DO UPDATE`). The same `external_id` under a different `source` is a different record. |
 | `occurred_on` | the date the fact applies to (transaction date, statement date, usage period end, ...). |
 | `period_start`, `period_end` | optional period the record covers (billing or usage period). A `CHECK` keeps `period_start <= period_end`; either may be NULL. |
-| `amount`, `currency` | optional; a `CHECK` requires `currency` whenever `amount` is set. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). **Sign convention:** amounts are signed from the account holder's point of view, negative = money out (a purchase is `-4.50`, a salary deposit `2500.00`); balances are the balance as stated. The `spending_by_counterparty` preset relies on this. |
+| `amount`, `currency` | nullable; a `CHECK` requires `currency` whenever `amount` is set. The API requires both for every kind except `usage`, and an amount that fits `numeric(19, 4)` exactly (at most 4 decimal places, 15 digits before the point); older rows may lack them. Usage records may carry only `data` (e.g. `{"kwh": "312.5"}`). **Sign convention:** amounts are signed from the account holder's point of view, negative = money out (a purchase is `-4.50`, a salary deposit `2500.00`); balances are the balance as stated. The `spending_by_counterparty` preset relies on this. |
 | `account_id`, `document_id` | optional links (`ON DELETE SET NULL`). `add_records` takes the account as `{institution, name}` and creates it on first use; an unknown `document_id` rejects the batch. `delete-document` refuses to delete a document records still link to, unless `--force`, which unlinks them. |
 | `counterparty`, `description` | merchant/payee and free text, both searchable. |
 | `data` | jsonb object with kind-specific fields. |
@@ -98,7 +98,8 @@ existing document) or `failed` with the error (storage or database
 failures). A failed *extraction* still counts as a succeeded job: the
 document exists, and its `extraction_status` says what went wrong.
 `queued` is reserved for a future background queue. Requests rejected
-during validation (empty file, bad amounts) create no job. When the
+during validation (empty file, bad amounts, a new document without its
+description or required amounts) create no job. When the
 operator deletes a document (`delete-document`), its jobs stay as history
 with `document_id` NULL.
 

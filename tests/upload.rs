@@ -5,8 +5,9 @@ use anyhow::Context;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
+use mission_control::description::DescriptionError;
 use mission_control::http::router;
-use mission_control::ingest::{Metadata, Upload};
+use mission_control::ingest::{Metadata, Origin, Upload};
 use mission_control::search::{MemoryIndex, SearchIndex, SearchRequest};
 use mission_control::tokens::{self, Scope};
 use serde_json::Value;
@@ -463,8 +464,9 @@ async fn a_document_without_a_description_returns_null(db: PgPool) -> anyhow::Re
         .ingest(Upload {
             filename: "scan.pdf".into(),
             bytes: b"%PDF-1.4 scan".to_vec(),
-            description: None,
+            description: Err(DescriptionError::Missing),
             metadata: Metadata::default(),
+            origin: Origin::Inbox,
             source: "inbox".into(),
             extra: serde_json::Map::new(),
         })
@@ -502,11 +504,20 @@ async fn a_duplicate_upload_keeps_the_existing_description(db: PgPool) -> anyhow
     assert_eq!(again.json()?["duplicate"], true);
     assert_eq!(again.json()?["document"]["description"], "First summary.");
 
-    // Validation applies to duplicates too.
+    // A duplicate needs no description: a blank one returns the existing
+    // document unchanged. A malformed one is still refused.
     let blank = api
         .upload(Some(&token), multipart(&[("description", " ")], file))
         .await?;
-    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+    assert_eq!(blank.status, StatusCode::OK);
+    assert_eq!(blank.json()?["document"]["description"], "First summary.");
+    let too_long = api
+        .upload(
+            Some(&token),
+            multipart(&[("description", &"a".repeat(2001))], file),
+        )
+        .await?;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -521,8 +532,9 @@ async fn a_duplicate_upload_fills_a_missing_description(db: PgPool) -> anyhow::R
         .ingest(Upload {
             filename: "scan.pdf".into(),
             bytes: bytes.to_vec(),
-            description: None,
+            description: Err(DescriptionError::Missing),
             metadata: Metadata::default(),
+            origin: Origin::Inbox,
             source: "inbox".into(),
             extra: serde_json::Map::new(),
         })
@@ -716,5 +728,27 @@ async fn an_email_upload_is_stored_as_an_email_with_its_description(
         Some("March utility bill sent by email.")
     );
     assert!(indexed[0].markdown.as_deref().unwrap().contains("61.20"));
+    Ok(())
+}
+
+/// The older endpoint enforces the same rules, in its own error shape.
+#[sqlx::test]
+async fn upload_requires_amounts_for_bills(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db)?;
+    let token = api.token("bot", &[Scope::Write]).await?;
+    let reply = api
+        .upload(
+            Some(&token),
+            multipart(
+                &[("description", DESCRIPTION), ("doc_type", "invoice")],
+                Some(("a.pdf", b"%PDF-1.4 invoice")),
+            ),
+        )
+        .await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.json()?["error"],
+        r#"doc_type "invoice" needs at least one amount, e.g. amounts [{"label": "total", "amount": "42.50", "currency": "CAD"}]"#
+    );
     Ok(())
 }

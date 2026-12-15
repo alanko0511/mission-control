@@ -320,6 +320,42 @@ main() {
   section "refusals"
   assert_exit "upload without --description is a usage error" 2 mc upload "$BILL"
   assert_contains "upload without --description: says what is missing" "--description" "$ERR"
+
+  # Server-side rules: mc has no copy of the amount rules, the server
+  # refuses with a typed code and mc exits 7 relaying it. Fresh bytes each
+  # time, so no request can hit the duplicate exemption.
+  local unstored=$WORK/unstored-bill.eml
+  sed 's/Amount due: 61.20/Amount due: 72.80/' "$BILL" >"$unstored"
+  assert_exit "bill without an amount is refused (invalid request)" 7 mc upload "$unstored" \
+    --description "A bill sent without its amount." --doc-type bill
+  assert_contains "bill without an amount: amounts_required" "HTTP 400 amounts_required" "$ERR"
+  assert_exit "statement without a closing balance is refused" 7 mc upload "$unstored" \
+    --description "A statement sent without its closing balance." --doc-type statement \
+    --amount 12.00:CAD:fees
+  assert_contains "statement without a closing balance: amounts_required" \
+    "HTTP 400 amounts_required" "$ERR"
+  assert_contains "statement without a closing balance: says what is needed" "closing balance" "$ERR"
+  assert_exit "amount with 5 decimal places is refused" 7 mc upload "$unstored" \
+    --description "A receipt with a too precise amount." --doc-type receipt --amount 1.00001:CAD:total
+  assert_contains "too precise amount: invalid_amount" "HTTP 400 invalid_amount" "$ERR"
+  assert_exit "record without an amount is refused" 7 mc records add - \
+    < <(jq -n '{records: [{kind: "balance", external_id: "e2e-bad-1", occurred_on: "2026-04-30"}]}')
+  assert_contains "record without an amount: amounts_required" "HTTP 400 amounts_required" "$ERR"
+  # mc refuses "12,50" itself, so send it with curl.
+  api_upload "$unstored" -F "description=A bill with a comma decimal." -F doc_type=bill \
+    -F 'amounts=[{"label": "due", "amount": "12,50", "currency": "CAD"}]'
+  assert_eq "amount 12,50 over the API: HTTP 400" "400" "$HTTP_STATUS"
+  assert_eq "amount 12,50 over the API: invalid_amount" "invalid_amount" "$(field .error.code)"
+  api_upload "$unstored" -F doc_type=bill
+  assert_eq "no description over the API: HTTP 400" "400" "$HTTP_STATUS"
+  assert_eq "no description over the API: description_required" "description_required" \
+    "$(field .error.code)"
+  # Exemption: the stored bill again, with no description and no amounts,
+  # returns the existing document.
+  api_upload "$BILL"
+  assert_eq "duplicate without a description: HTTP 200" "200" "$HTTP_STATUS"
+  assert_eq "duplicate without a description: duplicate" "true" "$(field .duplicate)"
+  assert_eq "duplicate without a description: the existing id" "$bill_id" "$(field .id)"
   as_reader
   assert_exit "read-only token cannot upload (auth error)" 5 mc upload "$STATEMENT" \
     --description "Should be refused: the token has no write scope."
@@ -336,6 +372,22 @@ main() {
   assert_contains "/?q=zephyrgrid shows the bill" "example-utilities-2026-03.eml" "$PAGE"
   page "document page" "/documents/$bill_id" document.html
   assert_contains "/documents/<id> shows the new description" "confirmation Paidkestrel" "$PAGE"
+}
+
+# api_upload FILE CURL_ARGS...: POST FILE to /api/v1/documents with curl
+# (the token goes in a header file, never on the command line); sets OUT
+# (the body) and HTTP_STATUS.
+HTTP_STATUS=''
+api_upload() {
+  local file=$1
+  shift
+  printf 'Authorization: Bearer %s\n' "$TOKEN" >"$WORK/auth-header"
+  echo "\$ curl -X POST $MC_URL/api/v1/documents -F file=@${file//"$WORK"/<work>} $*"
+  HTTP_STATUS=$(curl -sS -o "$WORK/api-body" -w '%{http_code}' -H "@$WORK/auth-header" \
+    -F "file=@$file" "$@" "$MC_URL/api/v1/documents" 2>&1) || true
+  rm -f "$WORK/auth-header"
+  OUT=$(cat "$WORK/api-body" 2>/dev/null || true)
+  printf '%s\n(HTTP %s)\n' "$OUT" "$HTTP_STATUS"
 }
 
 # page NAME PATH FILE: GET a UI page (no auth), assert 200 HTML, keep a copy

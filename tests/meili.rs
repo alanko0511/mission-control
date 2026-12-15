@@ -4,7 +4,7 @@
 
 use meilisearch_sdk::client::Client;
 use mission_control::description::Description;
-use mission_control::ingest::{Metadata, Upload};
+use mission_control::ingest::{Amount, Metadata, Origin, Upload};
 use mission_control::search::{
     self, DocumentEntry, Meili, MemoryIndex, SearchIndex, SearchRequest,
 };
@@ -28,11 +28,18 @@ async fn reindex_into_meilisearch_and_filter(db: PgPool) -> anyhow::Result<()> {
             .ingest(Upload {
                 filename: name.into(),
                 bytes: format!("%PDF-1.4 {name}").into_bytes(),
-                description: Some(Description::parse("A test document.").unwrap()),
+                description: Ok(Description::parse("A test document.").unwrap()),
                 metadata: Metadata {
                     doc_type: Some(doc_type.into()),
+                    // Satisfies both: a bill's amount, a statement's closing balance.
+                    amounts: vec![Amount {
+                        label: Some("balance".into()),
+                        amount: "10.00".into(),
+                        currency: Some("CAD".into()),
+                    }],
                     ..Metadata::default()
                 },
+                origin: Origin::Client,
                 source: "test-bot".into(),
                 extra: serde_json::Map::new(),
             })
@@ -123,10 +130,12 @@ async fn configure_makes_descriptions_searchable_in_an_existing_index(
         .ingest(Upload {
             filename: "scan-0001.pdf".into(),
             bytes: b"%PDF-1.4 scan".to_vec(),
-            description: Some(
-                Description::parse("Quarterly property tax notice from the municipality.").unwrap(),
-            ),
+            description: Ok(Description::parse(
+                "Quarterly property tax notice from the municipality.",
+            )
+            .unwrap()),
             metadata: Metadata::default(),
+            origin: Origin::Client,
             source: "test-bot".into(),
             extra: serde_json::Map::new(),
         })

@@ -240,8 +240,9 @@ async fn set_description(
 /// batch (at most 1000 records, all-or-nothing, idempotent
 /// on `source + external_id`). Returns one `{id, source, external_id,
 /// status}` per record, in order; `status` is inserted, updated or
-/// unchanged. An invalid record is 400 `invalid_request` naming
-/// `records[<index>]`, and nothing is written.
+/// unchanged. An invalid record is a 400 naming `records[<index>]`
+/// (`amounts_required`, `invalid_amount`, `invalid_currency` or
+/// `invalid_request`), and nothing is written.
 async fn add_records(
     State(state): State<AppState>,
     Write(bot): Write,

@@ -52,12 +52,23 @@ change.
 | `not_found` | 404 | unknown document id or unknown `/api/v1` path |
 | `method_not_allowed` | 405 | the path exists, but not with this method |
 | `invalid_request` | 400 (or a more precise 4xx, e.g. 415 for a JSON body without `Content-Type: application/json`) | bad query parameters, path or body; unknown parameters are rejected too, so a typo never silently drops a filter |
+| `description_required` | 400 | a new document uploaded without a description, or with a blank one |
+| `amounts_required` | 400 | a new `bill`, `invoice` or `receipt` without an amount, a new `statement` without its closing balance, or a record of a money kind without `amount` (see [Required amounts](#required-amounts)) |
+| `invalid_amount` | 400 | an amount that is not a decimal number like `-12.50`, or has more than 4 decimal places or more than 15 digits before the point |
+| `invalid_currency` | 400 | a currency that is not a 3-letter ISO 4217 code, or no currency with an amount |
 | `payload_too_large` | 413 | upload over `MAX_UPLOAD_BYTES` |
 | `original_missing` | 410 | the document exists, but its original file is not in the store |
 | `internal` | 500 | anything else; details only go to the server log |
 
 `original_missing` is 410 rather than 404 so that clients can tell "no
 such document" from "the document's file is lost" by status alone.
+
+The four rule codes (`description_required`, `amounts_required`,
+`invalid_amount`, `invalid_currency`) are enforced by the server on
+every upload path (this API, `POST /api/documents`, the web UI form) and
+on `POST /api/v1/records`. There is no override. Two exemptions: files
+dropped in the watched inbox, and re-uploads of bytes already stored
+(see `POST /api/v1/documents`).
 
 ## Conventions
 
@@ -234,10 +245,10 @@ runs during the request.
 | field | |
 |---|---|
 | `file` | required, exactly one |
-| `description` | required: one or two plain sentences on what the document is (trimmed, not blank, at most 2000 characters) |
+| `description` | required for a new document: one or two plain sentences on what the document is (trimmed, not blank, at most 2000 characters) |
 | `title`, `correspondent`, `doc_type`, `owner` | optional text (`owner` is a person's name, created if new) |
 | `doc_date` | optional, `YYYY-MM-DD` |
-| `amounts` | optional JSON array of `{"label": "total", "amount": "42.50", "currency": "CAD"}` |
+| `amounts` | JSON array of `{"label": "total", "amount": "42.50", "currency": "CAD"}`; `amount` is a decimal string with at most 4 decimal places and 15 digits before the point, `currency` a 3-letter code (required). Required for some document types, see [Required amounts](#required-amounts) |
 | `tags` | optional; repeat the field or separate with commas |
 | `source_bot` | optional; stored as the document's `source` (default: the token's bot name, always kept as `extra.uploaded_by`) |
 
@@ -245,12 +256,30 @@ Unknown fields are a 400.
 
 - **201** for a new document, **200** if the same bytes are already
   stored: the existing document is returned unchanged (`"duplicate":
-  true`), except that a missing description is filled in.
+  true`), except that a missing description is filled in. A duplicate
+  is returned even without a description or required amounts: those
+  rules apply to new documents only. The format checks (a malformed
+  amount or currency, a too-long description, a bad field) still apply.
 - Body: `{"id", "duplicate", "job_id", "url", "document": {...}}`, the
   document as in `GET /api/v1/documents/{id}` without `url` and
   `records`.
-- 400 `invalid_request` for a missing file or description or a bad
-  field, 413 `payload_too_large` over `MAX_UPLOAD_BYTES`.
+- 400, checked in this order: `invalid_request` for a missing or empty
+  file, an unknown or malformed field or a too-long description;
+  `invalid_amount` / `invalid_currency` for a malformed amount or
+  currency; then, for a new document only, `description_required`,
+  `invalid_amount` (more than 4 decimal places or 15 digits before the
+  point) and `amounts_required`. 413 `payload_too_large` over
+  `MAX_UPLOAD_BYTES`.
+
+Rejections look like this:
+
+```json
+{"error": {"code": "description_required", "message": "description is required: a short plain-text summary of the file"}}
+{"error": {"code": "amounts_required", "message": "doc_type \"bill\" needs at least one amount, e.g. amounts [{\"label\": \"total\", \"amount\": \"42.50\", \"currency\": \"CAD\"}]"}}
+{"error": {"code": "amounts_required", "message": "doc_type \"statement\" needs its closing balance: an amount labelled \"balance\", \"closing balance\" or \"closing\", e.g. amounts [{\"label\": \"balance\", \"amount\": \"1234.56\", \"currency\": \"CAD\"}]"}}
+{"error": {"code": "invalid_amount", "message": "amount \"12.34567\" has more than 4 decimal places"}}
+{"error": {"code": "invalid_currency", "message": "currency is required when amount is set"}}
+```
 
 ```sh
 curl -sS -H "Authorization: Bearer mc_example_token" \
@@ -260,6 +289,35 @@ curl -sS -H "Authorization: Bearer mc_example_token" \
   -F 'amounts=[{"label": "due", "amount": "61.20", "currency": "CAD"}]' \
   https://mc.example.com/api/v1/documents
 ```
+
+A statement carries its closing balance as an amount labelled `balance`:
+
+```sh
+curl -sS -H "Authorization: Bearer mc_example_token" \
+  -F file=@statement.pdf \
+  -F "description=April 2026 Chequing statement from Example Bank; closing balance 2726.46 CAD." \
+  -F doc_type=statement -F doc_date=2026-04-30 -F "correspondent=Example Bank" \
+  -F 'amounts=[{"label": "balance", "amount": "2726.46", "currency": "CAD"}]' \
+  https://mc.example.com/api/v1/documents
+```
+
+#### Required amounts
+
+`doc_type` is matched trimmed and in any case (`Bill`, ` RECEIPT `):
+
+| `doc_type` | needs |
+|---|---|
+| `bill`, `invoice`, `receipt` | at least one amount (any label) |
+| `statement` | an amount labelled as its **closing balance**: `balance`, `closing balance` or `closing` |
+| anything else, or none | nothing |
+
+A closing-balance label is matched in any case, ignoring surrounding
+whitespace, with `_`, `-` and runs of spaces read as one space
+(`Closing_Balance` and `closing-balance` count). `balance` is the
+preferred label: it is the word `mc --amount AMT:CUR:balance` already
+suggests and the name of the record kind that `GET
+/api/v1/reports/balances` reads. Other amounts on a statement (opening
+balance, fees) may carry any other label.
 
 ### `PUT /api/v1/documents/{id}/description`
 
@@ -316,7 +374,7 @@ Add or update a batch of records. Body
 | `external_id` | required: stable id within the source |
 | `occurred_on` | required, `YYYY-MM-DD` |
 | `source` | default: the token's bot name |
-| `amount` | decimal string (`"-12.50"`) or number; negative is money out |
+| `amount` | decimal string (`"-12.50"`) or number; negative is money out; at most 4 decimal places and 15 digits before the point (the column is `numeric(19, 4)`, so nothing is rounded or overflows). Required for every kind except `usage` |
 | `currency` | ISO 4217 code, required with `amount` |
 | `counterparty`, `description` | text |
 | `period_start`, `period_end` | `YYYY-MM-DD` |
@@ -328,7 +386,15 @@ The batch is all-or-nothing and idempotent on `source + external_id`.
 200: `{"records": [{"id", "source", "external_id", "status"}, ...]}`,
 one per submitted record in order, `status` being `inserted`, `updated`
 or `unchanged`. An invalid record is a 400 whose message starts with
-`records[<index>]`, and nothing is written.
+`records[<index>]`, and nothing is written: `amounts_required` for a
+`transaction`, `balance`, `bill`, `order` or `tax_room` without `amount`
+(`kind` is matched trimmed, case-sensitive, as before), `invalid_amount`
+for a malformed, too precise or too large amount, `invalid_currency` for
+a missing or malformed currency, `invalid_request` for anything else.
+
+```json
+{"error": {"code": "amounts_required", "message": "records[0]: amount is required for kind \"balance\""}}
+```
 
 ```sh
 curl -sS -H "Authorization: Bearer mc_example_token" -H "Content-Type: application/json" \
@@ -426,23 +492,25 @@ Rules, the same on every entry point (`POST /api/v1/documents`,
 and `PATCH /api/documents/{id}`, the web UI):
 
 - trimmed of surrounding whitespace before it is stored;
-- required and must not be blank after trimming;
+- required and must not be blank after trimming (on upload: for a new
+  document);
 - at most 2000 characters after trimming (characters, not bytes; the
   constant is `MAX_DESCRIPTION_CHARS` in `src/description.rs`, and a
   database CHECK enforces the same limit).
 
-Error messages (400 `invalid_request` on `/api/v1`, 400
-`{"error": "<text>"}` on the older endpoints):
+Error messages (400 `{"error": "<text>"}` on the older endpoints; on
+`/api/v1` the code is in the table):
 
-| case | message |
-|---|---|
-| missing (or JSON `null`) | `description is required: a short plain-text summary of the file` |
-| blank or only whitespace | `description must not be blank` |
-| too long | `description is 2001 characters long; the maximum is 2000` (with the actual length) |
+| case | code on upload | code on `PUT .../description` | message |
+|---|---|---|---|
+| missing (or JSON `null`) | `description_required` | `invalid_request` | `description is required: a short plain-text summary of the file` |
+| blank or only whitespace | `description_required` | `invalid_request` | `description must not be blank` |
+| too long | `invalid_request` | `invalid_request` | `description is 2001 characters long; the maximum is 2000` (with the actual length) |
 
-Duplicates: re-uploading bytes that are already stored still needs a valid
-description. The existing document is returned unchanged (`duplicate:
-true`) and its description is **not** overwritten; the one exception is a
+Duplicates: re-uploading bytes that are already stored needs no
+description (a too-long one is still refused). The existing document is
+returned unchanged (`duplicate: true`) and its description is **not**
+overwritten; the one exception is a
 document that has no description yet (an inbox drop, or one stored before
 descriptions existed), which takes the uploaded one. Use
 `PUT /api/v1/documents/{id}/description` to change an existing

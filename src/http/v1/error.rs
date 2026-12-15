@@ -14,9 +14,16 @@
 //! | `not_found` | 404 | unknown document id or unknown `/api/v1` path |
 //! | `method_not_allowed` | 405 | the path exists but not with this method |
 //! | `invalid_request` | 400 (or the 4xx axum chose, e.g. 415) | bad parameters or body |
+//! | `description_required` | 400 | a new document uploaded without a (non-blank) description |
+//! | `amounts_required` | 400 | a new bill, invoice or receipt without an amount, a new statement without its closing balance, or a record of a kind that needs an amount without one |
+//! | `invalid_amount` | 400 | an amount that is not a decimal number, or has more than 4 decimal places or 15 digits before the point |
+//! | `invalid_currency` | 400 | a currency that is not a 3-letter code, or none with an amount |
 //! | `payload_too_large` | 413 | request body over the limit |
 //! | `original_missing` | 410 | the document exists but its original file is not in the store |
 //! | `internal` | 500 | anything else; details only go to the log |
+//!
+//! The four rule codes come from [`Rejection::code`]; the rules are in
+//! [`crate::validation`].
 //!
 //! `original_missing` is 410 Gone rather than 404 so that clients can tell
 //! "no such document" from "the document's file is lost" by status alone.
@@ -32,6 +39,7 @@ use crate::http::upload_form::FormError;
 use crate::ingest::IngestError;
 use crate::listing::ListError;
 use crate::records::RecordsError;
+use crate::validation::{Code, Rejection};
 
 #[derive(Debug)]
 pub enum V1Error {
@@ -42,6 +50,9 @@ pub enum V1Error {
     /// A client error; the status is 400 unless axum picked a more precise
     /// 4xx (e.g. 415 for a missing JSON content type).
     InvalidRequest(StatusCode, String),
+    /// A 400 with a typed code: a broken rule ([`Rejection::code`]) or
+    /// another invalid record.
+    Rejected(Code, String),
     PayloadTooLarge(String),
     OriginalMissing(i64),
     /// Logged in full; the client sees a generic message.
@@ -89,6 +100,7 @@ impl IntoResponse for V1Error {
                 "this endpoint does not support the method".to_owned(),
             ),
             V1Error::InvalidRequest(status, message) => (status, "invalid_request", message),
+            V1Error::Rejected(code, message) => (StatusCode::BAD_REQUEST, code.as_str(), message),
             V1Error::PayloadTooLarge(message) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
             }
@@ -153,17 +165,24 @@ impl From<FormError> for V1Error {
 impl From<IngestError> for V1Error {
     fn from(e: IngestError) -> Self {
         match e {
-            IngestError::Invalid(message) => V1Error::invalid(message),
+            IngestError::Rejected(rejection) => rejection.into(),
             other => V1Error::internal(other),
         }
     }
 }
 
+impl From<Rejection> for V1Error {
+    fn from(rejection: Rejection) -> Self {
+        V1Error::Rejected(rejection.code(), rejection.to_string())
+    }
+}
+
 impl From<RecordsError> for V1Error {
     fn from(e: RecordsError) -> Self {
-        match e {
-            RecordsError::Invalid(message) => V1Error::invalid(message),
-            RecordsError::Database(e) => e.into(),
+        match (e.code(), e) {
+            (_, RecordsError::Database(e)) => e.into(),
+            (Some(code), e) => V1Error::Rejected(code, e.to_string()),
+            (None, e) => V1Error::internal(e),
         }
     }
 }

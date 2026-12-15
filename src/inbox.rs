@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::ingest::{Ingestor, Metadata, Upload};
+use crate::description::DescriptionError;
+use crate::ingest::{Ingestor, Metadata, Origin, Upload};
 
 pub const PROCESSED: &str = "processed";
 pub const FAILED: &str = "failed";
@@ -117,8 +118,10 @@ impl Inbox {
                 bytes,
                 // A dropped file comes with no summary; set one later with
                 // `set_description` or `PATCH /api/documents/{id}`.
-                description: None,
+                description: Err(DescriptionError::Missing),
                 metadata: Metadata::default(),
+                // Exempt from the description and amount rules.
+                origin: Origin::Inbox,
                 source: SOURCE.to_owned(),
                 extra: serde_json::Map::new(),
             })

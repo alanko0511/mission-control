@@ -55,7 +55,7 @@ impl From<sqlx::Error> for ApiError {
 impl From<IngestError> for ApiError {
     fn from(e: IngestError) -> Self {
         match e {
-            IngestError::Invalid(message) => ApiError::BadRequest(message),
+            IngestError::Rejected(rejection) => ApiError::BadRequest(rejection.to_string()),
             other => ApiError::Internal(other.to_string()),
         }
     }

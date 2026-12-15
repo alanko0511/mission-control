@@ -3,7 +3,7 @@
 
 use mission_control::admin::{self, DeleteError};
 use mission_control::documents;
-use mission_control::ingest::{Metadata, ReextractError, Upload};
+use mission_control::ingest::{Metadata, Origin, ReextractError, Upload};
 use mission_control::search::{self, MemoryIndex};
 use sqlx::PgPool;
 use test_support::Harness;
@@ -12,10 +12,11 @@ fn upload(filename: &str, bytes: &[u8]) -> anyhow::Result<Upload> {
     Ok(Upload {
         filename: filename.into(),
         bytes: bytes.to_vec(),
-        description: Some(mission_control::description::Description::parse(
+        description: Ok(mission_control::description::Description::parse(
             "A test document.",
         )?),
         metadata: Metadata::default(),
+        origin: Origin::Client,
         source: "test-bot".into(),
         extra: serde_json::Map::new(),
     })
@@ -432,12 +433,10 @@ async fn reextract_keeps_the_description_in_postgres_and_the_index(
     let id = harness
         .ingestor
         .ingest(Upload {
-            description: Some(
-                mission_control::description::Description::parse(
-                    "  March utility bill sent by email.  ",
-                )
-                .unwrap(),
-            ),
+            description: Ok(mission_control::description::Description::parse(
+                "  March utility bill sent by email.  ",
+            )
+            .unwrap()),
             ..upload("bill.eml", EML.as_bytes())?
         })
         .await
