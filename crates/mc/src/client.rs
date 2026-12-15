@@ -12,6 +12,13 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::exit::Exit;
 
+/// Methods that carry a JSON body.
+#[derive(Debug, Clone, Copy)]
+pub enum Method {
+    Put,
+    Post,
+}
+
 pub struct Client {
     agent: Agent,
     config: Config,
@@ -54,6 +61,35 @@ impl Client {
         let response = request
             .header("Authorization", self.bearer())
             .call()
+            .map_err(network)?;
+        json(check(response)?)
+    }
+
+    /// `POST` a `multipart/form-data` body.
+    pub fn post_multipart(&self, path: &str, boundary: &str, body: Vec<u8>) -> Result<Value> {
+        let response = self
+            .agent
+            .post(self.url(path))
+            .header("Authorization", self.bearer())
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send(body)
+            .map_err(network)?;
+        json(check(response)?)
+    }
+
+    /// Send a JSON body; returns the JSON reply.
+    pub fn send_json(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
+        let request = match method {
+            Method::Put => self.agent.put(self.url(path)),
+            Method::Post => self.agent.post(self.url(path)),
+        };
+        let response = request
+            .header("Authorization", self.bearer())
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
             .map_err(network)?;
         json(check(response)?)
     }

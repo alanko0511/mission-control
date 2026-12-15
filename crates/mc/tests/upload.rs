@@ -1,0 +1,210 @@
+//! `mc upload` against a real server, and `--dry-run` without one.
+
+mod common;
+
+use common::{Mc, Server};
+use mission_control::tokens::Scope;
+use serde_json::json;
+use sqlx::PgPool;
+
+const SECRET: &str = "mc_dry_run_token_that_must_never_be_printed";
+/// SHA-256 of `%PDF-1.4 march` (from `sha256sum`).
+const MARCH_SHA256: &str = "f9b98f03797fcc03bd25f39e20d5b5223c2f8aa5bff3742d2b83036ab3f47c2b";
+
+fn file(server: &Server, name: &str, bytes: &[u8]) -> String {
+    let path = server.home.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn upload_sends_the_file_with_its_metadata(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+    let path = file(&server, "march.pdf", b"%PDF-1.4 march");
+
+    let out = server
+        .mc(&token)
+        .run([
+            "upload",
+            &path,
+            "--description",
+            "March 2026 power bill from Example Utility.",
+            "--title",
+            "March power bill",
+            "--doc-type",
+            "bill",
+            "--doc-date",
+            "2026-03-31",
+            "--correspondent",
+            "Example Utility",
+            "--tags",
+            "power,house",
+            "--tags",
+            "utilities",
+            "--amount",
+            "61.20:cad:due",
+            "--amount",
+            "5.10:CAD",
+            "--amount",
+            "-1.00",
+            "--currency",
+            "CAD",
+        ])
+        .await;
+
+    let body = out.assert_code(0).json();
+    assert_eq!(body["duplicate"], false);
+    let document = &body["document"];
+    assert_eq!(body["id"], document["id"]);
+    assert_eq!(document["original_filename"], "march.pdf");
+    assert_eq!(
+        document["description"],
+        "March 2026 power bill from Example Utility."
+    );
+    assert_eq!(document["title"], "March power bill");
+    assert_eq!(document["doc_type"], "bill");
+    assert_eq!(document["doc_date"], "2026-03-31");
+    assert_eq!(document["correspondent"], "Example Utility");
+    assert_eq!(document["tags"], json!(["power", "house", "utilities"]));
+    assert_eq!(
+        document["amounts"],
+        json!([
+            {"label": "due", "amount": "61.20", "currency": "CAD"},
+            {"amount": "5.10", "currency": "CAD"},
+            {"amount": "-1.00", "currency": "CAD"}
+        ])
+    );
+    assert_eq!(document["source"], "example-bot");
+
+    // The same bytes again: the existing document, flagged.
+    let out = server
+        .mc(&token)
+        .run(["upload", &path, "--description", "Again."])
+        .await;
+    let again = out.assert_code(0).json();
+    assert_eq!(again["duplicate"], true);
+    assert_eq!(again["id"], body["id"]);
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn upload_server_errors(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+    let reader = server.token("reader-bot", &[Scope::Read]).await;
+    let small = file(&server, "a.txt", b"hello");
+    let big = file(
+        &server,
+        "big.bin",
+        &vec![b'x'; common::MAX_UPLOAD_BYTES + 1],
+    );
+
+    server
+        .mc(&reader)
+        .run(["upload", &small, "--description", "A note."])
+        .await
+        .assert_code(5);
+    let out = server
+        .mc(&token)
+        .run(["upload", &big, "--description", "Too big."])
+        .await;
+    out.assert_code(7);
+    assert!(out.stderr.contains("payload_too_large"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn upload_rejects_bad_input_locally() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("a.pdf");
+    std::fs::write(&path, b"%PDF-1.4 a").unwrap();
+    let path = path.to_str().unwrap();
+    let mc = || {
+        Mc::new(home.path())
+            .env("MC_ENDPOINT", "http://127.0.0.1:9")
+            .env("MC_TOKEN", SECRET)
+    };
+
+    for args in [
+        vec!["upload", path],
+        vec!["upload", path, "--description", "   "],
+        vec!["upload", "missing.pdf", "--description", "A file."],
+        vec![
+            "upload",
+            path,
+            "--description",
+            "A file.",
+            "--amount",
+            "12,50:CAD",
+        ],
+        vec![
+            "upload",
+            path,
+            "--description",
+            "A file.",
+            "--amount",
+            "12.50:dollars",
+        ],
+        vec![
+            "upload",
+            path,
+            "--description",
+            "A file.",
+            "--amount",
+            "12.50",
+        ],
+        vec![
+            "upload",
+            path,
+            "--description",
+            "A file.",
+            "--doc-date",
+            "31/03/2026",
+        ],
+    ] {
+        let out = mc().run(&args).await;
+        out.assert_code(2).assert_hides(SECRET);
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn dry_run_prints_the_request_without_sending_it() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("march.pdf");
+    std::fs::write(&path, b"%PDF-1.4 march").unwrap();
+
+    // The endpoint is dead: a request would fail with exit code 4.
+    let out = Mc::new(home.path())
+        .env("MC_ENDPOINT", "http://127.0.0.1:9")
+        .env("MC_TOKEN", SECRET)
+        .run([
+            "upload",
+            path.to_str().unwrap(),
+            "--description",
+            " March bill. ",
+            "--tags",
+            "power,house",
+            "--amount",
+            "61.20:CAD:due",
+            "--doc-date",
+            "2026-03-31",
+            "--dry-run",
+        ])
+        .await;
+
+    out.assert_code(0).assert_hides(SECRET);
+    let body = out.json();
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["method"], "POST");
+    assert_eq!(body["path"], "/api/v1/documents");
+    assert_eq!(body["file"]["name"], "march.pdf");
+    assert_eq!(body["file"]["size_bytes"], 14);
+    assert_eq!(body["file"]["sha256"], MARCH_SHA256);
+    assert_eq!(body["fields"]["description"], "March bill.");
+    assert_eq!(body["fields"]["tags"], "power,house");
+    assert_eq!(body["fields"]["doc_date"], "2026-03-31");
+    assert_eq!(
+        body["fields"]["amounts"],
+        json!([{"label": "due", "amount": "61.20", "currency": "CAD"}])
+    );
+}

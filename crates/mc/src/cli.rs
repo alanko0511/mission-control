@@ -106,6 +106,16 @@ pub enum Command {
         /// Document id.
         id: i64,
     },
+    /// Upload a document file with a description and metadata.
+    Upload(UploadArgs),
+    /// Replace a document's description.
+    Describe {
+        /// Document id.
+        id: i64,
+        /// The new description.
+        #[arg(value_parser = description)]
+        description: String,
+    },
     /// Records: transactions, balances, bills and other dated amounts.
     Records {
         #[command(subcommand)]
@@ -130,8 +140,14 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum RecordsCommand {
+    /// Add or update a batch of records from a JSON file or stdin.
+    Add {
+        /// JSON file; "-" or nothing reads stdin.
+        #[arg(value_name = "FILE")]
+        file: Option<std::path::PathBuf>,
+    },
     /// List stored records, filtered, sorted and paged.
-    List(RecordsListArgs),
+    List(Box<RecordsListArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -512,4 +528,55 @@ impl BalancesArgs {
         push(&mut query, "as_of", self.as_of.as_ref());
         query
     }
+}
+
+/// Longest description the server accepts, in characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 2000;
+
+/// A description: trimmed, not blank, at most [`MAX_DESCRIPTION_CHARS`].
+pub fn description(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("the description must not be blank".into());
+    }
+    let chars = trimmed.chars().count();
+    if chars > MAX_DESCRIPTION_CHARS {
+        return Err(format!(
+            "the description is {chars} characters long; the maximum is {MAX_DESCRIPTION_CHARS}"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UploadArgs {
+    /// The file to upload.
+    pub file: std::path::PathBuf,
+    /// What the document is: required, plain text, at most 2000 characters.
+    #[arg(long, value_parser = description, value_name = "TEXT")]
+    pub description: String,
+    /// Title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Document type, e.g. bill, statement, receipt, letter.
+    #[arg(long, value_name = "TYPE")]
+    pub doc_type: Option<String>,
+    /// The document's own date, YYYY-MM-DD.
+    #[arg(long, value_parser = date, value_name = "YYYY-MM-DD")]
+    pub doc_date: Option<String>,
+    /// Who the document is from or about, e.g. "Example Utility".
+    #[arg(long, value_name = "NAME")]
+    pub correspondent: Option<String>,
+    /// Tags: comma-separated and/or repeated.
+    #[arg(long, value_name = "TAG[,TAG...]")]
+    pub tags: Vec<String>,
+    /// An amount on the document, AMT[:CUR[:LABEL]]; repeatable.
+    #[arg(long, value_name = "AMT[:CUR[:LABEL]]", allow_hyphen_values = true)]
+    pub amount: Vec<String>,
+    /// Currency for --amount values that give none, e.g. CAD.
+    #[arg(long, value_name = "CUR")]
+    pub currency: Option<String>,
+    /// Check everything locally and print the request instead of sending it.
+    #[arg(long)]
+    pub dry_run: bool,
 }

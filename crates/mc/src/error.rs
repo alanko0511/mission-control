@@ -18,6 +18,10 @@ impl Error {
         }
     }
 
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::new(Exit::Usage, message)
+    }
+
     pub fn config(message: impl Into<String>) -> Self {
         Self::new(Exit::Config, message)
     }

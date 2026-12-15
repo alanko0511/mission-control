@@ -161,3 +161,49 @@ async fn documents_list_filters_and_sorts(db: PgPool) {
         assert_eq!(ids(&out.assert_code(0).json()), [april]);
     }
 }
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn describe_replaces_the_description(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+    let id = server.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+
+    let out = server
+        .mc(&token)
+        .run(["describe", &id.to_string(), "  March 2026 power bill.  "])
+        .await;
+
+    let body = out.assert_code(0).json();
+    assert_eq!(body["id"], id);
+    assert_eq!(body["description"], "March 2026 power bill.");
+    let out = server.mc(&token).run(["get", &id.to_string()]).await;
+    assert_eq!(out.json()["description"], "March 2026 power bill.");
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn describe_errors(db: PgPool) {
+    let server = Server::start(db).await;
+    let reader = server
+        .token("reader-bot", &[mission_control::tokens::Scope::Read])
+        .await;
+    let token = server.admin().await;
+    let id = server.add("march.pdf", b"%PDF-1.4 march", bill()).await;
+
+    // Blank: rejected locally, before any request (the endpoint is dead).
+    common::Mc::new(server.home.path())
+        .env("MC_ENDPOINT", "http://127.0.0.1:9")
+        .env("MC_TOKEN", &token)
+        .run(["describe", &id.to_string(), " \n "])
+        .await
+        .assert_code(2);
+    server
+        .mc(&token)
+        .run(["describe", "999", "Something."])
+        .await
+        .assert_code(6);
+    server
+        .mc(&reader)
+        .run(["describe", &id.to_string(), "Something."])
+        .await
+        .assert_code(5);
+}

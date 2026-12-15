@@ -330,3 +330,86 @@ async fn server_rejections_are_invalid_request_errors(db: PgPool) {
     assert!(out.stderr.contains("invalid_request"), "{}", out.stderr);
     assert!(out.stderr.contains("after"), "{}", out.stderr);
 }
+
+fn batch() -> serde_json::Value {
+    json!({"records": [
+        {"kind": "transaction", "external_id": "t9", "occurred_on": "2026-03-09",
+         "amount": "-9.99", "currency": "CAD", "counterparty": "Example Cafe"}
+    ]})
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn records_add_reads_a_file_or_stdin(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+    let file = server.home.path().join("batch.json");
+    std::fs::write(&file, batch().to_string()).unwrap();
+
+    let out = server
+        .mc(&token)
+        .run(["records", "add", file.to_str().unwrap()])
+        .await;
+    let body = out.assert_code(0).json();
+    assert_eq!(body["records"][0]["external_id"], "t9");
+    assert_eq!(body["records"][0]["status"], "inserted");
+    assert_eq!(body["records"][0]["source"], "example-bot");
+
+    // Stdin, explicitly and by default; a bare array works too.
+    let out = server
+        .mc(&token)
+        .stdin(batch().to_string())
+        .run(["records", "add", "-"])
+        .await;
+    assert_eq!(
+        out.assert_code(0).json()["records"][0]["status"],
+        "unchanged"
+    );
+    let out = server
+        .mc(&token)
+        .stdin(batch()["records"].to_string())
+        .run(["records", "add"])
+        .await;
+    assert_eq!(
+        out.assert_code(0).json()["records"][0]["status"],
+        "unchanged"
+    );
+}
+
+#[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
+async fn records_add_errors(db: PgPool) {
+    let server = Server::start(db).await;
+    let token = server.admin().await;
+    let reader = server
+        .token("reader-bot", &[mission_control::tokens::Scope::Read])
+        .await;
+
+    // Malformed JSON and a missing file: local usage errors.
+    server
+        .mc(&token)
+        .stdin("{not json")
+        .run(["records", "add"])
+        .await
+        .assert_code(2);
+    server
+        .mc(&token)
+        .run(["records", "add", "missing.json"])
+        .await
+        .assert_code(2);
+
+    let out = server
+        .mc(&token)
+        .stdin(
+            r#"{"records": [{"kind": "salary", "external_id": "x", "occurred_on": "2026-03-01"}]}"#,
+        )
+        .run(["records", "add"])
+        .await;
+    out.assert_code(7);
+    assert!(out.stderr.contains("records[0]"), "{}", out.stderr);
+
+    server
+        .mc(&reader)
+        .stdin(batch().to_string())
+        .run(["records", "add"])
+        .await
+        .assert_code(5);
+}

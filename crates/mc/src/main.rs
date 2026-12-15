@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod error;
 mod exit;
+mod upload;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -13,7 +14,7 @@ use clap::Parser;
 use serde_json::Value;
 
 use cli::{AccountsCommand, Cli, Command, DocumentsCommand, RecordsCommand, ReportCommand};
-use client::Client;
+use client::{Client, Method};
 use config::{Config, Flags};
 use error::{Error, Result};
 
@@ -40,6 +41,26 @@ fn run(cli: Cli) -> Result<()> {
             let client = client()?;
             print_json(&client.get_json(&format!("/documents/{id}"), &[])?)
         }
+        Command::Upload(args) => {
+            let prepared = upload::Prepared::new(&args)?;
+            if args.dry_run {
+                return print_json(&prepared.describe());
+            }
+            let client = client()?;
+            let (boundary, body) = prepared.multipart();
+            print_json(&client.post_multipart("/documents", &boundary, body)?)
+        }
+        Command::Describe { id, description } => print_json(&client()?.send_json(
+            Method::Put,
+            &format!("/documents/{id}/description"),
+            &serde_json::json!({ "description": description }),
+        )?),
+        Command::Records {
+            command: RecordsCommand::Add { file },
+        } => {
+            let batch = read_batch(file.as_deref())?;
+            print_json(&client()?.send_json(Method::Post, "/records", &batch)?)
+        }
         Command::Records {
             command: RecordsCommand::List(args),
         } => print_json(&client()?.get_json("/records", &args.query())?),
@@ -60,6 +81,33 @@ fn run(cli: Cli) -> Result<()> {
             let client = client()?;
             print_json(&client.get_json("/accounts", &paging.query())?)
         }
+    }
+}
+
+/// The `{"records": [...]}` body from `file` (stdin for none or "-"); a
+/// bare array is wrapped.
+fn read_batch(file: Option<&std::path::Path>) -> Result<Value> {
+    let (name, text) = match file {
+        Some(path) if path.as_os_str() != "-" => (
+            path.display().to_string(),
+            std::fs::read_to_string(path)
+                .map_err(|e| Error::usage(format!("cannot read {}: {e}", path.display())))?,
+        ),
+        _ => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|e| Error::usage(format!("cannot read stdin: {e}")))?;
+            ("stdin".to_owned(), text)
+        }
+    };
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| Error::usage(format!("{name} is not valid JSON: {e}")))?;
+    match value {
+        Value::Array(_) => Ok(serde_json::json!({ "records": value })),
+        Value::Object(_) => Ok(value),
+        _ => Err(Error::usage(format!(
+            "{name} must hold {{\"records\": [...]}} or an array of records"
+        ))),
     }
 }
 
