@@ -441,9 +441,23 @@ def check_docker():
         ('"mission-control", "healthcheck"', "the HEALTHCHECK uses the built-in probe"),
     ):
         check(needle in dockerfile, rule)
+    # The repo is a Cargo workspace; the image holds only the server.
+    check(
+        "cargo build --release --locked --bin mission-control" in dockerfile,
+        "the image builds only the server binary (--bin mission-control)",
+    )
+    shipped = re.findall(r"^COPY --from=builder (\S+)", dockerfile, re.M)
+    check(
+        shipped == ["/src/target/release/mission-control"],
+        f"the image ships only the mission-control binary from the builder (got {shipped})",
+    )
     ignored = text(".dockerignore").split()
     for entry in ("target", ".git", ".env", "data"):
         check(any(line.strip("/") == entry for line in ignored), f".dockerignore excludes {entry}")
+    check(
+        not any(line.strip("/") in ("crates", "crates/mc") for line in ignored),
+        ".dockerignore keeps crates/ (cargo resolves every workspace member)",
+    )
 
 
 def check_env_example():

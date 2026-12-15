@@ -41,7 +41,11 @@ with the commit, and the host only pulls a tag it has checked against
 
 - **builder**: `rust:1.95` (the crate's `rust-version`) on Debian trixie
   with [cargo-chef](https://github.com/LukeMathWalker/cargo-chef), so
-  dependencies are compiled in their own cached layer.
+  dependencies are compiled in their own cached layer. The repo is a Cargo
+  workspace (the server at the root, the `mc` client in `crates/mc`), so
+  `crates/` stays in the build context (cargo resolves every member), but
+  the stage builds only `--bin mission-control` and the runtime stage
+  copies only that binary: the image never contains `mc`.
 - **ocr**: downloads the official ONNX Runtime CPU build for the target
   architecture (`TARGETARCH`: `arm64` → `aarch64`, `amd64` → `x64`) and
   the PP-OCRv5 models, and verifies every file with `sha256sum -c`:
@@ -238,6 +242,8 @@ The jobs have no display names, so the status checks are exactly
 
 - **CI**: `rust` runs `cargo fmt --check`, `cargo clippy --all-targets
   -- -D warnings`, `cargo build --locked` and `cargo test --locked`
+  (the workspace's `default-members` are the server and `crates/mc`, so
+  these cover both; `mc`'s tests run it against the server in-process)
   against a Postgres 17 service container, with `Swatinem/rust-cache`;
   `config` runs `scripts/check-config.sh` in strict mode (policy checks,
   `docker compose config`, actionlint, shellcheck, deploy script tests).
