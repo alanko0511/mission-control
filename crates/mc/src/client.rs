@@ -11,6 +11,7 @@ use ureq::{Agent, Body};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::exit::Exit;
+use crate::tls;
 
 /// Methods that carry a JSON body.
 #[derive(Debug, Clone, Copy)]
@@ -29,13 +30,8 @@ pub struct Client {
 
 impl Client {
     pub fn new(config: Config) -> Self {
-        // ring rather than aws-lc-rs keeps the build free of cmake and C++
-        // toolchains; rustls deprecates it only for lacking post-quantum
-        // key exchange.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
         let tls = TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(provider))
+            .unversioned_rustls_crypto_provider(Arc::new(tls::provider()))
             .build();
         let agent = Agent::config_builder()
             .http_status_as_error(false)

@@ -7,6 +7,9 @@ description = "Shared helpers for the mission-control and mc integration tests"
 license = "MIT"
 publish = false
 
+[lints]
+workspace = true
+
 # A dev-dependency of the server and of crates/mc, never part of a release
 # build. As a library its pub helpers are never dead code, whichever subset
 # a test file uses. Helpers return Result; only test functions unwrap.

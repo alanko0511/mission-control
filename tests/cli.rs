@@ -259,3 +259,25 @@ async fn reextract_runs_the_real_extractor_and_reports(db: PgPool) -> anyhow::Re
     assert!(stderr.contains("is missing from ORIGINALS_DIR"), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn help_lists_every_command_in_order() {
+    use clap::CommandFactory;
+    let commands: Vec<String> = cli::Cli::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_owned())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "serve",
+            "migrate",
+            "reindex",
+            "create-token",
+            "revoke-token",
+            "delete-document",
+            "reextract",
+            "healthcheck",
+        ]
+    );
+}

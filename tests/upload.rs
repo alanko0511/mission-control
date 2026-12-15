@@ -112,7 +112,7 @@ async fn upload_requires_a_valid_write_token(db: PgPool) -> anyhow::Result<()> {
     assert_eq!(missing.headers[header::WWW_AUTHENTICATE], "Bearer");
 
     let unknown = api
-        .upload(Some(&tokens::generate()), simple_upload())
+        .upload(Some(&tokens::generate()?), simple_upload())
         .await?;
     assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
 

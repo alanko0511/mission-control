@@ -15,6 +15,26 @@ publish = false
 members = [".", "crates/mc", "crates/test-support"]
 default-members = [".", "crates/mc"]
 
+# Enforced in every package ([lints] workspace = true, checked by
+# scripts/check_config.py). clippy.toml lets test code unwrap, expect and
+# panic; elsewhere errors are returned. No #[allow]/#[expect] attributes:
+# fix the code instead.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 anydoc = "0.2.5"

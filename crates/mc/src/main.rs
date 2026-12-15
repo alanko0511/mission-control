@@ -7,6 +7,7 @@ mod download;
 mod error;
 mod exit;
 mod help;
+mod tls;
 mod upload;
 
 use std::io::Write;

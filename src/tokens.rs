@@ -55,19 +55,22 @@ pub enum CreateTokenError {
     EmptyName,
     #[error("at least one scope is required")]
     NoScopes,
+    #[error("cannot generate a token: {0}")]
+    Random(#[from] getrandom::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
 
-/// Generate a new random token (plaintext, shown once).
-pub fn generate() -> String {
+/// Generate a new random token (plaintext, shown once). Fails only if the
+/// operating system's random number generator does.
+pub fn generate() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("operating system random number generator failed");
+    getrandom::fill(&mut bytes)?;
     let mut token = String::from(PREFIX);
     for byte in bytes {
         token.push_str(&format!("{byte:02x}"));
     }
-    token
+    Ok(token)
 }
 
 /// The value stored in `api_tokens.token_hash` for `token`.
@@ -101,7 +104,7 @@ pub async fn create(
     scopes.sort_unstable();
     scopes.dedup();
 
-    let token = generate();
+    let token = generate()?;
     let inserted =
         sqlx::query("INSERT INTO api_tokens (name, token_hash, scopes) VALUES ($1, $2, $3)")
             .bind(name)
@@ -156,8 +159,8 @@ mod tests {
 
     #[test]
     fn generated_tokens_are_prefixed_random_hex() {
-        let a = generate();
-        let b = generate();
+        let a = generate().unwrap();
+        let b = generate().unwrap();
         assert_ne!(a, b);
         assert!(well_formed(&a), "{a}");
         assert_eq!(a.len(), 3 + 64);
@@ -169,14 +172,14 @@ mod tests {
             hash("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let token = generate();
+        let token = generate().unwrap();
         assert_eq!(hash(&token), hash(&token));
         assert_ne!(hash(&token), token);
     }
 
     #[test]
     fn malformed_tokens_are_rejected_before_lookup() {
-        let good = generate();
+        let good = generate().unwrap();
         for bad in [
             "",
             "mc_",

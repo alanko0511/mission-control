@@ -7,6 +7,9 @@ description = "Command-line client for the mission-control REST API (/api/v1)"
 license = "MIT"
 publish = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "mc"
 path = "src/main.rs"
@@ -21,6 +24,10 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 # roots: no OpenSSL, no aws-lc (cmake), so it cross-builds easily.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The crypto provider is assembled from ring and webpki's ring algorithms
+# (src/tls.rs), the crates rustls's ring feature already builds.
+ring = { version = "0.17", default-features = false }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
 # Integration tests run `mc` against the real server in-process.

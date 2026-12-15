@@ -8,7 +8,7 @@ use meilisearch_sdk::settings::Settings;
 use meilisearch_sdk::task_info::TaskInfo;
 use meilisearch_sdk::tasks::Task;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use meilisearch_sdk::search::Selectors;
 
 use super::{
@@ -188,10 +188,7 @@ fn quote(value: &str) -> String {
 
 /// Midnight UTC, matching how `*_ts` fields are computed from dates.
 fn timestamp(date: NaiveDate) -> i64 {
-    date.and_hms_opt(0, 0, 0)
-        .expect("midnight exists")
-        .and_utc()
-        .timestamp()
+    date.and_time(NaiveTime::MIN).and_utc().timestamp()
 }
 
 #[async_trait]

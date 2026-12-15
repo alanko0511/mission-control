@@ -1,14 +1,17 @@
-"""Policy checks for the deployment files (compose, workflows, Dockerfile).
+"""Policy checks for the deployment files (compose, workflows, Dockerfile)
+and the Rust lint policy (workspace lint table, no suppression attributes).
 
 Run through scripts/check-config.sh. Each check states a rule from
-docs/deployment.md; a failure prints the rule and exits non-zero.
-Standard library plus PyYAML only.
+docs/deployment.md (the lint rule: CONTRIBUTING.md); a failure prints the
+rule and exits non-zero.
+Standard library (3.11+, for tomllib) plus PyYAML only.
 """
 
 import os
 import pathlib
 import re
 import sys
+import tomllib
 
 import yaml
 
@@ -662,11 +665,75 @@ def check_env_example():
         check(key in env, f".env.example documents {key.split('=')[0]}")
 
 
+# The lint levels every package inherits ([lints] workspace = true).
+WORKSPACE_LINTS = {
+    "clippy": {
+        "unwrap_used": "deny",
+        "expect_used": "deny",
+        "panic": "deny",
+        "todo": "deny",
+        "unimplemented": "deny",
+        "dbg_macro": "deny",
+        "allow_attributes": "deny",
+        "allow_attributes_without_reason": "deny",
+    },
+    "rust": {"unsafe_code": "forbid"},
+}
+# `#[allow(`, `#![expect(`, `#[cfg_attr(test, allow(`: a lint suppressed in
+# place instead of fixed.
+SUPPRESSION = re.compile(r"#!?\[\s*(?:cfg_attr\s*\(.*\b)?(?:allow|expect)\s*\(")
+NOT_SOURCE = {".git", "target"}
+
+
+def check_rust_lints():
+    try:
+        manifest = tomllib.loads(text("Cargo.toml"))
+    except tomllib.TOMLDecodeError as e:
+        failures.append(f"Cargo.toml is valid TOML ({e})")
+        return
+    workspace = manifest.get("workspace", {})
+    lints = workspace.get("lints", {})
+    for tool, levels in WORKSPACE_LINTS.items():
+        for lint, level in levels.items():
+            check(
+                lints.get(tool, {}).get(lint) == level,
+                f'Cargo.toml [workspace.lints.{tool}] sets {lint} = "{level}"',
+            )
+    for member in workspace.get("members", []):
+        path = pathlib.PurePosixPath(member) / "Cargo.toml"
+        try:
+            package = tomllib.loads(text(str(path)))
+        except tomllib.TOMLDecodeError:
+            package = {}
+        prefix = "" if member == "." else f"{member.rstrip('/')}/"
+        check(
+            package.get("lints") == {"workspace": True},
+            f"workspace member {prefix} has [lints] workspace = true",
+        )
+
+    found = []
+    for directory, subdirectories, files in os.walk(ROOT, followlinks=True):
+        subdirectories[:] = sorted(d for d in subdirectories if d not in NOT_SOURCE)
+        for name in sorted(files):
+            if not name.endswith(".rs"):
+                continue
+            file = pathlib.Path(directory) / name
+            for number, line in enumerate(file.read_text().splitlines(), 1):
+                if SUPPRESSION.search(line):
+                    found.append(f"{file.relative_to(ROOT)}:{number}")
+    check(
+        not found,
+        "no lint suppression attributes in Rust sources: "
+        f"{', '.join(found)} (fix the code; clippy.toml covers tests)",
+    )
+
+
 def main():
     check_compose()
     check_pipeline()
     check_docker()
     check_env_example()
+    check_rust_lints()
     for rule in failures:
         print(f"FAIL: {rule}")
     if failures:

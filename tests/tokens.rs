@@ -80,7 +80,9 @@ async fn verify_returns_the_bot_and_records_use(pool: PgPool) {
     assert!(last_used.is_some());
 
     assert_eq!(
-        tokens::verify(&pool, &tokens::generate()).await.unwrap(),
+        tokens::verify(&pool, &tokens::generate().unwrap())
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(tokens::verify(&pool, "garbage").await.unwrap(), None);

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Validate the deployment files: policy checks (scripts/check_config.py),
-# then `docker compose config`, actionlint, shellcheck, the deploy.sh
-# tests and the repo hygiene check (scripts/check_hygiene.py). Tools that
+# Validate the deployment files and the Rust lint policy: policy checks
+# (scripts/check_config.py), then `docker compose config`, actionlint, the
+# shell linter, the deploy.sh tests and the repo hygiene check
+# (scripts/check_hygiene.py). Tools that
 # are not installed are reported as SKIPPED; set CHECK_CONFIG_STRICT=1 (as
 # CI does) to fail instead.
 set -euo pipefail

@@ -31,15 +31,22 @@ go in `scripts/hygiene-allow.txt` with a reason, see CONTRIBUTING.md.
 ```sh
 export DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres  # role that can CREATE DATABASE
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh, repo hygiene; CI runs it with CHECK_CONFIG_STRICT=1
+scripts/check-config.sh   # compose, workflows, Dockerfile, deploy.sh, lint policy, repo hygiene; CI runs it with CHECK_CONFIG_STRICT=1
 ```
 
 Integration tests use `#[sqlx::test]` (a throwaway database per test),
 `MemoryIndex` instead of Meilisearch and fake extractors from
 `crates/test-support` (a dev-only workspace crate shared by `tests/` and
 `crates/mc/tests/`; its helpers return `anyhow::Result`, tests use `?`).
-`clippy.toml` allows unwrap/expect/panic in test functions only.
 Real-Meilisearch tests are `#[ignore]`d.
+
+Lints live in `[workspace.lints]` (root `Cargo.toml`), inherited by every
+package: unwrap/expect/panic/todo are denied outside tests (`clippy.toml`
+allows them in test functions only), `unsafe_code` is forbidden, and
+there are no `#[allow]`/`#[expect]` attributes: fix the code instead
+(return an error, make the invariant a type). `scripts/check_config.py`
+fails on a suppression attribute or a package without
+`[lints] workspace = true`.
 
 ## Conventions
 
