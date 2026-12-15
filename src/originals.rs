@@ -29,25 +29,26 @@ impl OriginalsStore {
     /// Store `bytes` (whose SHA-256 is `sha256`) and return its `file_ref`.
     /// Blocking: call from `spawn_blocking`.
     pub fn put(&self, sha256: &str, bytes: &[u8]) -> io::Result<String> {
-        let file_ref = file_ref(sha256)?;
-        let target = self.root.join(&file_ref);
+        let shard = shard(sha256)?;
+        let file_ref = format!("{shard}/{sha256}");
+        let dir = self.root.join(shard);
+        let target = dir.join(sha256);
         if target.is_file() {
             return Ok(file_ref);
         }
-        let dir = target.parent().expect("file_ref has a directory");
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(&dir)?;
         let tmp_dir = self.root.join(TMP_DIR);
         fs::create_dir_all(&tmp_dir)?;
 
         // Same filesystem as the target, so the rename below is atomic.
-        let tmp = tmp_dir.join(format!("{sha256}.{}", random_suffix()));
+        let tmp = tmp_dir.join(format!("{sha256}.{}", random_suffix()?));
         let written = (|| {
             let mut file = File::create(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&tmp, &target)?;
             // Persist the directory entry too (not supported everywhere).
-            if let Ok(dir) = File::open(dir) {
+            if let Ok(dir) = File::open(&dir) {
                 let _ = dir.sync_all();
             }
             Ok(())
@@ -86,21 +87,23 @@ impl OriginalsStore {
     }
 }
 
-/// `<aa>/<sha256>` for a valid lowercase hex SHA-256.
-fn file_ref(sha256: &str) -> io::Result<String> {
-    if !digest::is_sha256_hex(sha256) {
-        return Err(io::Error::new(
+/// The shard directory (`<aa>`, the first two hex characters) of a valid
+/// lowercase hex SHA-256; the file ref is `<aa>/<sha256>`.
+fn shard(sha256: &str) -> io::Result<&str> {
+    match sha256.get(..2) {
+        Some(shard) if digest::is_sha256_hex(sha256) => Ok(shard),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a lowercase hex SHA-256",
-        ));
+        )),
     }
-    Ok(format!("{}/{sha256}", &sha256[..2]))
 }
 
-fn random_suffix() -> String {
+/// 16 random hex characters for a temp file name.
+fn random_suffix() -> io::Result<String> {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("operating system random number generator failed");
-    digest::sha256_hex(&bytes)[..16].to_owned()
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -109,9 +112,25 @@ mod tests {
 
     #[test]
     fn file_refs_are_sharded_by_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OriginalsStore::new(dir.path());
         let sha = digest::sha256_hex(b"x");
-        assert_eq!(file_ref(&sha).unwrap(), format!("{}/{sha}", &sha[..2]));
-        assert!(file_ref("ABC").is_err());
+        let file_ref = store.put(&sha, b"x").unwrap();
+        assert_eq!(file_ref, format!("{}/{sha}", &sha[..2]));
+        assert!(dir.path().join(&sha[..2]).join(&sha).is_file());
+    }
+
+    #[test]
+    fn put_rejects_a_malformed_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OriginalsStore::new(dir.path());
+        let upper = digest::sha256_hex(b"x").to_uppercase();
+        for bad in ["", "a", "ABC", upper.as_str(), "../../etc/passwd"] {
+            let error = store.put(bad, b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(error.to_string(), "not a lowercase hex SHA-256");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

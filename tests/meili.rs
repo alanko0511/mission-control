@@ -16,7 +16,7 @@ use test_support::{Harness, ok_extractor};
 async fn reindex_into_meilisearch_and_filter(db: PgPool) -> anyhow::Result<()> {
     let url = std::env::var("MEILI_URL").expect("MEILI_URL must be set for this test");
     let key = std::env::var("MEILI_MASTER_KEY").ok();
-    let prefix = format!("test_{}_", &mission_control::tokens::generate()[3..15]);
+    let prefix = format!("test_{}_", &mission_control::tokens::generate()?[3..15]);
     let meili = Meili::new(&url, key.as_deref())
         .unwrap()
         .with_index_prefix(&prefix);
@@ -93,7 +93,7 @@ async fn configure_makes_descriptions_searchable_in_an_existing_index(
 ) -> anyhow::Result<()> {
     let url = std::env::var("MEILI_URL").expect("MEILI_URL must be set for this test");
     let key = std::env::var("MEILI_MASTER_KEY").ok();
-    let prefix = format!("test_{}_", &mission_control::tokens::generate()[3..15]);
+    let prefix = format!("test_{}_", &mission_control::tokens::generate()?[3..15]);
     let meili = Meili::new(&url, key.as_deref())
         .unwrap()
         .with_index_prefix(&prefix);

@@ -39,6 +39,13 @@ the same versions locally so findings match).
 
 ## Conventions
 
+- Lints are set once in `[workspace.lints]` (root `Cargo.toml`) and every
+  package inherits them (`[lints] workspace = true`): no
+  `unwrap`/`expect`/`panic!`/`todo!` outside tests (`clippy.toml` allows
+  them in test functions), no `unsafe`, and no `#[allow]`/`#[expect]`
+  attributes; return an error or restructure instead. Shared test
+  helpers return `Result`. `scripts/check_config.py` enforces the table
+  and the absence of suppression attributes.
 - Seams are traits (`Extractor`, `SearchIndex`); tests fake those, never
   Postgres.
 - Queries are runtime-checked (`sqlx::query*`), so building needs no

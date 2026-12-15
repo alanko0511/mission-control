@@ -371,11 +371,13 @@ impl Ingestor {
         bytes: Arc<Vec<u8>>,
         kind: FileKind,
     ) -> Result<Extracted, ExtractError> {
+        // Nothing closes the semaphore, so this error cannot happen; it is
+        // reported like any other extraction failure.
         let _permit = self
             .extractions
             .acquire()
             .await
-            .expect("semaphore is never closed");
+            .map_err(|e| ExtractError::Failed(format!("extraction queue unavailable: {e}")))?;
         let extractor = self.extractor.clone();
         tokio::task::spawn_blocking(move || extractor.extract(&bytes, kind))
             .await

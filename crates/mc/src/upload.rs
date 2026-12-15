@@ -89,7 +89,9 @@ impl Prepared {
         ];
         fields.extend(optional.into_iter().filter_map(|(k, v)| Some((k, v?))));
         if !amounts.is_empty() {
-            fields.push(("amounts", serde_json::to_string(&amounts).expect("amounts")));
+            let encoded = serde_json::to_string(&amounts)
+                .map_err(|e| Error::other(format!("cannot encode --amount: {e}")))?;
+            fields.push(("amounts", encoded));
         }
         Ok(Self {
             filename,

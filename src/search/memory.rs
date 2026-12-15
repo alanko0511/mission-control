@@ -1,7 +1,7 @@
 //! In-memory [`SearchIndex`], for tests and for running without Meilisearch.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 
@@ -28,11 +28,11 @@ impl MemoryIndex {
     }
 
     pub fn documents(&self) -> Vec<DocumentEntry> {
-        self.documents.lock().unwrap().values().cloned().collect()
+        lock(&self.documents).values().cloned().collect()
     }
 
     pub fn records(&self) -> Vec<RecordEntry> {
-        self.records.lock().unwrap().values().cloned().collect()
+        lock(&self.records).values().cloned().collect()
     }
 
     fn check(&self) -> Result<(), SearchError> {
@@ -56,7 +56,7 @@ impl SearchIndex for MemoryIndex {
 
     async fn upsert_documents(&self, entries: &[DocumentEntry]) -> Result<(), SearchError> {
         self.check()?;
-        let mut documents = self.documents.lock().unwrap();
+        let mut documents = lock(&self.documents);
         for entry in entries {
             documents.insert(entry.id, entry.clone());
         }
@@ -65,7 +65,7 @@ impl SearchIndex for MemoryIndex {
 
     async fn upsert_records(&self, entries: &[RecordEntry]) -> Result<(), SearchError> {
         self.check()?;
-        let mut records = self.records.lock().unwrap();
+        let mut records = lock(&self.records);
         for entry in entries {
             records.insert(entry.id, entry.clone());
         }
@@ -74,7 +74,7 @@ impl SearchIndex for MemoryIndex {
 
     async fn delete_document(&self, id: i64) -> Result<(), SearchError> {
         self.check()?;
-        self.documents.lock().unwrap().remove(&id);
+        lock(&self.documents).remove(&id);
         Ok(())
     }
 
@@ -151,10 +151,18 @@ impl SearchIndex for MemoryIndex {
 
     async fn clear(&self) -> Result<(), SearchError> {
         self.check()?;
-        self.documents.lock().unwrap().clear();
-        self.records.lock().unwrap().clear();
+        lock(&self.documents).clear();
+        lock(&self.records).clear();
         Ok(())
     }
+}
+
+/// Lock `mutex`, recovering the data if a panicking thread poisoned it.
+/// Acceptable here: this index only serves tests and local runs without
+/// Meilisearch, every operation leaves the map consistent, and Postgres
+/// stays the source of truth (`reindex` rebuilds any index).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn passes(
@@ -182,4 +190,38 @@ fn passes(
 /// An unset filter matches everything.
 fn equal(wanted: &Option<String>, actual: Option<&str>) -> bool {
     wanted.as_deref().is_none_or(|w| actual == Some(w))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Panic on another thread while holding `mutex`, leaving it poisoned.
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = mutex.lock();
+                    panic!("poisoning the lock on purpose");
+                })
+                .join();
+        });
+        assert!(mutex.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_lock_does_not_break_later_operations() {
+        let index = MemoryIndex::default();
+        poison(&index.documents);
+        poison(&index.records);
+
+        assert!(index.documents().is_empty());
+        assert!(index.records().is_empty());
+        index.upsert_documents(&[]).await.unwrap();
+        index.upsert_records(&[]).await.unwrap();
+        index.delete_document(1).await.unwrap();
+        index.clear().await.unwrap();
+    }
 }

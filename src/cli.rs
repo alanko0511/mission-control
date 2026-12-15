@@ -36,6 +36,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    // The commands that need the configuration and Postgres, listed first
+    // in `--help`.
+    #[command(flatten)]
+    Database(DatabaseCommand),
+    /// Exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200
+    /// (the container health check). Needs no other configuration.
+    Healthcheck,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DatabaseCommand {
     /// Run the HTTP server (web UI, REST API, health checks). Applies
     /// pending migrations first.
     Serve,
@@ -76,9 +87,6 @@ pub enum Command {
         #[arg(long)]
         id: i64,
     },
-    /// Exit 0 if the server on `BIND_ADDR` answers `GET /healthz` with 200
-    /// (the container health check). Needs no other configuration.
-    Healthcheck,
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -87,11 +95,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let bind_addr = config::bind_addr_from_env()?;
             healthcheck::probe(healthcheck::target(bind_addr), HEALTHCHECK_TIMEOUT).await
         }
-        command => run_with_database(command).await,
+        Command::Database(command) => run_with_database(command).await,
     }
 }
 
-async fn run_with_database(command: Command) -> anyhow::Result<()> {
+async fn run_with_database(command: DatabaseCommand) -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid configuration")?;
     tracing::debug!(?config, "configuration loaded");
     let pool = db::connect(&config.database_url)
@@ -99,11 +107,11 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
         .context("cannot connect to Postgres")?;
 
     match command {
-        Command::Migrate => {
+        DatabaseCommand::Migrate => {
             db::migrate(&pool).await.context("migration failed")?;
             tracing::info!("migrations applied");
         }
-        Command::Serve => {
+        DatabaseCommand::Serve => {
             db::migrate(&pool).await.context("migration failed")?;
             let search = meili(&config)?;
             // Not fatal: Meilisearch may start later; `reindex` applies settings too.
@@ -121,7 +129,7 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
             tracing::info!(addr = %config.bind_addr, "listening");
             http::serve(listener, state).await?;
         }
-        Command::Reindex => {
+        DatabaseCommand::Reindex => {
             let search = meili(&config)?;
             let stats = search::reindex(&pool, search.as_ref())
                 .await
@@ -132,12 +140,12 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
                 "search index rebuilt"
             );
         }
-        Command::CreateToken { name, scopes } => {
+        DatabaseCommand::CreateToken { name, scopes } => {
             let token = tokens::create(&pool, &name, &scopes).await?;
             println!("{token}");
             eprintln!("Token for {name:?} created. Store it now: it cannot be shown again.");
         }
-        Command::DeleteDocument { id, force } => {
+        DatabaseCommand::DeleteDocument { id, force } => {
             let search = meili(&config)?;
             let store = OriginalsStore::new(&config.originals_dir);
             let deleted = admin::delete_document(&pool, &store, search.as_ref(), id, force).await?;
@@ -153,7 +161,7 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
             }
             incomplete(deleted.problems)?;
         }
-        Command::Reextract { id } => {
+        DatabaseCommand::Reextract { id } => {
             let extractor = LocalExtractor::new(OarOcr::new(config.ocr.clone()));
             let ingestor = Ingestor::new(
                 pool,
@@ -176,8 +184,7 @@ async fn run_with_database(command: Command) -> anyhow::Result<()> {
                     .collect(),
             )?;
         }
-        Command::Healthcheck => unreachable!("run handles it without a database"),
-        Command::RevokeToken { name } => {
+        DatabaseCommand::RevokeToken { name } => {
             if !tokens::revoke(&pool, &name).await? {
                 anyhow::bail!("{name:?} has no active token");
             }
@@ -266,7 +273,7 @@ mod tests {
     #[test]
     fn create_token_defaults_to_read_scope() {
         match parse(&["create-token", "--name", "bot"]).unwrap() {
-            Command::CreateToken { name, scopes } => {
+            Command::Database(DatabaseCommand::CreateToken { name, scopes }) => {
                 assert_eq!(name, "bot");
                 assert_eq!(scopes, [Scope::Read]);
             }
@@ -287,7 +294,9 @@ mod tests {
         ])
         .unwrap()
         {
-            Command::CreateToken { scopes, .. } => assert_eq!(scopes, [Scope::Read, Scope::Write]),
+            Command::Database(DatabaseCommand::CreateToken { scopes, .. }) => {
+                assert_eq!(scopes, [Scope::Read, Scope::Write]);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -300,26 +309,33 @@ mod tests {
         assert!(parse(&["bogus"]).is_err());
         assert!(matches!(
             parse(&["revoke-token", "--name", "bot"]).unwrap(),
-            Command::RevokeToken { name } if name == "bot"
+            Command::Database(DatabaseCommand::RevokeToken { name }) if name == "bot"
         ));
-        assert!(matches!(parse(&["serve"]).unwrap(), Command::Serve));
+        assert!(matches!(
+            parse(&["serve"]).unwrap(),
+            Command::Database(DatabaseCommand::Serve)
+        ));
+        assert!(matches!(
+            parse(&["healthcheck"]).unwrap(),
+            Command::Healthcheck
+        ));
         assert!(parse(&["delete-document"]).is_err(), "id is required");
         assert!(parse(&["reextract"]).is_err(), "id is required");
         assert!(matches!(
             parse(&["reextract", "--id", "7"]).unwrap(),
-            Command::Reextract { id: 7 }
+            Command::Database(DatabaseCommand::Reextract { id: 7 })
         ));
         assert!(parse(&["delete-document", "--id", "x"]).is_err());
         assert!(matches!(
             parse(&["delete-document", "--id", "7"]).unwrap(),
-            Command::DeleteDocument {
+            Command::Database(DatabaseCommand::DeleteDocument {
                 id: 7,
                 force: false
-            }
+            })
         ));
         assert!(matches!(
             parse(&["delete-document", "--id", "7", "--force"]).unwrap(),
-            Command::DeleteDocument { id: 7, force: true }
+            Command::Database(DatabaseCommand::DeleteDocument { id: 7, force: true })
         ));
     }
 }
