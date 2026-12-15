@@ -694,3 +694,19 @@ async fn put_description_errors(db: PgPool) {
         .json();
     assert_eq!(stored["description"], DESCRIPTION, "unchanged");
 }
+
+#[sqlx::test]
+async fn a_wrong_method_is_method_not_allowed_in_the_error_shape(db: PgPool) {
+    let api = Api::new(db);
+    let writer = api.writer().await;
+    let reply = api
+        .send_json(
+            "PATCH",
+            Some(&writer),
+            "/api/v1/documents/1/description",
+            &json!({"description": "x"}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(reply.error_code(), "method_not_allowed");
+}

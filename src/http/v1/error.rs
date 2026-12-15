@@ -12,6 +12,7 @@
 //! | `unauthorized` | 401 | missing, unknown or revoked bearer token |
 //! | `forbidden` | 403 | the token lacks the scope |
 //! | `not_found` | 404 | unknown document id or unknown `/api/v1` path |
+//! | `method_not_allowed` | 405 | the path exists but not with this method |
 //! | `invalid_request` | 400 (or the 4xx axum chose, e.g. 415) | bad parameters or body |
 //! | `payload_too_large` | 413 | request body over the limit |
 //! | `original_missing` | 410 | the document exists but its original file is not in the store |
@@ -35,6 +36,7 @@ pub enum V1Error {
     Unauthorized,
     Forbidden(String),
     NotFound(String),
+    MethodNotAllowed,
     /// A client error; the status is 400 unless axum picked a more precise
     /// 4xx (e.g. 415 for a missing JSON content type).
     InvalidRequest(StatusCode, String),
@@ -79,6 +81,11 @@ impl IntoResponse for V1Error {
             ),
             V1Error::Forbidden(message) => (StatusCode::FORBIDDEN, "forbidden", message),
             V1Error::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message),
+            V1Error::MethodNotAllowed => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "this endpoint does not support the method".to_owned(),
+            ),
             V1Error::InvalidRequest(status, message) => (status, "invalid_request", message),
             V1Error::PayloadTooLarge(message) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)

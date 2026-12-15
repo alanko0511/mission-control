@@ -35,6 +35,11 @@ pub fn routes(upload_limit: usize) -> Router<AppState> {
         .route("/documents/{id}/file", get(download))
         .route("/documents/{id}/description", put(set_description))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+async fn method_not_allowed() -> V1Error {
+    V1Error::MethodNotAllowed
 }
 
 async fn not_found() -> V1Error {
