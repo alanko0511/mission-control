@@ -5,13 +5,16 @@ docs/deployment.md; a failure prints the rule and exits non-zero.
 Standard library plus PyYAML only.
 """
 
+import os
 import pathlib
 import re
 import sys
 
 import yaml
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(
+    os.environ.get("CHECK_CONFIG_ROOT") or pathlib.Path(__file__).resolve().parent.parent
+)
 IMAGE = "${MC_IMAGE:-ghcr.io/alanko0511/mission-control}:${MC_IMAGE_TAG:-main}"
 BIND = "${BIND_IP:-127.0.0.1}:"
 PIPELINE = "pipeline.yml"
@@ -29,6 +32,16 @@ DEPLOY_SECRETS = {
     "DEPLOY_USER",
     "DEPLOY_SSH_KEY",
     "DEPLOY_KNOWN_HOSTS",
+}
+# The private denylist of the repo hygiene check: a repository secret that
+# only the config job reads.
+HYGIENE_SECRET = "HYGIENE_DENYLIST"
+HYGIENE_ENV = {
+    "HYGIENE_DENYLIST": "${{ secrets.HYGIENE_DENYLIST }}",
+    "HYGIENE_PR_TITLE": "${{ github.event.pull_request.title }}",
+    "HYGIENE_PR_BODY": "${{ github.event.pull_request.body }}",
+    "HYGIENE_BASE_SHA": "${{ github.event.pull_request.base.sha || github.event.before }}",
+    "HYGIENE_HEAD_SHA": "${{ github.event.pull_request.head.sha || github.event.after }}",
 }
 
 failures = []
@@ -220,6 +233,21 @@ def no_secrets_in_scripts(path, workflow):
             )
 
 
+# Event data an outside contributor controls (titles, bodies, branch names,
+# commit messages): expanded inside run: it becomes shell code.
+UNTRUSTED_EXPRESSION = re.compile(r"\$\{\{[^}]*\bgithub\.(?:event\.|head_ref\b)")
+
+
+def no_event_data_in_scripts(path, workflow):
+    for name, job in (workflow.get("jobs") or {}).items():
+        for step in job.get("steps", []):
+            check(
+                not UNTRUSTED_EXPRESSION.search(str(step.get("run", ""))),
+                f"{path}: job {name} passes untrusted github.event / github.head_ref "
+                "values through env:, never in run:",
+            )
+
+
 def tool_is_pinned(job, tool):
     """The config job downloads <tool> at a pinned version and checks its
     SHA-256 (both in the job's env:), instead of taking the runner's or
@@ -372,6 +400,7 @@ def check_pipeline():
     )
     for tool in ("actionlint", "shellcheck"):
         tool_is_pinned(config, tool)
+    check_hygiene_inputs(config)
 
     # Build stage.
     check(build.get("runs-on") == "ubuntu-24.04-arm", "the image builds on native arm64")
@@ -455,15 +484,17 @@ def check_pipeline():
     )
     used = set(re.findall(r"secrets\.([A-Z_]+)", raw))
     check(
-        used - {"GITHUB_TOKEN"} == DEPLOY_SECRETS,
+        used - {"GITHUB_TOKEN"} == DEPLOY_SECRETS | {HYGIENE_SECRET},
         f"{PIPELINE} uses exactly the documented secrets (got {sorted(used)})",
     )
     for name, other in jobs.items():
+        allowed = {"GITHUB_TOKEN"} | ({HYGIENE_SECRET} if name == "config" else set())
         if name != "deploy":
             check(
                 set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(other, width=1000)))
-                <= {"GITHUB_TOKEN"},
-                f"job {name} uses no deploy secrets (only the deploy job does)",
+                <= allowed,
+                f"job {name} uses no deploy secrets (only the deploy job does; "
+                f"config reads only {HYGIENE_SECRET})",
             )
     for secret in ("DEPLOY_USER", "DEPLOY_HOST", "DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS"):
         check(
@@ -476,6 +507,26 @@ def check_pipeline():
     check_mc_jobs(jobs)
     uses_are_pinned(PIPELINE, pipeline)
     no_secrets_in_scripts(PIPELINE, pipeline)
+    no_event_data_in_scripts(PIPELINE, pipeline)
+
+
+def check_hygiene_inputs(config):
+    """The config job runs the repo hygiene check (scripts/check-config.sh)
+    over the full history, with the pull request and the commit range
+    passed only through env: (docs/deployment.md, "Repo hygiene inputs")."""
+    steps = config.get("steps") or []
+    checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    check(
+        len(checkouts) == 1 and (checkouts[0].get("with") or {}).get("fetch-depth") == 0,
+        f"{PIPELINE}: config job checks out the full history (fetch-depth: 0)",
+    )
+    runs = [s for s in steps if "check-config.sh" in str(s.get("run", ""))]
+    env = (runs[0].get("env") or {}) if len(runs) == 1 else {}
+    for key, value in HYGIENE_ENV.items():
+        check(
+            env.get(key) == value,
+            f"{PIPELINE}: the check-config step gets {key}: {value} through env:",
+        )
 
 
 def check_mc_jobs(jobs):

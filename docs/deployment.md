@@ -253,7 +253,16 @@ needs them, so they never hold up or block a deploy.
   workspace (the server and `crates/mc`; `mc`'s tests run it against the
   server in-process) against a Postgres 17 service container, with `Swatinem/rust-cache`;
   `config` runs `scripts/check-config.sh` in strict mode (policy checks,
-  `docker compose config`, actionlint, shellcheck, deploy script tests).
+  `docker compose config`, actionlint, shellcheck, deploy script tests,
+  and the repo hygiene check, see CONTRIBUTING.md). Its checkout has
+  `fetch-depth: 0` so the hygiene check can read the commit messages of
+  the change. Repo hygiene inputs: the check-config step gets
+  `HYGIENE_DENYLIST` (secret), `HYGIENE_PR_TITLE`, `HYGIENE_PR_BODY`,
+  `HYGIENE_BASE_SHA` and `HYGIENE_HEAD_SHA` (the pull request's base and
+  head, or the push's before and after) through `env:` only. No workflow
+  expands `github.event.*` or `github.head_ref` inside `run:`: pull
+  request text, branch names and commit messages are attacker-controlled
+  and would become shell code (`scripts/check_config.py` enforces this).
   actionlint and shellcheck are release downloads pinned
   by version and SHA-256 in the `config` job's `env:` (never the runner's
   or apt's version, whose findings drift); to upgrade one, change both
@@ -333,6 +342,12 @@ secrets), so only the deploy job can read them:
 
 `GITHUB_TOKEN` (automatic) pushes the image and publishes the
 `mc-latest` release.
+
+One **repository secret** (not an environment secret: the `config` job
+has no environment): `HYGIENE_DENYLIST`, the private denylist of the repo
+hygiene check (one regex per line; CONTRIBUTING.md). Only the `config`
+job reads it. While it is unset the check runs the public patterns only
+and leaves a notice in the run.
 
 ### GitHub settings
 

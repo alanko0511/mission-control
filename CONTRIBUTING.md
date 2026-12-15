@@ -55,6 +55,63 @@ use placeholders (`example.com`, `nas.example.com`, `100.x.y.z`,
 "documents share", "the operator", "bots"). Never commit real hostnames,
 addresses, user or bot names, tokens or `.env` files; only `.env.example`.
 
+### Repo hygiene check
+
+`scripts/check_hygiene.py` (run by `scripts/check-config.sh`, so in the
+`config` CI job) enforces this. It scans:
+
+- every tracked file (plus untracked, not ignored files on a local run),
+  line by line; binary files are skipped;
+- the commit messages of the change and the commits' author and
+  committer addresses;
+- the pull request title and body.
+
+Public patterns, defined in the checker: private IPv4 addresses (RFC 1918
+and the 100.64.0.0/10 shared range; documentation ranges and loopback are
+fine), `*.ts.net` names, hostnames under `.local`, `.lan`, `.internal` and
+`.home.arpa`, home directories (placeholders such as `/home/me` are
+fine), email addresses other than `example.com`/`example.org` and noreply
+addresses, `ssh:` URLs, and the shapes of GitHub tokens, Tailscale keys
+and PEM private keys.
+
+A private denylist adds patterns that would themselves reveal what they
+protect. It is a repository secret, `HYGIENE_DENYLIST` (one Python regex
+per line; blank lines and `#` comments allowed), that only the `config`
+job reads. Pull requests from forks do not get secrets, so for them the
+check runs the public patterns only. On a hit the check prints only where
+(`file:line`, `commit <sha>`, `pr-title`, `pr-body`, or "tracked file
+path" for a file name) and which pattern (a public pattern's name, or
+`private pattern #N`, N being the line number in the denylist), never the
+matched text or the pattern. Without a denylist it prints a notice and
+checks the public patterns only; making the denylist mandatory in CI is
+planned.
+
+Run it locally:
+
+```sh
+python3 scripts/check_hygiene.py                    # public patterns only
+MC_HYGIENE_DENYLIST_FILE=/path/to/denylist.txt python3 scripts/check_hygiene.py
+scripts/test-hygiene.sh                             # the checker's own tests
+```
+
+Inputs, all optional (CI sets them):
+
+| variable | meaning |
+|---|---|
+| `HYGIENE_DENYLIST` | the denylist itself (wins over the file) |
+| `MC_HYGIENE_DENYLIST_FILE` | a path to the denylist, for local runs |
+| `HYGIENE_BASE_SHA`, `HYGIENE_HEAD_SHA` | the commits `base..head` to check; an all-zero base checks only `head`. Default: the branch since `origin/main`; without `origin/main`, commits are skipped with a notice |
+| `HYGIENE_PR_TITLE`, `HYGIENE_PR_BODY` | the pull request text |
+
+Exceptions live in `scripts/hygiene-allow.txt`, one per line:
+`<path-glob> <selector> <reason>`. The selector is a public pattern name,
+`private:N` or `private:*`; the reason is required, and must not say what
+a private pattern matches. An exception covers only the files its glob
+matches. A malformed line, a missing reason or a public-pattern entry
+that no longer exempts anything fails the check. There is no inline
+marker and no switch to turn the check off: fix the text, or add a
+reviewed entry to the allow file.
+
 ## Commits and pull requests
 
 Small, focused commits with a clear message (`feat: ...`, `fix: ...`,

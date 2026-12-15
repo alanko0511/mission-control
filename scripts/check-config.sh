@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Validate the deployment files: policy checks (scripts/check_config.py),
-# then `docker compose config`, actionlint, shellcheck and the deploy.sh
-# tests. Tools that are not installed are reported as SKIPPED; set
-# CHECK_CONFIG_STRICT=1 (as CI does) to fail instead.
+# then `docker compose config`, actionlint, shellcheck, the deploy.sh
+# tests and the repo hygiene check (scripts/check_hygiene.py). Tools that
+# are not installed are reported as SKIPPED; set CHECK_CONFIG_STRICT=1 (as
+# CI does) to fail instead.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,6 +17,7 @@ skip() {
 
 echo "== policy checks"
 python3 scripts/check_config.py
+scripts/test-check-config.sh
 
 echo "== docker compose config"
 if docker compose version >/dev/null 2>&1; then
@@ -59,6 +61,12 @@ fi
 
 echo "== deploy.sh tests"
 scripts/test-deploy.sh
+
+echo "== repo hygiene"
+# The checker's tests (synthetic fixtures only), then the check itself over
+# this repository; CI passes the private denylist and the PR through env.
+scripts/test-hygiene.sh
+python3 scripts/check_hygiene.py
 
 if ((${#skipped[@]})); then
   echo "Skipped: ${skipped[*]}"
