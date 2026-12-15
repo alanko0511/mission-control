@@ -5,10 +5,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::description::Description;
 use crate::documents::{self, Document};
 use crate::http::AppState;
+use crate::ingest::{IngestError, Ingested, Metadata, Upload};
 use crate::records;
 use crate::search::{DocumentHit, RecordEntry, SearchError, SearchRequest, Target};
+use crate::tokens::Bot;
 
 /// A document with its linked records and its page in the web UI.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -118,4 +121,51 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
             .collect(),
         records: results.records,
     })
+}
+
+/// A file uploaded by a bot (HTTP upload, `/api/v1`, MCP `upload_document`).
+pub struct BotUpload {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub description: Description,
+    pub metadata: Metadata,
+    /// The document's source; blank or `None` means the bot's name.
+    pub source: Option<String>,
+}
+
+/// What [`upload_document`] stored (or found, for a duplicate).
+pub struct Uploaded {
+    pub ingested: Ingested,
+    pub document: Document,
+}
+
+/// Ingest a bot's upload: the source defaults to the bot's name and the
+/// bot is recorded as `extra.uploaded_by`.
+pub async fn upload_document(
+    state: &AppState,
+    bot: &Bot,
+    upload: BotUpload,
+) -> Result<Uploaded, IngestError> {
+    let source = upload
+        .source
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| bot.name.clone());
+    let mut extra = serde_json::Map::new();
+    extra.insert("uploaded_by".into(), bot.name.clone().into());
+    let ingested = state
+        .ingestor
+        .ingest(Upload {
+            filename: upload.filename,
+            bytes: upload.bytes,
+            description: Some(upload.description),
+            metadata: upload.metadata,
+            source,
+            extra,
+        })
+        .await?;
+    let document = documents::get(&state.db, ingested.document_id)
+        .await?
+        .ok_or(IngestError::Database(sqlx::Error::RowNotFound))?;
+    Ok(Uploaded { ingested, document })
 }

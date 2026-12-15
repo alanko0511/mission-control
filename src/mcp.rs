@@ -23,8 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::description::{Description, MAX_DESCRIPTION_CHARS};
 use crate::documents;
 use crate::http::AppState;
-use crate::ingest::{IngestError, Metadata, Upload};
-use crate::operations::{self, DocumentView, SearchParams, SearchView, document_url};
+use crate::ingest::{IngestError, Metadata};
+use crate::operations::{
+    self, BotUpload, DocumentView, SearchParams, SearchView, Uploaded, document_url,
+};
 use crate::query::{self, Preset, QueryError, QueryResult};
 use crate::records::{self, NewRecord, RecordsError, Upserted};
 use crate::tokens::{Bot, Scope};
@@ -296,33 +298,22 @@ impl Tools {
         if bytes.len() > max {
             return Err(format!("the file is larger than {max} bytes"));
         }
-        let source = params
-            .source
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| bot.name.clone());
-        let mut extra = serde_json::Map::new();
-        extra.insert("uploaded_by".into(), bot.name.into());
-
-        let ingested = state
-            .ingestor
-            .ingest(Upload {
+        let Uploaded { ingested, document } = operations::upload_document(
+            state,
+            &bot,
+            BotUpload {
                 filename: params.filename,
                 bytes,
-                description: Some(description),
+                description,
                 metadata: params.metadata,
-                source,
-                extra,
-            })
-            .await
-            .map_err(|e| match e {
-                IngestError::Invalid(message) => message,
-                other => internal(other),
-            })?;
-        let document = documents::get(&state.db, ingested.document_id)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| internal("ingested document vanished"))?;
+                source: params.source,
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            IngestError::Invalid(message) => message,
+            other => internal(other),
+        })?;
         Ok(Json(UploadResult {
             document_id: document.id,
             duplicate: ingested.duplicate,

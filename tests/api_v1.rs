@@ -6,7 +6,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use common::{DESCRIPTION, Harness};
+use common::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use http_body_util::BodyExt;
 use mission_control::description::Description;
 use mission_control::http::router;
@@ -88,6 +88,32 @@ impl Api {
             headers,
             bytes,
         }
+    }
+
+    async fn writer(&self) -> String {
+        self.token("writer-bot", &[Scope::Write]).await
+    }
+
+    fn authorized(
+        builder: axum::http::request::Builder,
+        token: Option<&str>,
+    ) -> axum::http::request::Builder {
+        match token {
+            Some(token) => builder.header(header::AUTHORIZATION, format!("Bearer {token}")),
+            None => builder,
+        }
+    }
+
+    /// `POST` a multipart body built by [`multipart`].
+    async fn post_form(&self, token: Option<&str>, path: &str, body: Vec<u8>) -> Reply {
+        let request = Self::authorized(Request::post(path), token)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        self.send(request).await
     }
 
     async fn get(&self, token: Option<&str>, path: &str) -> Reply {
@@ -363,4 +389,206 @@ async fn download_errors_tell_unknown_documents_from_lost_files(db: PgPool) {
         .to_owned();
     assert!(!message.contains(root.to_str().unwrap()), "{message}");
     assert!(!message.contains('/'), "no paths: {message}");
+}
+
+#[sqlx::test]
+async fn upload_stores_the_file_with_its_description_and_metadata(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.writer().await;
+    let body = multipart(
+        &[
+            ("description", "  March power bill for the house  "),
+            ("title", "March power bill"),
+            ("doc_type", "bill"),
+            ("doc_date", "2026-03-31"),
+            ("correspondent", "Example Utility"),
+            ("tags", "power,house"),
+            ("tags", "2026"),
+            (
+                "amounts",
+                r#"[{"amount": "61.20", "currency": "CAD", "label": "due"}]"#,
+            ),
+        ],
+        Some(("march.pdf", b"%PDF-1.4 march")),
+    );
+
+    let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.json());
+    let body = reply.json();
+    let id = body["id"].as_i64().expect("id");
+    assert_eq!(body["duplicate"], false);
+    assert!(body["job_id"].is_i64());
+    assert_eq!(
+        body["url"],
+        format!("https://records.example.com/documents/{id}")
+    );
+    let document = &body["document"];
+    assert_eq!(document["id"], id);
+    assert_eq!(document["description"], "March power bill for the house");
+    assert_eq!(document["title"], "March power bill");
+    assert_eq!(document["doc_type"], "bill");
+    assert_eq!(document["doc_date"], "2026-03-31");
+    assert_eq!(document["correspondent"], "Example Utility");
+    assert_eq!(document["tags"], json!(["power", "house", "2026"]));
+    assert_eq!(
+        document["amounts"],
+        json!([{"amount": "61.20", "currency": "CAD", "label": "due"}])
+    );
+    assert_eq!(document["original_filename"], "march.pdf");
+    assert_eq!(document["source"], "writer-bot");
+    assert_eq!(document["extraction_status"], "succeeded");
+    assert!(document.get("file_ref").is_none());
+
+    let stored = api
+        .get(
+            Some(&api.reader().await),
+            &format!("/api/v1/documents/{id}"),
+        )
+        .await;
+    assert_eq!(stored.json()["title"], "March power bill");
+}
+
+#[sqlx::test]
+async fn uploading_the_same_bytes_twice_returns_the_existing_document(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.writer().await;
+    let first = api
+        .post_form(
+            Some(&token),
+            "/api/v1/documents",
+            multipart(
+                &[("description", DESCRIPTION), ("title", "First")],
+                Some(("a.pdf", b"%PDF-1.4 same")),
+            ),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    let id = first.json()["id"].as_i64().unwrap();
+
+    let again = api
+        .post_form(
+            Some(&token),
+            "/api/v1/documents",
+            multipart(
+                &[("description", "Another summary"), ("title", "Second")],
+                Some(("b.pdf", b"%PDF-1.4 same")),
+            ),
+        )
+        .await;
+
+    assert_eq!(again.status, StatusCode::OK, "{}", again.json());
+    let body = again.json();
+    assert_eq!(body["duplicate"], true);
+    assert_eq!(body["id"], id);
+    assert_eq!(body["document"]["title"], "First", "metadata kept");
+    assert_eq!(body["document"]["description"], DESCRIPTION);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+fn upload_body() -> Vec<u8> {
+    multipart(
+        &[("description", DESCRIPTION)],
+        Some(("a.pdf", b"%PDF-1.4 a")),
+    )
+}
+
+#[sqlx::test]
+async fn upload_needs_a_valid_write_token(db: PgPool) {
+    let api = Api::new(db);
+    for token in [None, Some("mc_not_a_real_token")] {
+        let reply = api
+            .post_form(token, "/api/v1/documents", upload_body())
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error_code(), "unauthorized");
+    }
+    let reader = api.reader().await;
+    let reply = api
+        .post_form(Some(&reader), "/api/v1/documents", upload_body())
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.error_code(), "forbidden");
+}
+
+#[sqlx::test]
+async fn upload_rejects_bad_forms_as_invalid_request(db: PgPool) {
+    let api = Api::new(db.clone());
+    let token = api.writer().await;
+    let file = Some(("a.pdf", b"%PDF-1.4 a".as_slice()));
+    let too_long = "x".repeat(2001);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("no description", multipart(&[], file)),
+        (
+            "blank description",
+            multipart(&[("description", "   ")], file),
+        ),
+        (
+            "description too long",
+            multipart(&[("description", &too_long)], file),
+        ),
+        (
+            "bad doc_date",
+            multipart(
+                &[("description", DESCRIPTION), ("doc_date", "31/03/2026")],
+                file,
+            ),
+        ),
+        (
+            "bad amounts",
+            multipart(&[("description", DESCRIPTION), ("amounts", "12.34")], file),
+        ),
+        (
+            "bad amount value",
+            multipart(
+                &[
+                    ("description", DESCRIPTION),
+                    ("amounts", r#"[{"amount": "lots", "currency": "CAD"}]"#),
+                ],
+                file,
+            ),
+        ),
+        (
+            "unknown field",
+            multipart(&[("description", DESCRIPTION), ("titel", "typo")], file),
+        ),
+        ("no file", multipart(&[("description", DESCRIPTION)], None)),
+        (
+            "empty file",
+            multipart(&[("description", DESCRIPTION)], Some(("a.pdf", b""))),
+        ),
+    ];
+    for (case, body) in cases {
+        let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{case}: {}",
+            reply.json()
+        );
+        assert_eq!(reply.error_code(), "invalid_request", "{case}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test]
+async fn upload_of_a_file_over_the_limit_is_payload_too_large(db: PgPool) {
+    let api = Api::new(db);
+    let token = api.writer().await;
+    // The test router allows 4096-byte files.
+    let body = multipart(
+        &[("description", DESCRIPTION)],
+        Some(("big.pdf", &[b'x'; 4097])),
+    );
+    let reply = api.post_form(Some(&token), "/api/v1/documents", body).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.error_code(), "payload_too_large");
 }

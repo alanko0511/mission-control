@@ -7,22 +7,29 @@
 pub mod error;
 mod extract;
 
-use axum::extract::State;
-use axum::http::{HeaderName, HeaderValue};
+use axum::extract::{DefaultBodyLimit, Multipart, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
+use serde::Serialize;
 
 use super::AppState;
 use super::original::{self, Disposition, OriginalError};
-use crate::documents;
-use crate::operations::{self, DocumentView, SearchParams, SearchView};
+use super::upload_form::{self, Fields, UploadForm};
+use crate::documents::{self, Document};
+use crate::operations::{self, BotUpload, DocumentView, SearchParams, SearchView};
 use error::V1Error;
-use extract::{Path, Query, Read};
+use extract::{Path, Query, Read, Write};
 
-pub fn routes() -> Router<AppState> {
+/// `upload_limit` caps the whole multipart body of an upload.
+pub fn routes(upload_limit: usize) -> Router<AppState> {
     Router::new()
         .route("/search", get(search))
+        .route(
+            "/documents",
+            axum::routing::post(upload).layer(DefaultBodyLimit::max(upload_limit)),
+        )
         .route("/documents/{id}", get(get_document))
         .route("/documents/{id}/file", get(download))
         .fallback(not_found)
@@ -92,4 +99,62 @@ async fn download(
         response.headers_mut().insert(CONTENT_SHA256, sha256);
     }
     Ok(response)
+}
+
+#[derive(Debug, Serialize)]
+struct UploadView {
+    /// The stored document; for a duplicate, the existing one.
+    id: i64,
+    /// True if these bytes were already stored: the existing document is
+    /// returned unchanged (a missing description is filled in).
+    duplicate: bool,
+    job_id: i64,
+    /// The document's page in the web UI.
+    url: String,
+    document: Document,
+}
+
+/// `POST /api/v1/documents`: the multipart upload form of
+/// `POST /api/documents` (see [`upload_form`]). 201 for a new document,
+/// 200 for identical bytes already stored.
+async fn upload(
+    State(state): State<AppState>,
+    Write(bot): Write,
+    form: Multipart,
+) -> Result<(StatusCode, Json<UploadView>), V1Error> {
+    let UploadForm {
+        filename,
+        bytes,
+        description,
+        metadata,
+        source_bot,
+    } = upload_form::read(form, state.max_upload_bytes, Fields::WithSourceBot).await?;
+    let uploaded = operations::upload_document(
+        &state,
+        &bot,
+        BotUpload {
+            filename,
+            bytes,
+            description,
+            metadata,
+            source: source_bot,
+        },
+    )
+    .await?;
+    let status = if uploaded.ingested.duplicate {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let id = uploaded.document.id;
+    Ok((
+        status,
+        Json(UploadView {
+            id,
+            duplicate: uploaded.ingested.duplicate,
+            job_id: uploaded.ingested.job_id,
+            url: operations::document_url(&state, id),
+            document: uploaded.document,
+        }),
+    ))
 }

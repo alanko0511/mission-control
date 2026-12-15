@@ -6,7 +6,8 @@ use serde::de::DeserializeOwned;
 
 use super::error::V1Error;
 use crate::http::AppState;
-use crate::http::auth::ReadAccess;
+use crate::http::auth::{Authorized, ReadAccess, WriteAccess};
+use crate::tokens::Bot;
 
 /// A bot whose token has the `read` scope (401 / 403 otherwise).
 pub struct Read;
@@ -17,6 +18,18 @@ impl FromRequestParts<AppState> for Read {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, V1Error> {
         ReadAccess::from_request_parts(parts, state).await?;
         Ok(Read)
+    }
+}
+
+/// A bot whose token has the `write` scope (401 / 403 otherwise).
+pub struct Write(pub Bot);
+
+impl FromRequestParts<AppState> for Write {
+    type Rejection = V1Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, V1Error> {
+        let Authorized(bot) = WriteAccess::from_request_parts(parts, state).await?;
+        Ok(Write(bot))
     }
 }
 

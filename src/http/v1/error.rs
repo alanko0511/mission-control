@@ -27,6 +27,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
 use crate::http::error::ApiError;
+use crate::http::upload_form::FormError;
+use crate::ingest::IngestError;
 
 #[derive(Debug)]
 pub enum V1Error {
@@ -128,6 +130,22 @@ impl From<ApiError> for V1Error {
             }
             ApiError::Status(status, message) => V1Error::Internal(format!("{status}: {message}")),
             ApiError::Internal(detail) => V1Error::Internal(detail),
+        }
+    }
+}
+
+/// A rejected upload form (bad field, too large).
+impl From<FormError> for V1Error {
+    fn from(e: FormError) -> Self {
+        ApiError::Status(e.status, e.message).into()
+    }
+}
+
+impl From<IngestError> for V1Error {
+    fn from(e: IngestError) -> Self {
+        match e {
+            IngestError::Invalid(message) => V1Error::invalid(message),
+            other => V1Error::internal(other),
         }
     }
 }

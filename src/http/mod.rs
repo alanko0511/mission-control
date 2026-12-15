@@ -63,7 +63,7 @@ pub fn router(state: AppState) -> Router {
             get(documents::get).patch(documents::patch),
         )
         .route("/api/documents/{id}/original", get(documents::original))
-        .nest("/api/v1", v1::routes())
+        .nest("/api/v1", v1::routes(upload_limit))
         .route_service(
             "/mcp",
             tower::ServiceBuilder::new()
