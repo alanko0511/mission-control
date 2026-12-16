@@ -1,11 +1,10 @@
 //! `mc records add`: the server's money rules for records, checked before
 //! the batch is sent.
 
-use mc_rules::{RecordProblem, check_record_money};
+use mc_rules::{AmountProblem, RecordProblem, check_record_money};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::upload::amount_problem;
 
 /// Check each record's amount and currency in order, as the server does
 /// after a record's kind, source and external_id. At the first record
@@ -46,6 +45,21 @@ pub fn check(batch: &Value) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Why `amount` is unusable, in mc's words.
+fn amount_problem(amount: &str, problem: AmountProblem) -> String {
+    match problem {
+        AmountProblem::NotDecimal => format!("{amount:?} is not a decimal number like -12.50"),
+        AmountProblem::TooPrecise => format!(
+            "{amount:?} has more than {} decimal places",
+            mc_rules::MAX_DECIMAL_PLACES
+        ),
+        AmountProblem::TooLarge => format!(
+            "{amount:?} has more than {} digits before the decimal point",
+            mc_rules::MAX_INTEGER_DIGITS
+        ),
+    }
 }
 
 /// A record's fields as the server's money check sees them.

@@ -82,7 +82,7 @@ fn refused(out: &Output, code: &str, needle: &str, what: &str) {
 #[tokio::test]
 async fn upload_needs_a_description() -> anyhow::Result<()> {
     let home = home()?;
-    home.upload_refused(&[], "description_required", "--description")
+    home.upload_refused(&[], "description_required", "description is required")
         .await?;
     home.upload_refused(&["--description", "  "], "description_required", "blank")
         .await?;
@@ -130,13 +130,13 @@ async fn upload_amounts_need_a_currency_code() -> anyhow::Result<()> {
     home.upload_refused(
         &["--description", "A note.", "--amount", "12.50:dollars"],
         "invalid_currency",
-        r#"currency "dollars" is not a 3-letter code like CAD"#,
+        r#"currency "dollars" is not an ISO 4217 code like "CAD""#,
     )
     .await?;
     home.upload_refused(
         &["--description", "A note.", "--amount", "12.50"],
         "invalid_currency",
-        "has no currency",
+        "currency is required when amount is set",
     )
     .await?;
     home.upload_refused(
@@ -159,9 +159,12 @@ async fn upload_amounts_need_a_currency_code() -> anyhow::Result<()> {
 async fn bills_invoices_and_receipts_need_an_amount() -> anyhow::Result<()> {
     let home = home()?;
     for (doc_type, needle) in [
-        ("bill", "a bill needs at least one --amount"),
-        (" Invoice ", "an invoice needs at least one --amount"),
-        ("RECEIPT", "a receipt needs at least one --amount"),
+        ("bill", r#"doc_type "bill" needs at least one amount"#),
+        (
+            " Invoice ",
+            r#"doc_type "invoice" needs at least one amount"#,
+        ),
+        ("RECEIPT", r#"doc_type "receipt" needs at least one amount"#),
     ] {
         home.upload_refused(
             &["--description", "A document.", "--doc-type", doc_type],
@@ -192,8 +195,12 @@ async fn a_statement_needs_its_closing_balance() -> anyhow::Result<()> {
     for amounts in [vec![], vec!["--amount", "12.00:CAD:total"]] {
         let mut args = vec!["--description", "A statement.", "--doc-type", "Statement"];
         args.extend(amounts);
-        home.upload_refused(&args, "amounts_required", "--amount 2726.46:CAD:balance")
-            .await?;
+        home.upload_refused(
+            &args,
+            "amounts_required",
+            r#"doc_type "statement" needs its closing balance"#,
+        )
+        .await?;
     }
     for label in [
         "balance",
@@ -217,28 +224,24 @@ async fn a_statement_needs_its_closing_balance() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The server checks the format of every amount and currency before the
-/// description, the precision after it, then the document type; mc too,
-/// so a request with several problems gets the same code on both sides.
+/// Every broken rule is reported, in the server's order and words:
+/// the description, then each amount (format, currency, precision), then
+/// what the document type needs; the code is the first problem's.
 #[tokio::test]
-async fn upload_checks_run_in_the_servers_order() -> anyhow::Result<()> {
+async fn upload_reports_every_problem_in_the_servers_order() -> anyhow::Result<()> {
     let home = home()?;
-    for (args, code) in [
+    for (args, expected) in [
         (
             vec!["--description", " ", "--amount", "12,50:CAD"],
-            "invalid_amount",
+            r#"mc: description_required: description must not be blank; amount "12,50" is not a decimal number like "-12.50""#,
         ),
         (
             vec!["--description", " ", "--amount", "1:dollars"],
-            "invalid_currency",
+            r#"mc: description_required: description must not be blank; currency "dollars" is not an ISO 4217 code like "CAD""#,
         ),
         (
-            vec!["--amount", "1:CAD", "--amount", "2,5:CAD"],
-            "invalid_amount",
-        ),
-        (
-            vec!["--description", " ", "--amount", "1.00001:CAD"],
-            "description_required",
+            vec!["--amount", "1:CAD", "--amount", "2,5"],
+            r#"mc: description_required: description is required: a short plain-text summary of the file; amount "2,5" is not a decimal number like "-12.50"; currency is required when amount is set"#,
         ),
         (
             vec![
@@ -247,13 +250,145 @@ async fn upload_checks_run_in_the_servers_order() -> anyhow::Result<()> {
                 "--doc-type",
                 "bill",
                 "--amount",
-                "1.00001:CAD",
+                "1.00001:dollars",
             ],
-            "invalid_amount",
+            r#"mc: invalid_currency: currency "dollars" is not an ISO 4217 code like "CAD"; amount "1.00001" has more than 4 decimal places"#,
         ),
     ] {
-        home.upload_refused(&args, code, "").await?;
+        for dry_run in [false, true] {
+            let mut all = vec!["upload", home.file.as_str()];
+            all.extend_from_slice(&args);
+            if dry_run {
+                all.push("--dry-run");
+            }
+            let out = home.mc().run(&all).await?;
+            out.assert_code(2).assert_hides(SECRET);
+            assert_eq!(
+                out.stderr.lines().next(),
+                Some(expected),
+                "{all:?}: {}",
+                out.stderr
+            );
+        }
     }
+    Ok(())
+}
+
+/// After the server's line, mc adds hints in its own terms (its flags, not
+/// the bot API's JSON fields): the lines after the first one.
+async fn upload_hints(home: &Home, args: &[&str]) -> anyhow::Result<String> {
+    let mut all = vec!["upload", home.file.as_str()];
+    all.extend_from_slice(args);
+    let out = home.mc().run(&all).await?;
+    out.assert_code(2).assert_hides(SECRET);
+    let mut lines = out.stderr.lines();
+    let first = lines.next().unwrap_or_default();
+    assert!(first.starts_with("mc: "), "{all:?}: {}", out.stderr);
+    Ok(lines.collect::<Vec<_>>().join("\n"))
+}
+
+#[tokio::test]
+async fn upload_hints_name_mcs_own_flags() -> anyhow::Result<()> {
+    let home = home()?;
+    let long = "x".repeat(2001);
+    for (args, needle) in [
+        (
+            vec![],
+            "--description is required: one or two plain sentences saying what the document is",
+        ),
+        (
+            vec![
+                "--description",
+                "A statement.",
+                "--doc-type",
+                "statement",
+                "--amount",
+                "12.00:CAD:total",
+            ],
+            "a statement needs its closing balance: an --amount labelled balance, \
+             e.g. --amount 2726.46:CAD:balance (\"closing balance\" and \"closing\" work too)",
+        ),
+        (
+            vec!["--description", "A note.", "--amount", "12.50"],
+            "--amount \"12.50\" has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency",
+        ),
+        (
+            vec!["--description", "A note.", "--amount", "12.50:dollars"],
+            "--amount \"12.50:dollars\": currency \"dollars\" is not a 3-letter code like CAD",
+        ),
+        (
+            vec!["--description", "A bill.", "--doc-type", " Bill "],
+            "a bill needs at least one --amount, e.g. --amount 42.50:CAD:total",
+        ),
+        (
+            vec!["--description", "An invoice.", "--doc-type", "invoice"],
+            "an invoice needs at least one --amount, e.g. --amount 42.50:CAD:total",
+        ),
+        (
+            vec!["--description", " "],
+            "--description must not be blank: one or two plain sentences saying what the document is",
+        ),
+        (
+            vec!["--description", &long],
+            "--description is 2001 characters long; shorten it to at most 2000",
+        ),
+        (
+            vec!["--description", "A note.", "--amount", "12,50:CAD"],
+            "--amount \"12,50:CAD\": AMT must be a decimal number like -12.50",
+        ),
+        (
+            vec!["--description", "A note.", "--amount", "1.00001:CAD:fee"],
+            "--amount \"1.00001:CAD:fee\": AMT takes at most 4 decimal places",
+        ),
+        (
+            vec![
+                "--description",
+                "A note.",
+                "--amount",
+                "1234567890123456:CAD",
+            ],
+            "--amount \"1234567890123456:CAD\": AMT takes at most 15 digits before the decimal point",
+        ),
+    ] {
+        let hints = upload_hints(&home, &args).await?;
+        assert!(
+            hints.contains(needle),
+            "{args:?}: {needle:?} not in hints:\n{hints}"
+        );
+    }
+    Ok(())
+}
+
+/// One hint per line, in the order of the problems (the description, each
+/// --amount, what --doc-type needs), each said once; the exit stays 2.
+#[tokio::test]
+async fn upload_hints_follow_the_problems_order_once_each() -> anyhow::Result<()> {
+    let home = home()?;
+    let hints = upload_hints(
+        &home,
+        &[
+            "--doc-type",
+            "statement",
+            "--amount",
+            "2,5",
+            "--amount",
+            "1:CAD:total",
+            "--amount",
+            "2,5",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        hints,
+        [
+            "  hint: --description is required: one or two plain sentences saying what the document is",
+            "  hint: --amount \"2,5\": AMT must be a decimal number like -12.50",
+            "  hint: --amount \"2,5\" has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency",
+            "  hint: a statement needs its closing balance: an --amount labelled balance, \
+             e.g. --amount 2726.46:CAD:balance (\"closing balance\" and \"closing\" work too)",
+        ]
+        .join("\n")
+    );
     Ok(())
 }
 
@@ -360,7 +495,7 @@ async fn checks_need_no_configuration() -> anyhow::Result<()> {
     refused(
         &out,
         "amounts_required",
-        "--amount",
+        "needs at least one amount",
         "upload without config",
     );
     let out = Mc::new(home.dir.path())

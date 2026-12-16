@@ -139,7 +139,7 @@ pub async fn search(state: &AppState, params: SearchParams) -> Result<SearchView
 pub struct BotUpload {
     pub filename: String,
     pub bytes: Vec<u8>,
-    /// The description, or why there is none (missing or blank).
+    /// The description, or why there is none (missing, blank or too long).
     pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
     /// The document's source; blank or `None` means the bot's name.

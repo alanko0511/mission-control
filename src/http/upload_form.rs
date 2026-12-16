@@ -29,7 +29,8 @@ pub enum Fields {
 pub struct UploadForm {
     pub filename: String,
     pub bytes: Vec<u8>,
-    /// The description, or why there is none (missing or blank).
+    /// The description, or why it is unusable (missing, blank or too
+    /// long); the ingest decides what to do about it.
     pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
     pub source_bot: Option<String>,
@@ -103,12 +104,9 @@ pub async fn read(
         }
     }
     let (filename, bytes) = file.ok_or_else(|| bad_request("missing the \"file\" field"))?;
-    let description = match Description::required(description.as_deref()) {
-        Err(too_long @ DescriptionError::TooLong(_)) => {
-            return Err(bad_request(too_long.to_string()));
-        }
-        other => other,
-    };
+    // A too-long description is refused by the ingest, together with the
+    // other broken rules.
+    let description = Description::required(description.as_deref());
     Ok(UploadForm {
         filename,
         bytes,

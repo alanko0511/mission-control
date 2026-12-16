@@ -2,7 +2,9 @@
 //! Each case is one request written twice: as `mc` arguments and as the
 //! raw form or JSON a bot would send. mc runs against a dead port, so a
 //! refusal (exit 2) can only be local; the server gets the same request
-//! over HTTP. Both must name the same code, or both must accept it.
+//! over HTTP. Both must accept it, or both must name the same code; for an
+//! upload, mc's first line must also be the server's message word for word
+//! (every problem, in order).
 
 use anyhow::Context;
 use mission_control::description::Description;
@@ -15,6 +17,16 @@ use test_support::mc::Mc;
 
 const DEAD: &str = "http://127.0.0.1:9";
 const TOKEN: &str = "mc_parity_token_never_sent";
+/// Stands for a description one character over the limit (2001 x's).
+const LONG: &str = "<too long>";
+
+fn expand(value: &str) -> String {
+    if value == LONG {
+        "x".repeat(mc_rules::MAX_DESCRIPTION_CHARS + 1)
+    } else {
+        value.to_owned()
+    }
+}
 
 /// mc's arguments after `upload FILE`, the form fields the server gets,
 /// and the code both must answer with (`None`: both accept).
@@ -155,12 +167,50 @@ const UPLOADS: &[Upload] = &[
         ],
         code: Some("invalid_currency"),
     },
-    // Several problems: the same one is named first on both sides.
+    // Several problems: all are reported, the description first, then
+    // each amount in order, then the required amounts.
     Upload {
         mc: &["--description", " ", "--amount", "12,50:CAD"],
         form: &[
             ("description", " "),
             ("amounts", r#"[{"amount": "12,50", "currency": "CAD"}]"#),
+        ],
+        code: Some("description_required"),
+    },
+    Upload {
+        mc: &["--description", LONG, "--amount", "12,50:CAD"],
+        form: &[
+            ("description", LONG),
+            ("amounts", r#"[{"amount": "12,50", "currency": "CAD"}]"#),
+        ],
+        code: Some("invalid_request"),
+    },
+    Upload {
+        mc: &["--description", LONG, "--amount", "1.00001:CAD"],
+        form: &[
+            ("description", LONG),
+            ("amounts", r#"[{"amount": "1.00001", "currency": "CAD"}]"#),
+        ],
+        code: Some("invalid_request"),
+    },
+    Upload {
+        mc: &[
+            "--description",
+            "A statement.",
+            "--doc-type",
+            "statement",
+            "--amount",
+            "12,50:CAD:total",
+            "--amount",
+            "3",
+        ],
+        form: &[
+            ("description", "A statement."),
+            ("doc_type", "statement"),
+            (
+                "amounts",
+                r#"[{"label": "total", "amount": "12,50", "currency": "CAD"}, {"amount": "3"}]"#,
+            ),
         ],
         code: Some("invalid_amount"),
     },
@@ -210,32 +260,41 @@ async fn uploads_get_the_same_verdict_from_mc_and_the_server(db: PgPool) -> anyh
         std::fs::write(&path, &bytes)?;
         let path = path.to_str().context("temp path is not UTF-8")?;
 
-        let mut args = vec!["upload", path];
-        args.extend_from_slice(case.mc);
+        let mut args = vec!["upload".to_owned(), path.to_owned()];
+        args.extend(case.mc.iter().map(|arg| expand(arg)));
         let out = Mc::new(home.path())
             .env("MC_ENDPOINT", DEAD)
             .env("MC_TOKEN", TOKEN)
             .run(&args)
             .await?;
+        let form: Vec<(&str, String)> = case.form.iter().map(|(k, v)| (*k, expand(v))).collect();
+        let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let reply = api
             .post_form(
                 Some(&token),
                 "/api/v1/documents",
-                test_support::multipart(case.form, Some(("case.pdf", bytes.as_bytes()))),
+                test_support::multipart(&form, Some(("case.pdf", bytes.as_bytes()))),
             )
             .await?;
 
         match case.code {
             Some(code) => {
+                assert_eq!(reply.status, 400, "case {n} {:?}", case.form);
+                assert_eq!(reply.error_code()?, code, "case {n} {:?}", case.form);
+                let message = reply.json()?["error"]["message"]
+                    .as_str()
+                    .context("no error.message")?
+                    .to_owned();
+                // mc's first line is the server's code and message, word
+                // for word (mc's own hints may follow it).
                 out.assert_code(2);
-                assert!(
-                    out.stderr.starts_with(&format!("mc: {code}: ")),
+                assert_eq!(
+                    out.stderr.lines().next(),
+                    Some(format!("mc: {code}: {message}").as_str()),
                     "case {n} {:?}: {}",
                     case.mc,
                     out.stderr
                 );
-                assert_eq!(reply.status, 400, "case {n} {:?}", case.form);
-                assert_eq!(reply.error_code()?, code, "case {n} {:?}", case.form);
             }
             None => {
                 // mc found nothing wrong and tried the (dead) server.
@@ -336,7 +395,7 @@ async fn records_get_the_same_verdict_from_mc_and_the_server(db: PgPool) -> anyh
 }
 
 /// Below HTTP: the server's own check and mc's path through the shared
-/// rules give the same code for the same document.
+/// rules give the same code and message for the same document.
 #[test]
 fn the_servers_check_and_the_shared_rules_agree() -> anyhow::Result<()> {
     type Case = (
@@ -389,30 +448,28 @@ fn the_servers_check_and_the_shared_rules_agree() -> anyhow::Result<()> {
         };
         let server = check_new_document(&Description::parse(description), &metadata)
             .err()
-            .map(|rejection| rejection.code().as_str());
+            .map(|rejection| (rejection.code().as_str(), rejection.to_string()));
 
-        let shared = match mc_rules::check_description(description) {
-            Err(problem) => Some(problem.code().as_str()),
-            Ok(_) => {
-                let amounts: Vec<mc_rules::DocumentAmount> = amounts
-                    .iter()
-                    .map(|(label, amount)| mc_rules::DocumentAmount {
-                        label: *label,
-                        amount,
-                    })
-                    .collect();
-                mc_rules::check_document_amounts(doc_type, &amounts)
-                    .err()
-                    .map(|problem| problem.code().as_str())
-            }
-        };
+        let amounts: Vec<mc_rules::NewAmount> = amounts
+            .iter()
+            .map(|(label, amount)| mc_rules::NewAmount {
+                label: *label,
+                amount,
+                currency: Some("CAD"),
+            })
+            .collect();
+        let problems = mc_rules::check_new_document(Some(description), doc_type, &amounts);
+        let shared = problems
+            .first()
+            .map(|first| (first.code().as_str(), mc_rules::message(&problems)));
+        assert_eq!(
+            shared, server,
+            "shared: {description:?} {doc_type:?} {amounts:?}"
+        );
+        let server = server.map(|(code, _)| code);
         assert_eq!(
             server, expected,
             "server: {description:?} {doc_type:?} {amounts:?}"
-        );
-        assert_eq!(
-            shared, expected,
-            "shared: {description:?} {doc_type:?} {amounts:?}"
         );
     }
     Ok(())

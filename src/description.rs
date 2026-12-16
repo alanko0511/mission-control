@@ -9,22 +9,41 @@
 
 use std::fmt;
 
-use mc_rules::DescriptionProblem;
 pub use mc_rules::MAX_DESCRIPTION_CHARS;
+use mc_rules::{DescriptionProblem, Problem};
 
 /// A validated, trimmed description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description(String);
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Why a description is unusable; the text is the shared rule's
+/// ([`mc_rules::Problem`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DescriptionError {
-    #[error("description is required: a short plain-text summary of the file")]
     Missing,
-    #[error("description must not be blank")]
     Blank,
-    #[error("description is {0} characters long; the maximum is {MAX_DESCRIPTION_CHARS}")]
+    /// The trimmed length in characters.
     TooLong(usize),
 }
+
+impl DescriptionError {
+    /// The same problem in the shared rules' terms.
+    pub fn problem(&self) -> Problem {
+        match self {
+            DescriptionError::Missing => Problem::DescriptionMissing,
+            DescriptionError::Blank => Problem::DescriptionBlank,
+            DescriptionError::TooLong(chars) => Problem::DescriptionTooLong(*chars),
+        }
+    }
+}
+
+impl fmt::Display for DescriptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.problem().fmt(f)
+    }
+}
+
+impl std::error::Error for DescriptionError {}
 
 impl Description {
     /// Trim `raw` and check it.

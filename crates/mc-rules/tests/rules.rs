@@ -3,9 +3,9 @@
 //! (docs/api.md), not computed the way the code computes them.
 
 use mc_rules::{
-    AmountProblem, Code, DescriptionProblem, DocumentAmount, DocumentProblem, KINDS, MONEY_KINDS,
-    RecordProblem, check_amount, check_description, check_document_amounts, check_record_money,
-    currency_code, is_closing_balance, is_decimal,
+    AmountProblem, Code, DescriptionProblem, KINDS, MONEY_KINDS, NewAmount, Problem, RecordProblem,
+    check_amount, check_description, check_new_document, check_record_money, currency_code,
+    is_closing_balance, is_decimal,
 };
 
 #[test]
@@ -107,41 +107,41 @@ fn closing_balance_labels_are_normalised() {
     }
 }
 
-/// A document type, its amounts and the expected verdict.
-type DocumentCase<'a> = (
-    Option<&'a str>,
-    Vec<DocumentAmount<'a>>,
-    Result<(), DocumentProblem>,
-);
+/// A document type, its amounts and the expected problems.
+type DocumentCase<'a> = (Option<&'a str>, Vec<NewAmount<'a>>, Vec<Problem>);
 
-fn amount<'a>(label: Option<&'a str>, amount: &'a str) -> DocumentAmount<'a> {
-    DocumentAmount { label, amount }
+fn amount<'a>(label: Option<&'a str>, amount: &'a str) -> NewAmount<'a> {
+    NewAmount {
+        label,
+        amount,
+        currency: Some("CAD"),
+    }
 }
 
 #[test]
 fn document_amounts() {
-    use DocumentProblem::*;
+    use Problem::*;
     let needs = |doc_type: &str| AmountRequired {
         doc_type: doc_type.to_owned(),
     };
     let cases: Vec<DocumentCase> = vec![
         // No type, or a type without rules: anything goes.
-        (None, vec![], Ok(())),
-        (Some("letter"), vec![], Ok(())),
-        (Some("bills"), vec![], Ok(())),
-        (Some(""), vec![], Ok(())),
+        (None, vec![], vec![]),
+        (Some("letter"), vec![], vec![]),
+        (Some("bills"), vec![], vec![]),
+        (Some(""), vec![], vec![]),
         // Bills, invoices and receipts need one amount; type in any case, trimmed.
-        (Some("bill"), vec![], Err(needs("bill"))),
-        (Some(" Invoice "), vec![], Err(needs("invoice"))),
-        (Some("RECEIPT"), vec![], Err(needs("receipt"))),
-        (Some("bill"), vec![amount(None, "1")], Ok(())),
-        (Some("receipt"), vec![amount(Some("tax"), "0.30")], Ok(())),
+        (Some("bill"), vec![], vec![needs("bill")]),
+        (Some(" Invoice "), vec![], vec![needs("invoice")]),
+        (Some("RECEIPT"), vec![], vec![needs("receipt")]),
+        (Some("bill"), vec![amount(None, "1")], vec![]),
+        (Some("receipt"), vec![amount(Some("tax"), "0.30")], vec![]),
         // A statement needs a closing balance.
-        (Some("statement"), vec![], Err(ClosingBalanceRequired)),
+        (Some("statement"), vec![], vec![ClosingBalanceRequired]),
         (
             Some(" Statement"),
             vec![amount(Some("total"), "5"), amount(None, "7")],
-            Err(ClosingBalanceRequired),
+            vec![ClosingBalanceRequired],
         ),
         (
             Some("STATEMENT"),
@@ -149,29 +149,32 @@ fn document_amounts() {
                 amount(Some("due"), "5"),
                 amount(Some("Closing Balance"), "7"),
             ],
-            Ok(()),
+            vec![],
         ),
-        // Precision is checked first, for every type.
+        // Precision is checked for every type, before the type's rule.
         (
             Some("letter"),
             vec![amount(None, "1.00001")],
-            Err(InvalidAmount {
+            vec![InvalidAmount {
                 amount: "1.00001".into(),
                 problem: AmountProblem::TooPrecise,
-            }),
+            }],
         ),
         (
             Some("statement"),
             vec![amount(Some("total"), " 1234567890123456 ")],
-            Err(InvalidAmount {
-                amount: "1234567890123456".into(),
-                problem: AmountProblem::TooLarge,
-            }),
+            vec![
+                InvalidAmount {
+                    amount: "1234567890123456".into(),
+                    problem: AmountProblem::TooLarge,
+                },
+                ClosingBalanceRequired,
+            ],
         ),
     ];
     for (doc_type, amounts, verdict) in cases {
         assert_eq!(
-            check_document_amounts(doc_type, &amounts),
+            check_new_document(Some("A document."), doc_type, &amounts),
             verdict,
             "{doc_type:?} {amounts:?}"
         );
@@ -180,19 +183,28 @@ fn document_amounts() {
 
 #[test]
 fn document_problems_have_codes() {
+    for (problem, code) in [
+        (Problem::DescriptionMissing, Code::DescriptionRequired),
+        (Problem::DescriptionBlank, Code::DescriptionRequired),
+        (Problem::DescriptionTooLong(2001), Code::InvalidRequest),
+        (Problem::CurrencyMissing, Code::InvalidCurrency),
+        (Problem::CurrencyNotIso("CA".into()), Code::InvalidCurrency),
+    ] {
+        assert_eq!(problem.code(), code, "{problem:?}");
+    }
     assert_eq!(
-        DocumentProblem::ClosingBalanceRequired.code(),
+        Problem::ClosingBalanceRequired.code(),
         Code::AmountsRequired
     );
     assert_eq!(
-        DocumentProblem::AmountRequired {
+        Problem::AmountRequired {
             doc_type: "bill".into()
         }
         .code(),
         Code::AmountsRequired
     );
     assert_eq!(
-        DocumentProblem::InvalidAmount {
+        Problem::InvalidAmount {
             amount: "1.00001".into(),
             problem: AmountProblem::TooPrecise
         }

@@ -601,6 +601,50 @@ async fn upload_rejects_bad_forms_with_their_codes(db: PgPool) -> anyhow::Result
     Ok(())
 }
 
+/// A new document breaking several rules gets one error naming all of
+/// them: the first one's code, every message in order joined with "; "
+/// (description, then each amount, then the required amounts).
+#[sqlx::test]
+async fn upload_reports_every_broken_rule_in_order(db: PgPool) -> anyhow::Result<()> {
+    let api = Api::new(db.clone())?;
+    let token = api.writer().await?;
+    let too_long = "x".repeat(2001);
+    let body = multipart(
+        &[
+            ("description", &too_long),
+            ("doc_type", "statement"),
+            (
+                "amounts",
+                r#"[{"label": "total", "amount": "12,50", "currency": "CAD"},
+                    {"amount": "1.00001"}]"#,
+            ),
+        ],
+        Some(("a.pdf", b"%PDF-1.4 several problems".as_slice())),
+    );
+    let reply = api
+        .post_form(Some(&token), "/api/v1/documents", body)
+        .await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.json()?,
+        json!({"error": {
+            "code": "invalid_request",
+            "message": "description is 2001 characters long; the maximum is 2000; \
+                        amount \"12,50\" is not a decimal number like \"-12.50\"; \
+                        currency is required when amount is set; \
+                        amount \"1.00001\" has more than 4 decimal places; \
+                        doc_type \"statement\" needs its closing balance: an amount labelled \
+                        \"balance\", \"closing balance\" or \"closing\", e.g. amounts \
+                        [{\"label\": \"balance\", \"amount\": \"1234.56\", \"currency\": \"CAD\"}]"
+        }})
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
 #[sqlx::test]
 async fn upload_of_a_file_over_the_limit_is_payload_too_large(db: PgPool) -> anyhow::Result<()> {
     let api = Api::new(db)?;
