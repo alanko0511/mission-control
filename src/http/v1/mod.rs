@@ -155,7 +155,7 @@ struct UploadView {
     /// The stored document; for a duplicate, the existing one.
     id: i64,
     /// True if these bytes were already stored: the existing document is
-    /// returned unchanged (a missing description is filled in).
+    /// returned unchanged (a description sent with it replaces the stored one).
     duplicate: bool,
     job_id: i64,
     /// The document's page in the web UI.
