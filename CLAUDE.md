@@ -15,8 +15,8 @@ Placeholders only (`example.com`, `100.x.y.z`, `mc_...` tokens):
 `scripts/check_hygiene.py` enforces it, exceptions with a reason in
 `scripts/hygiene-allow.txt`.
 Secrets stay out of the repo (only `.env.example` is committed); the token
-patterns (`TOKENS` in `scripts/check_hygiene.py`) catch common shapes, not
-`mc_` tokens.
+patterns (`TOKENS` in `scripts/check_hygiene.py`) catch common shapes and
+real-shape `mc_` tokens (`mc-token`; placeholders like `mc_...` pass).
 
 ## Checks
 

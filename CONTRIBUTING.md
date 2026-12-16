@@ -20,8 +20,9 @@ change that edits production code without touching a test. Locally,
 `origin/main` plus uncommitted work.
 
 - Production code: Rust under `src/` and `crates/*/src/` (not
-  `crates/test-support`), `build.rs`, and `migrations/` (a new migration
-  needs a test too, e.g. a schema test).
+  `crates/test-support`), `build.rs`, `migrations/` (a new migration
+  needs a test too, e.g. a schema test), and `templates/` (any
+  non-whitespace change, template comments included).
 - A test change: anything under `tests/`, `crates/*/tests/`,
   `crates/test-support/`, `scripts/test-*.sh`, `scripts/e2e*.sh`, or lines
   inside a `#[cfg(test)]` item or a `#[test]` / `#[tokio::test]` /
@@ -71,7 +72,7 @@ installed (CI requires them at the versions pinned in the `config` job of
 The repository is public: placeholders only (`example.com`, `100.x.y.z`,
 `change-me`), enforced by the repo hygiene check below. Secrets stay out
 of it (only `.env.example` is committed); the check's token patterns catch
-common shapes, not `mc_` tokens.
+common shapes and real-shape `mc_` tokens (`mc-token`).
 
 ### Repo hygiene check
 

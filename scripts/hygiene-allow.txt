@@ -5,7 +5,7 @@
 #              matches `/`. An entry exempts only the files it matches.
 #   selector   a public pattern name (rfc1918-ip, cgnat-ip, tailnet-host,
 #              private-hostname, home-path, email, ssh-url, github-token,
-#              tailscale-key, private-key), private:N for line N of the
+#              tailscale-key, private-key, mc-token), private:N for line N of the
 #              private denylist, or private:* for all private patterns.
 #   reason     why the exception is safe; required. Never describe what a
 #              private pattern matches.

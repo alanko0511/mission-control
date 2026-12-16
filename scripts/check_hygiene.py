@@ -108,6 +108,8 @@ TOKENS = {
     "github-token": re.compile(r"\b(?:ghp" + r"_[A-Za-z0-9]{20,}|github" + r"_pat_)"),
     "tailscale-key": re.compile(r"\btskey" + "-"),
     "private-key": re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE" + " KEY-----"),
+    # This project's API tokens (src/tokens.rs): 32 random bytes in hex.
+    "mc-token": re.compile(r"\bmc" + r"_[0-9a-f]{64}\b"),
 }
 
 
