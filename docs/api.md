@@ -267,12 +267,17 @@ Unknown fields are a 400.
 - Body: `{"id", "duplicate", "job_id", "url", "document": {...}}`, the
   document as in `GET /api/v1/documents/{id}` without `url` and
   `records`.
-- 400, checked in this order: `invalid_request` for a missing or empty
-  file, an unknown or malformed field or a too-long description;
-  `invalid_amount` / `invalid_currency` for a malformed amount or
-  currency; then, for a new document only, `description_required`,
-  `invalid_amount` (more than 4 decimal places or 15 digits before the
-  point) and `amounts_required`. 413 `payload_too_large` over
+- 400: `invalid_request` for a missing file or an unknown or malformed
+  field. A new document is then checked against every rule at once, and
+  all broken ones are reported in one error, in this order: the
+  description (`description_required`, or `invalid_request` when too
+  long); each amount in turn, its format (`invalid_amount`), its
+  currency (`invalid_currency`), then its precision (`invalid_amount`);
+  then what the document type needs (`amounts_required`). `code` is the
+  first problem's code and `message` is every problem's message in that
+  order, joined with `"; "`. A duplicate is checked for the format only
+  (description length, amount, currency), first problem only. An empty
+  file is `invalid_request`. 413 `payload_too_large` over
   `MAX_UPLOAD_BYTES`.
 
 Rejections look like this:
@@ -283,6 +288,7 @@ Rejections look like this:
 {"error": {"code": "amounts_required", "message": "doc_type \"statement\" needs its closing balance: an amount labelled \"balance\", \"closing balance\" or \"closing\", e.g. amounts [{\"label\": \"balance\", \"amount\": \"1234.56\", \"currency\": \"CAD\"}]"}}
 {"error": {"code": "invalid_amount", "message": "amount \"12.34567\" has more than 4 decimal places"}}
 {"error": {"code": "invalid_currency", "message": "currency is required when amount is set"}}
+{"error": {"code": "description_required", "message": "description must not be blank; amount \"12,50\" is not a decimal number like \"-12.50\""}}
 ```
 
 ```sh

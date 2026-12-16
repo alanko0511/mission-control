@@ -337,7 +337,7 @@ main() {
   assert_exit "offline: bill without an amount is refused locally" 2 mc upload "$unstored" \
     --description "A bill sent without its amount." --doc-type bill
   assert_contains "offline: bill without an amount: amounts_required" \
-    "mc: amounts_required: a bill needs at least one --amount" "$ERR"
+    'mc: amounts_required: doc_type "bill" needs at least one amount' "$ERR"
   assert_exit "offline: amount 12,50 is refused locally" 2 mc upload "$unstored" \
     --description "A bill with a comma decimal." --doc-type bill --amount 12,50:CAD:due
   assert_contains "offline: amount 12,50: invalid_amount" "mc: invalid_amount:" "$ERR"

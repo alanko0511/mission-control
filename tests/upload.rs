@@ -10,7 +10,7 @@ use mission_control::http::router;
 use mission_control::ingest::{Metadata, Origin, Upload};
 use mission_control::search::{MemoryIndex, SearchIndex, SearchRequest};
 use mission_control::tokens::{self, Scope};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use test_support::{BOUNDARY, DESCRIPTION, Harness, multipart};
 use tower::ServiceExt;
@@ -406,6 +406,22 @@ async fn upload_requires_a_valid_description(db: PgPool) -> anyhow::Result<()> {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.json()?);
         assert_eq!(reply.json()?["error"], error);
     }
+
+    // Several broken rules: one error string naming all of them, in order.
+    let body = multipart(
+        &[
+            ("description", &too_long),
+            ("amounts", r#"[{"amount": "12,50", "currency": "CAD"}]"#),
+        ],
+        file,
+    );
+    let reply = api.upload(Some(&token), body).await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        reply.json()?,
+        json!({"error": "description is 2001 characters long; the maximum is 2000; \
+                         amount \"12,50\" is not a decimal number like \"-12.50\""})
+    );
 
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
         .fetch_one(&db)

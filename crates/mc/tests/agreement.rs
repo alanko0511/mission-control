@@ -2,15 +2,16 @@
 //! generator makes documents with a mix of good and bad parts; each is
 //! written as `mc upload --dry-run` arguments (mc checks locally, sends
 //! nothing) and as the metadata the server's upload checks see
-//! (in-process: no HTTP, no database). Both must accept it or name the
-//! same code. `parity.rs` does the same over HTTP for hand-picked cases.
+//! (in-process: no HTTP, no database). Both must accept it or report the
+//! same code and the same message (every problem, in order). `parity.rs`
+//! does the same over HTTP for hand-picked cases.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 use mission_control::description::Description;
-use mission_control::ingest::{self, Amount, Metadata};
+use mission_control::ingest::{Amount, Metadata};
 use mission_control::validation::check_new_document;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -137,11 +138,11 @@ fn document() -> impl Strategy<Value = Document> {
 
 // --- the two sides -----------------------------------------------------------
 
-/// `None` when accepted, else the rejection's code.
-type Verdict = Option<String>;
+/// `None` when accepted, else the rejection's code and message.
+type Verdict = Option<(String, String)>;
 
-/// `mc upload FILE --dry-run ...`: exit 0 accepts, exit 2 names the code
-/// as `mc: CODE: message`.
+/// `mc upload FILE --dry-run ...`: exit 0 accepts, exit 2 reports
+/// `mc: CODE: MESSAGE`.
 fn mc_verdict(file: &Path, document: &Document) -> anyhow::Result<Verdict> {
     let mut args = vec![
         "upload".to_owned(),
@@ -178,20 +179,21 @@ fn mc_verdict(file: &Path, document: &Document) -> anyhow::Result<Verdict> {
     match out.status.code() {
         Some(0) => Ok(None),
         Some(2) => {
-            let code = stderr
+            let reported = stderr
                 .strip_prefix("mc: ")
-                .and_then(|rest| rest.split_once(':'))
-                .map(|(code, _)| code.to_owned());
-            code.map(Some)
+                .and_then(|rest| rest.strip_suffix('\n'))
+                .and_then(|rest| rest.split_once(": "))
+                .map(|(code, message)| (code.to_owned(), message.to_owned()));
+            reported
+                .map(Some)
                 .with_context(|| format!("exit 2 without a code: {stderr}"))
         }
         other => bail!("mc {args:?} exited {other:?}: {stderr}"),
     }
 }
 
-/// The server's checks of an upload, in its order: the amounts' and
-/// currencies' format (`ingest::normalize`), then the description and
-/// what the document type needs.
+/// The server's check of a new document's upload, on the metadata as
+/// sent: every problem, in order.
 fn server_verdict(document: &Document) -> Verdict {
     let metadata = Metadata {
         doc_type: document.doc_type.map(str::to_owned),
@@ -207,10 +209,9 @@ fn server_verdict(document: &Document) -> Verdict {
         ..Metadata::default()
     };
     let description = Description::required(document.description);
-    ingest::normalize(metadata)
-        .and_then(|metadata| check_new_document(&description, &metadata))
+    check_new_document(&description, &metadata)
         .err()
-        .map(|rejection| rejection.code().as_str().to_owned())
+        .map(|rejection| (rejection.code().as_str().to_owned(), rejection.to_string()))
 }
 
 #[test]
@@ -222,7 +223,21 @@ fn mc_and_the_server_give_every_document_the_same_verdict() -> anyhow::Result<()
         .run(&document(), |document| {
             let mc =
                 mc_verdict(&file, &document).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
-            prop_assert_eq!(mc, server_verdict(&document), "{:#?}", document);
+            let server = server_verdict(&document);
+            // `AMT:` with an empty CUR is mc's way of giving no currency
+            // (it falls back to --currency), while a bot's blank
+            // "currency" is one that is not an ISO code: same code, other
+            // words. Every other message must match word for word.
+            let blank_currency = document
+                .amounts
+                .iter()
+                .any(|line| line.currency.is_some_and(|c| c.trim().is_empty()));
+            if blank_currency {
+                let code = |verdict: &Verdict| verdict.as_ref().map(|(code, _)| code.clone());
+                prop_assert_eq!(code(&mc), code(&server), "{:#?}", document);
+            } else {
+                prop_assert_eq!(mc, server, "{:#?}", document);
+            }
             Ok(())
         })
         .map_err(|e| anyhow::anyhow!("{e}"))

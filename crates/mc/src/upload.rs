@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use mc_rules::{AmountProblem, Code, DocumentAmount, DocumentProblem};
+use mc_rules::NewAmount;
 
 use crate::cli::{UploadArgs, join_tags};
 use crate::error::{Error, Result};
@@ -21,111 +21,67 @@ pub struct Amount {
     pub currency: String,
 }
 
-/// `AMT[:CUR[:LABEL]]`, the currency defaulting to `default_currency`.
-/// Checks what the server checks of every amount before anything else:
-/// AMT is a decimal (`invalid_amount`), CUR an ISO code (`invalid_currency`).
-/// Whether AMT fits the stored precision is checked later, in
-/// [`Prepared::new`], where the server checks it.
-pub fn parse_amount(value: &str, default_currency: Option<&str>) -> Result<Amount> {
-    let mut parts = value.splitn(3, ':');
-    let amount = parts.next().unwrap_or_default().trim();
-    if !mc_rules::is_decimal(amount) {
-        return Err(Error::rule(
-            Code::InvalidAmount,
-            format!(
-                "--amount {value:?}: {}",
-                amount_problem(amount, AmountProblem::NotDecimal)
-            ),
-        ));
-    }
-    let currency = parts
-        .next()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .or(default_currency)
-        .ok_or_else(|| {
-            Error::rule(
-                Code::InvalidCurrency,
-                format!(
-                    "--amount {value:?} has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency"
-                ),
-            )
-        })?;
-    let currency = mc_rules::currency_code(currency).ok_or_else(|| {
-        Error::rule(
-            Code::InvalidCurrency,
-            format!("--amount {value:?}: currency {currency:?} is not a 3-letter code like CAD"),
-        )
-    })?;
-    let label = parts
-        .next()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned);
-    Ok(Amount {
-        label,
-        amount: amount.to_owned(),
-        currency,
-    })
+/// `--amount AMT[:CUR[:LABEL]]` split into its parts, trimmed, not yet
+/// checked; the currency defaults to `--currency`.
+struct Given<'a> {
+    label: Option<&'a str>,
+    amount: &'a str,
+    currency: Option<&'a str>,
 }
 
-/// Why `amount` is unusable, in mc's words.
-pub fn amount_problem(amount: &str, problem: AmountProblem) -> String {
-    match problem {
-        AmountProblem::NotDecimal => format!("{amount:?} is not a decimal number like -12.50"),
-        AmountProblem::TooPrecise => format!(
-            "{amount:?} has more than {} decimal places",
-            mc_rules::MAX_DECIMAL_PLACES
-        ),
-        AmountProblem::TooLarge => format!(
-            "{amount:?} has more than {} digits before the decimal point",
-            mc_rules::MAX_INTEGER_DIGITS
-        ),
+impl<'a> Given<'a> {
+    fn parse(value: &'a str, default_currency: Option<&'a str>) -> Self {
+        let mut parts = value.splitn(3, ':').map(str::trim);
+        let amount = parts.next().unwrap_or_default();
+        let currency = parts.next().filter(|c| !c.is_empty()).or(default_currency);
+        let label = parts.next().filter(|l| !l.is_empty());
+        Self {
+            label,
+            amount,
+            currency,
+        }
     }
 }
 
-/// The server's rules for a new document's description and amounts, in
-/// its order (amount and currency formats come first, in
-/// [`parse_amount`]).
-fn check_document(args: &UploadArgs, amounts: &[Amount]) -> Result<String> {
-    let description = args.description.as_deref().ok_or_else(|| {
-        Error::rule(
-            Code::DescriptionRequired,
-            "--description is required: one or two plain sentences saying what the document is",
-        )
-    })?;
-    let description = mc_rules::check_description(description)
-        .map_err(|problem| Error::rule(problem.code(), crate::cli::description_problem(problem)))?;
-    let checked: Vec<DocumentAmount> = amounts
+/// The server's rules for a new document (`mc_rules::check_new_document`):
+/// every problem, in the server's order and words, as one rule error with
+/// the first problem's code. Returns the trimmed description and the
+/// amounts to send.
+fn check_document(args: &UploadArgs) -> Result<(String, Vec<Amount>)> {
+    let given: Vec<Given> = args
+        .amount
         .iter()
-        .map(|a| DocumentAmount {
-            label: a.label.as_deref(),
-            amount: &a.amount,
+        .map(|a| Given::parse(a, args.currency.as_deref()))
+        .collect();
+    let checked: Vec<NewAmount> = given
+        .iter()
+        .map(|g| NewAmount {
+            label: g.label,
+            amount: g.amount,
+            currency: g.currency,
         })
         .collect();
-    mc_rules::check_document_amounts(args.doc_type.as_deref(), &checked).map_err(|problem| {
-        let message = match &problem {
-            DocumentProblem::InvalidAmount { amount, problem } => {
-                format!("--amount {}", amount_problem(amount, *problem))
-            }
-            DocumentProblem::AmountRequired { doc_type } => {
-                let article = if doc_type.starts_with(['a', 'e', 'i', 'o', 'u']) {
-                    "an"
-                } else {
-                    "a"
-                };
-                format!(
-                    "{article} {doc_type} needs at least one --amount, e.g. --amount 42.50:CAD:total"
-                )
-            }
-            DocumentProblem::ClosingBalanceRequired => "a statement needs its closing balance: \
-                 an --amount labelled balance, e.g. --amount 2726.46:CAD:balance \
-                 (\"closing balance\" and \"closing\" work too)"
-                .to_owned(),
-        };
-        Error::rule(problem.code(), message)
-    })?;
-    Ok(description.to_owned())
+    let problems = mc_rules::check_new_document(
+        args.description.as_deref(),
+        args.doc_type.as_deref(),
+        &checked,
+    );
+    if let Some(first) = problems.first() {
+        return Err(Error::rule(first.code(), mc_rules::message(&problems)));
+    }
+    let description = args.description.as_deref().unwrap_or_default().trim();
+    let amounts = given
+        .iter()
+        .map(|g| Amount {
+            label: g.label.map(str::to_owned),
+            amount: g.amount.to_owned(),
+            currency: g
+                .currency
+                .and_then(mc_rules::currency_code)
+                .unwrap_or_default(),
+        })
+        .collect();
+    Ok((description.to_owned(), amounts))
 }
 
 /// A validated upload, ready to send or to show.
@@ -139,15 +95,10 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(args: &UploadArgs) -> Result<Self> {
-        let amounts = args
-            .amount
-            .iter()
-            .map(|a| parse_amount(a, args.currency.as_deref()))
-            .collect::<Result<Vec<_>>>()?;
+        let (description, amounts) = check_document(args)?;
         let bytes = std::fs::read(&args.file)
             .map_err(|e| Error::usage(format!("cannot read {}: {e}", args.file.display())))?;
         let filename = file_name(&args.file)?;
-        let description = check_document(args, &amounts)?;
         let mut fields = vec![("description", description)];
         let optional = [
             ("title", args.title.clone()),

@@ -3,9 +3,8 @@
 //! amount, currency and label shape, not just the ones written out.
 
 use mc_rules::{
-    AmountProblem, Code, DocumentAmount, DocumentProblem, MAX_DECIMAL_PLACES, MAX_INTEGER_DIGITS,
-    check_amount, check_document_amounts, check_record_money, currency_code, is_closing_balance,
-    is_decimal,
+    AmountProblem, Code, MAX_DECIMAL_PLACES, MAX_INTEGER_DIGITS, NewAmount, Problem, check_amount,
+    check_new_document, check_record_money, currency_code, is_closing_balance, is_decimal,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -208,8 +207,21 @@ fn not_a_closing_balance_label() -> impl Strategy<Value = String> {
     ]
 }
 
-fn document_amount<'a>(label: Option<&'a str>, amount: &'a str) -> DocumentAmount<'a> {
-    DocumentAmount { label, amount }
+fn document_amount<'a>(label: Option<&'a str>, amount: &'a str) -> NewAmount<'a> {
+    NewAmount {
+        label,
+        amount,
+        currency: Some("CAD"),
+    }
+}
+
+/// The problems of a described new document with these amounts.
+fn document_problems(doc_type: Option<&str>, amounts: &[NewAmount]) -> Vec<Problem> {
+    check_new_document(Some("A document."), doc_type, amounts)
+}
+
+fn codes(problems: &[Problem]) -> Vec<Code> {
+    problems.iter().map(Problem::code).collect()
 }
 
 // --- properties --------------------------------------------------------------
@@ -252,8 +264,8 @@ proptest! {
     ) {
         let text = parts.text();
         prop_assert_eq!(check_amount(&text), Err(AmountProblem::TooPrecise), "{:?}", text);
-        let problem = check_document_amounts(None, &[document_amount(None, &text)]);
-        prop_assert_eq!(problem.map_err(|p| p.code()), Err(Code::InvalidAmount));
+        let problems = document_problems(None, &[document_amount(None, &text)]);
+        prop_assert_eq!(codes(&problems), [Code::InvalidAmount]);
     }
 
     /// 2. Sixteen or more integer digits (leading zeros not counted) are
@@ -264,8 +276,8 @@ proptest! {
     ) {
         let text = parts.text();
         prop_assert_eq!(check_amount(&text), Err(AmountProblem::TooLarge), "{:?}", text);
-        let problem = check_document_amounts(None, &[document_amount(None, &text)]);
-        prop_assert_eq!(problem.map_err(|p| p.code()), Err(Code::InvalidAmount));
+        let problems = document_problems(None, &[document_amount(None, &text)]);
+        prop_assert_eq!(codes(&problems), [Code::InvalidAmount]);
     }
 
     /// 2. Too precise is named before too large.
@@ -301,7 +313,7 @@ proptest! {
             check_record_money("transaction", Some(&padded), Some("CAD")).is_ok(),
             padded == text
         );
-        prop_assert_eq!(check_document_amounts(None, &[document_amount(None, &padded)]), Ok(()));
+        prop_assert_eq!(document_problems(None, &[document_amount(None, &padded)]), []);
         prop_assert_eq!(
             check_amount(&format!("+{}", text.trim_start_matches('-'))),
             Err(AmountProblem::NotDecimal)
@@ -339,11 +351,11 @@ proptest! {
     ) {
         let padded = format!("{before}{doc_type}{after}");
         prop_assert_eq!(
-            check_document_amounts(Some(&padded), &[]),
-            Err(DocumentProblem::AmountRequired { doc_type: doc_type.to_ascii_lowercase() })
+            document_problems(Some(&padded), &[]),
+            [Problem::AmountRequired { doc_type: doc_type.to_ascii_lowercase() }]
         );
         let text = parts.text();
-        prop_assert_eq!(check_document_amounts(Some(&padded), &[document_amount(None, &text)]), Ok(()));
+        prop_assert_eq!(document_problems(Some(&padded), &[document_amount(None, &text)]), []);
     }
 
     /// 4. Other document types need none, even ones that contain those
@@ -355,7 +367,7 @@ proptest! {
         prefix in any::<bool>(),
     ) {
         let doc_type = if prefix { format!("{glued}{word}") } else { format!("{word}{glued}") };
-        prop_assert_eq!(check_document_amounts(Some(&doc_type), &[]), Ok(()));
+        prop_assert_eq!(document_problems(Some(&doc_type), &[]), []);
     }
 
     /// 4. The closing-balance labels match under case, padding, `_`, `-`
@@ -368,11 +380,11 @@ proptest! {
     ) {
         prop_assert!(is_closing_balance(Some(&label)), "{label:?}");
         prop_assert_eq!(
-            check_document_amounts(
+            document_problems(
                 Some(&format!("{before}{statement}")),
                 &[document_amount(Some("total"), "1"), document_amount(Some(&label), "2")],
             ),
-            Ok(())
+            []
         );
     }
 
@@ -382,8 +394,8 @@ proptest! {
     fn other_labels_are_no_closing_balance(label in not_a_closing_balance_label()) {
         prop_assert!(!is_closing_balance(Some(&label)), "{label:?}");
         prop_assert_eq!(
-            check_document_amounts(Some("statement"), &[document_amount(Some(&label), "1")]),
-            Err(DocumentProblem::ClosingBalanceRequired)
+            document_problems(Some("statement"), &[document_amount(Some(&label), "1")]),
+            [Problem::ClosingBalanceRequired]
         );
     }
 }

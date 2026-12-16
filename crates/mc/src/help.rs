@@ -148,8 +148,12 @@ short word like total, due, tax or balance. CUR may be left out when
 (\"closing balance\" and \"closing\" work too).
 
 The server's rules for a new document, which mc checks itself first: a broken
-rule is exit 2 before anything is sent, with the server's code first in the
-message (e.g. \"mc: amounts_required: a bill needs at least one --amount\").
+rule is exit 2 before anything is sent. mc reports every broken rule, in the
+server's order and words (the description, then each --amount: AMT, CUR, its
+precision, then what --doc-type needs): the first one's code, then all the
+messages joined with \"; \", e.g.
+  mc: description_required: description must not be blank; amount \"12,50\" ...
+The rules and their codes:
   description_required  --description is missing or blank
   invalid_amount        AMT is not a decimal like -12.50, or has more than 4
                         decimal places (1.00000 counts as 5) or more than 15

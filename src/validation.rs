@@ -1,25 +1,40 @@
-//! What the server requires of uploads and records: the rules themselves
-//! live in `mc_rules` (shared with the `mc` client); this module gives
-//! them the server's typed [`Rejection`]s and messages.
+//! What the server requires of uploads and records: the rules and their
+//! message texts live in `mc_rules` (shared with the `mc` client); this
+//! module gives them the server's typed [`Rejection`]s.
 
 use crate::description::{Description, DescriptionError};
 use crate::ingest::Metadata;
 
-use mc_rules::{AmountProblem, DocumentAmount, DocumentProblem};
+use mc_rules::{AmountProblem, NewAmount, Problem};
 pub use mc_rules::{
     Code, MAX_DECIMAL_PLACES, MAX_INTEGER_DIGITS, currency_code, is_closing_balance, is_decimal,
 };
 
-/// Why an amount is unusable.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Why an amount is unusable; the text is the shared rule's
+/// ([`mc_rules::Problem`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AmountError {
-    #[error("amount {0:?} is not a decimal number like \"-12.50\"")]
     NotDecimal(String),
-    #[error("amount {0:?} has more than {MAX_DECIMAL_PLACES} decimal places")]
     TooPrecise(String),
-    #[error("amount {0:?} has more than {MAX_INTEGER_DIGITS} digits before the decimal point")]
     TooLarge(String),
 }
+
+impl std::fmt::Display for AmountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (amount, problem) = match self {
+            AmountError::NotDecimal(amount) => (amount, AmountProblem::NotDecimal),
+            AmountError::TooPrecise(amount) => (amount, AmountProblem::TooPrecise),
+            AmountError::TooLarge(amount) => (amount, AmountProblem::TooLarge),
+        };
+        Problem::InvalidAmount {
+            amount: amount.clone(),
+            problem,
+        }
+        .fmt(f)
+    }
+}
+
+impl std::error::Error for AmountError {}
 
 impl AmountError {
     pub fn new(problem: AmountProblem, value: &str) -> Self {
@@ -58,6 +73,32 @@ pub enum Rejection {
     /// `invalid_currency`
     #[error(transparent)]
     InvalidCurrency(CurrencyError),
+    /// A new document breaking one or more rules: the first one's code.
+    #[error("{0}")]
+    NewDocument(Problems),
+}
+
+/// Every rule a new document breaks, in the order of
+/// [`mc_rules::check_new_document`]; never empty. Its text is each
+/// problem's message, joined with `"; "`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problems(Vec<Problem>);
+
+impl Problems {
+    /// The first problem's code.
+    pub fn code(&self) -> Code {
+        self.0.first().map_or(Code::InvalidRequest, Problem::code)
+    }
+
+    pub fn as_slice(&self) -> &[Problem] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Problems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&mc_rules::message(&self.0))
+    }
 }
 
 impl Rejection {
@@ -72,71 +113,67 @@ impl Rejection {
             Rejection::AmountsRequired(_) => Code::AmountsRequired,
             Rejection::InvalidAmount(_) => Code::InvalidAmount,
             Rejection::InvalidCurrency(_) => Code::InvalidCurrency,
+            Rejection::NewDocument(problems) => problems.code(),
         }
     }
 }
 
-/// An amount the document type or record kind needs is not there.
+/// An amount the record kind needs is not there.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MissingAmount {
-    #[error(
-        "doc_type {0:?} needs at least one amount, e.g. amounts \
-         [{{\"label\": \"total\", \"amount\": \"42.50\", \"currency\": \"CAD\"}}]"
-    )]
-    Document(String),
-    #[error(
-        "doc_type \"statement\" needs its closing balance: an amount labelled \"balance\", \
-         \"closing balance\" or \"closing\", e.g. amounts \
-         [{{\"label\": \"balance\", \"amount\": \"1234.56\", \"currency\": \"CAD\"}}]"
-    )]
-    ClosingBalance,
     #[error("amount is required for kind {0:?}")]
     Record(String),
 }
 
-/// Why a currency is unusable.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Why a currency is unusable; the text is the shared rule's
+/// ([`mc_rules::Problem`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CurrencyError {
     /// The value as the caller shows it.
-    #[error("currency {0:?} is not an ISO 4217 code like \"CAD\"")]
     NotIso(String),
-    #[error("currency is required when amount is set")]
     Missing,
 }
 
-/// Check what a new document from a bot or the web UI must carry: a
-/// description; amounts that fit the stored precision; at least one amount
-/// for a bill, invoice or receipt; a closing balance for a statement.
+impl std::fmt::Display for CurrencyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CurrencyError::NotIso(currency) => Problem::CurrencyNotIso(currency.clone()).fmt(f),
+            CurrencyError::Missing => Problem::CurrencyMissing.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CurrencyError {}
+
+/// Check what a new document from a bot or the web UI must carry, with
+/// the rules shared with `mc` ([`mc_rules::check_new_document`]): a
+/// description; amounts that are decimals with an ISO currency and fit the
+/// stored precision; at least one amount for a bill, invoice or receipt; a
+/// closing balance for a statement. Every broken rule is reported, in that
+/// order. `metadata` is as sent (before [`crate::ingest::normalize`]).
 /// Inbox drops and duplicates of stored bytes are not checked (see
 /// [`crate::ingest::Origin`]).
 pub fn check_new_document(
     description: &Result<Description, DescriptionError>,
     metadata: &Metadata,
 ) -> Result<(), Rejection> {
-    if let Err(e) = description {
-        return Err(Rejection::Description(e.clone()));
-    }
-    let amounts: Vec<DocumentAmount> = metadata
+    let description = description.as_ref().err().map(DescriptionError::problem);
+    let amounts: Vec<NewAmount> = metadata
         .amounts
         .iter()
-        .map(|a| DocumentAmount {
+        .map(|a| NewAmount {
             label: a.label.as_deref(),
             amount: &a.amount,
+            currency: a.currency.as_deref(),
         })
         .collect();
-    mc_rules::check_document_amounts(metadata.doc_type.as_deref(), &amounts).map_err(|problem| {
-        match problem {
-            DocumentProblem::InvalidAmount { amount, problem } => {
-                Rejection::InvalidAmount(AmountError::new(problem, &amount))
-            }
-            DocumentProblem::AmountRequired { doc_type } => {
-                Rejection::AmountsRequired(MissingAmount::Document(doc_type))
-            }
-            DocumentProblem::ClosingBalanceRequired => {
-                Rejection::AmountsRequired(MissingAmount::ClosingBalance)
-            }
-        }
-    })
+    let problems =
+        mc_rules::check_new_document_with(description, metadata.doc_type.as_deref(), &amounts);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Rejection::NewDocument(Problems(problems)))
+    }
 }
 
 #[cfg(test)]

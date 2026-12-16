@@ -1,11 +1,12 @@
 //! Document ingestion: the one entry point used by the HTTP uploads
 //! (`/api/documents`, `/api/v1/documents`, web UI) and the inbox watcher.
 //!
-//! [`Ingestor::ingest`] checks the metadata's format and deduplicates by
-//! SHA-256: identical bytes return the stored document. A new document
-//! from a bot or the web UI must then meet the rules of
-//! [`crate::validation::check_new_document`] (description, amounts);
-//! inbox drops are exempt ([`Origin`]). Then, tracked by an
+//! [`Ingestor::ingest`] deduplicates by SHA-256: identical bytes return the
+//! stored document. A new document from a bot or the web UI must meet the
+//! rules of [`crate::validation::check_new_document`] (description,
+//! amounts), all problems reported at once; inbox drops are exempt
+//! ([`Origin`]), and a duplicate gets only the format checks (description
+//! length, then [`normalize`]). Then, tracked by an
 //! `ingestion_jobs` row, it stores the original, extracts Markdown,
 //! inserts the `documents` row and indexes it.
 //! Extraction failures do not fail the ingest: the document is kept with
@@ -165,16 +166,24 @@ impl Ingestor {
 
     pub async fn ingest(&self, upload: Upload) -> Result<Ingested, IngestError> {
         let filename = clean_filename(&upload.filename);
+        let sha256 = digest::sha256_hex(&upload.bytes);
+        let existing = if upload.bytes.is_empty() {
+            None
+        } else {
+            self.find(&sha256).await?
+        };
+        if !upload.bytes.is_empty() && existing.is_none() && upload.origin == Origin::Client {
+            // Every broken rule at once, on the metadata as sent.
+            validation::check_new_document(&upload.description, &upload.metadata)?;
+        } else if let Err(too_long @ DescriptionError::TooLong(_)) = &upload.description {
+            // Never accepted, not even for a duplicate.
+            return Err(Rejection::Description(too_long.clone()).into());
+        }
         let metadata = normalize(upload.metadata)?;
         if upload.bytes.is_empty() {
             return Err(Rejection::EmptyFile.into());
         }
         let source = upload.source.trim().to_owned();
-        let sha256 = digest::sha256_hex(&upload.bytes);
-        let existing = self.find(&sha256).await?;
-        if existing.is_none() && upload.origin == Origin::Client {
-            validation::check_new_document(&upload.description, &metadata)?;
-        }
 
         let job_id: i64 = sqlx::query_scalar(
             "INSERT INTO ingestion_jobs (status, source, original_filename, attempts, started_at)

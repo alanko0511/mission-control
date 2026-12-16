@@ -9,9 +9,9 @@ use image::RgbImage;
 use mission_control::description::{Description, DescriptionError};
 use mission_control::extract::ocr::{Ocr, OcrError};
 use mission_control::extract::{ExtractError, LocalExtractor};
-use mission_control::ingest::{Amount, IngestError, Metadata, Origin, Upload};
+use mission_control::ingest::{Amount, IngestError, Ingested, Metadata, Origin, Upload};
 use mission_control::search::{self, MemoryIndex};
-use mission_control::validation::{AmountError, Rejection};
+use mission_control::validation::Rejection;
 use sqlx::PgPool;
 use test_support::{FakeExtractor, Harness, pdf};
 
@@ -210,6 +210,14 @@ async fn a_search_outage_does_not_fail_the_ingest(db: PgPool) -> anyhow::Result<
     Ok(())
 }
 
+/// The code and message of a refused upload.
+fn rejection(result: Result<Ingested, IngestError>) -> (&'static str, String) {
+    match result {
+        Err(IngestError::Rejected(rejection)) => (rejection.code().as_str(), rejection.to_string()),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 #[sqlx::test]
 async fn invalid_uploads_are_rejected_before_any_work(db: PgPool) -> anyhow::Result<()> {
     let harness = Harness::basic(&db)?;
@@ -222,33 +230,29 @@ async fn invalid_uploads_are_rejected_before_any_work(db: PgPool) -> anyhow::Res
     let mut bad_amount = upload("a.pdf", b"%PDF")?;
     bad_amount.metadata.amounts = vec![cad(None, "ten")];
     let bad = harness.ingestor.ingest(bad_amount).await;
-    assert!(matches!(
-        bad,
-        Err(IngestError::Rejected(Rejection::InvalidAmount(
-            AmountError::NotDecimal(_)
-        )))
-    ));
+    assert_eq!(
+        rejection(bad),
+        (
+            "invalid_amount",
+            "amount \"ten\" is not a decimal number like \"-12.50\"".to_owned()
+        )
+    );
 
     let mut no_description = upload("a.pdf", b"%PDF")?;
     no_description.description = Err(DescriptionError::Missing);
     let refused = harness.ingestor.ingest(no_description).await;
-    assert!(matches!(
-        refused,
-        Err(IngestError::Rejected(Rejection::Description(
-            DescriptionError::Missing
-        )))
-    ));
+    assert_eq!(
+        rejection(refused),
+        (
+            "description_required",
+            "description is required: a short plain-text summary of the file".to_owned()
+        )
+    );
 
     let mut bill = upload("a.pdf", b"%PDF")?;
     bill.metadata.doc_type = Some("Bill".into());
     let refused = harness.ingestor.ingest(bill).await;
-    assert!(
-        matches!(
-            refused,
-            Err(IngestError::Rejected(Rejection::AmountsRequired(_)))
-        ),
-        "{refused:?}"
-    );
+    assert_eq!(rejection(refused).0, "amounts_required");
 
     assert_eq!(count(&db, "ingestion_jobs").await?, 0);
     assert_eq!(count(&db, "documents").await?, 0);
@@ -287,6 +291,17 @@ async fn a_duplicate_is_returned_without_the_required_field_rules(
     again.metadata.amounts = vec![cad(None, "1.00001")];
     let duplicate = harness.ingestor.ingest(again.clone()).await?;
     assert_eq!(duplicate.document_id, stored.document_id);
+
+    // A description over the limit is never accepted.
+    let mut too_long = again.clone();
+    too_long.description = Description::parse(&"x".repeat(2001));
+    assert_eq!(
+        rejection(harness.ingestor.ingest(too_long).await),
+        (
+            "invalid_request",
+            "description is 2001 characters long; the maximum is 2000".to_owned()
+        )
+    );
 
     again.metadata.amounts = vec![cad(None, "1,00")];
     let refused = harness.ingestor.ingest(again).await;

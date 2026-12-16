@@ -165,11 +165,13 @@ are listed in [api.md](api.md#errors).
 `mc upload` (also with `--dry-run`) and `mc records add` check the
 server's rules for new documents and records themselves, before reading
 the token or making any request. A broken rule is exit 2, with the
-server's code first in the message:
+server's code first in the message. `mc upload` reports every broken
+rule, with the server's code and message word for word (the first
+problem's code; the messages in the server's order, joined with `; `):
 
 ```
-mc: amounts_required: a bill needs at least one --amount, e.g. --amount 42.50:CAD:total
-mc: invalid_amount: --amount "12,50": "12,50" is not a decimal number like -12.50
+mc: amounts_required: doc_type "bill" needs at least one amount, e.g. amounts [{"label": "total", "amount": "42.50", "currency": "CAD"}]
+mc: description_required: description must not be blank; amount "12,50" is not a decimal number like "-12.50"
 mc: amounts_required: records[0]: kind "balance" needs an "amount" and a "currency", ...
 ```
 
@@ -181,9 +183,10 @@ mc: amounts_required: records[0]: kind "balance" needs an "amount" and a "curren
 | `invalid_currency` | CUR not a 3-letter code, or no CUR and no `--currency` | `currency` not a 3-letter code, or an `amount` without one |
 
 The rules are not a copy: mc and the server both call the `mc-rules`
-crate (`crates/mc-rules`), in the server's order, so a request breaking
-several rules gets the same code from both (`crates/mc/tests/parity.rs`
-checks this against the real server). The server stays authoritative:
+crate (`crates/mc-rules`), so a new document breaking several rules gets
+the same code and message from both (`crates/mc/tests/parity.rs` checks
+this against the real server). `mc records add` still stops at the first
+problem, in its own words. The server stays authoritative:
 it checks every request again, and what it refuses on its own (an empty
 file, an unknown record kind, a bad date) still comes back as exit 7.
 Two differences are deliberate: the server does not apply these rules to

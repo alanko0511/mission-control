@@ -1,8 +1,10 @@
 //! The rules mission-control applies to new documents and records: the one
 //! implementation shared by the server (`src/validation.rs` wraps it in its
-//! typed rejections and messages) and by the `mc` client (which checks the
-//! same rules before sending anything). The server stays authoritative; mc
-//! only fails earlier with the same [`Code`].
+//! typed rejections) and by the `mc` client (which checks the same rules
+//! before sending anything). For a new document, [`check_new_document`] is
+//! the one validator: every [`Problem`] in a fixed order, each with its
+//! [`Code`] and its one message text, so mc reports exactly what the server
+//! would. The server stays authoritative; mc only fails earlier.
 //!
 //! std only: this crate is a dependency of the light `mc` client.
 
@@ -151,65 +153,6 @@ pub fn is_closing_balance(label: Option<&str>) -> bool {
     CLOSING_BALANCE_LABELS.contains(&normalized.as_str())
 }
 
-/// One amount of a new document, as far as the rules look at it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DocumentAmount<'a> {
-    pub label: Option<&'a str>,
-    pub amount: &'a str,
-}
-
-/// Why a new document's amounts are not enough.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DocumentProblem {
-    /// An amount (trimmed) does not fit the stored precision.
-    InvalidAmount {
-        amount: String,
-        problem: AmountProblem,
-    },
-    /// A bill, invoice or receipt without amounts; `doc_type` is trimmed
-    /// and lower-cased.
-    AmountRequired { doc_type: String },
-    /// A statement without an amount labelled as its closing balance.
-    ClosingBalanceRequired,
-}
-
-impl DocumentProblem {
-    pub fn code(&self) -> Code {
-        match self {
-            DocumentProblem::InvalidAmount { .. } => Code::InvalidAmount,
-            DocumentProblem::AmountRequired { .. } | DocumentProblem::ClosingBalanceRequired => {
-                Code::AmountsRequired
-            }
-        }
-    }
-}
-
-/// What a new document must carry once its description is checked:
-/// amounts that fit the stored precision (in order); at least one amount
-/// for a bill, invoice or receipt; a closing balance for a statement.
-pub fn check_document_amounts(
-    doc_type: Option<&str>,
-    amounts: &[DocumentAmount],
-) -> Result<(), DocumentProblem> {
-    for amount in amounts {
-        let value = amount.amount.trim();
-        check_amount(value).map_err(|problem| DocumentProblem::InvalidAmount {
-            amount: value.to_owned(),
-            problem,
-        })?;
-    }
-    let doc_type = doc_type
-        .map(|t| t.trim().to_lowercase())
-        .unwrap_or_default();
-    if DOC_TYPES_NEEDING_AN_AMOUNT.contains(&doc_type.as_str()) && amounts.is_empty() {
-        return Err(DocumentProblem::AmountRequired { doc_type });
-    }
-    if doc_type == STATEMENT && !amounts.iter().any(|a| is_closing_balance(a.label)) {
-        return Err(DocumentProblem::ClosingBalanceRequired);
-    }
-    Ok(())
-}
-
 /// Why a record's amount or currency is unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordProblem {
@@ -268,4 +211,181 @@ pub fn check_record_money(
         return Err(RecordProblem::CurrencyMissing);
     }
     Ok(currency)
+}
+
+/// One amount of a new document as the caller gave it: `amount` and
+/// `label` untrimmed are fine; `currency` is `None` when it was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewAmount<'a> {
+    pub label: Option<&'a str>,
+    pub amount: &'a str,
+    pub currency: Option<&'a str>,
+}
+
+/// One broken rule of a new document. Its [`Code`] is [`Problem::code`];
+/// its `Display` text is the one message the server answers with and
+/// `mc` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// No description at all.
+    DescriptionMissing,
+    DescriptionBlank,
+    /// The trimmed length in characters.
+    DescriptionTooLong(usize),
+    /// The amount (trimmed) is not usable.
+    InvalidAmount {
+        amount: String,
+        problem: AmountProblem,
+    },
+    /// An amount without a currency.
+    CurrencyMissing,
+    /// The currency as given is not an ISO 4217 code.
+    CurrencyNotIso(String),
+    /// A bill, invoice or receipt without amounts; `doc_type` is trimmed
+    /// and lower-cased.
+    AmountRequired {
+        doc_type: String,
+    },
+    /// A statement without an amount labelled as its closing balance.
+    ClosingBalanceRequired,
+}
+
+impl Problem {
+    pub fn code(&self) -> Code {
+        match self {
+            Problem::DescriptionMissing | Problem::DescriptionBlank => Code::DescriptionRequired,
+            Problem::DescriptionTooLong(_) => Code::InvalidRequest,
+            Problem::InvalidAmount { .. } => Code::InvalidAmount,
+            Problem::CurrencyMissing | Problem::CurrencyNotIso(_) => Code::InvalidCurrency,
+            Problem::AmountRequired { .. } | Problem::ClosingBalanceRequired => {
+                Code::AmountsRequired
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Problem::DescriptionMissing => {
+                f.write_str("description is required: a short plain-text summary of the file")
+            }
+            Problem::DescriptionBlank => f.write_str("description must not be blank"),
+            Problem::DescriptionTooLong(chars) => write!(
+                f,
+                "description is {chars} characters long; the maximum is {MAX_DESCRIPTION_CHARS}"
+            ),
+            Problem::InvalidAmount { amount, problem } => match problem {
+                AmountProblem::NotDecimal => {
+                    write!(
+                        f,
+                        "amount {amount:?} is not a decimal number like \"-12.50\""
+                    )
+                }
+                AmountProblem::TooPrecise => write!(
+                    f,
+                    "amount {amount:?} has more than {MAX_DECIMAL_PLACES} decimal places"
+                ),
+                AmountProblem::TooLarge => write!(
+                    f,
+                    "amount {amount:?} has more than {MAX_INTEGER_DIGITS} digits before the decimal point"
+                ),
+            },
+            Problem::CurrencyMissing => f.write_str("currency is required when amount is set"),
+            Problem::CurrencyNotIso(currency) => {
+                write!(
+                    f,
+                    "currency {currency:?} is not an ISO 4217 code like \"CAD\""
+                )
+            }
+            Problem::AmountRequired { doc_type } => write!(
+                f,
+                "doc_type {doc_type:?} needs at least one amount, e.g. amounts \
+                 [{{\"label\": \"total\", \"amount\": \"42.50\", \"currency\": \"CAD\"}}]"
+            ),
+            Problem::ClosingBalanceRequired => f.write_str(
+                "doc_type \"statement\" needs its closing balance: an amount labelled \"balance\", \
+                 \"closing balance\" or \"closing\", e.g. amounts \
+                 [{\"label\": \"balance\", \"amount\": \"1234.56\", \"currency\": \"CAD\"}]",
+            ),
+        }
+    }
+}
+
+/// Every rule a new document from a client breaks, in this fixed order:
+///
+/// 1. the description (missing, blank or too long);
+/// 2. each amount in input order: its format (a decimal), then its
+///    currency (there, an ISO code), then whether it fits the stored
+///    precision and size (only checked for a decimal);
+/// 3. the document type's required amounts (at least one for a bill,
+///    invoice or receipt; the closing balance for a statement).
+///
+/// `description` is the raw text, `None` when there is none. Empty when
+/// the document may be stored.
+pub fn check_new_document(
+    description: Option<&str>,
+    doc_type: Option<&str>,
+    amounts: &[NewAmount],
+) -> Vec<Problem> {
+    let description = match description.map(check_description) {
+        None => Some(Problem::DescriptionMissing),
+        Some(Err(DescriptionProblem::Blank)) => Some(Problem::DescriptionBlank),
+        Some(Err(DescriptionProblem::TooLong(chars))) => Some(Problem::DescriptionTooLong(chars)),
+        Some(Ok(_)) => None,
+    };
+    check_new_document_with(description, doc_type, amounts)
+}
+
+/// [`check_new_document`] for a caller that has already checked the
+/// description with [`check_description`] (the server's typed
+/// description): `description` is its problem, if any. Same order.
+pub fn check_new_document_with(
+    description: Option<Problem>,
+    doc_type: Option<&str>,
+    amounts: &[NewAmount],
+) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = description.into_iter().collect();
+    for amount in amounts {
+        let value = amount.amount.trim();
+        let decimal = is_decimal(value);
+        if !decimal {
+            problems.push(Problem::InvalidAmount {
+                amount: value.to_owned(),
+                problem: AmountProblem::NotDecimal,
+            });
+        }
+        match amount.currency {
+            None => problems.push(Problem::CurrencyMissing),
+            Some(raw) if currency_code(raw).is_none() => {
+                problems.push(Problem::CurrencyNotIso(raw.to_owned()));
+            }
+            Some(_) => {}
+        }
+        if decimal && let Err(problem) = check_amount(value) {
+            problems.push(Problem::InvalidAmount {
+                amount: value.to_owned(),
+                problem,
+            });
+        }
+    }
+    let doc_type = doc_type
+        .map(|t| t.trim().to_lowercase())
+        .unwrap_or_default();
+    if DOC_TYPES_NEEDING_AN_AMOUNT.contains(&doc_type.as_str()) && amounts.is_empty() {
+        problems.push(Problem::AmountRequired { doc_type });
+    } else if doc_type == STATEMENT && !amounts.iter().any(|a| is_closing_balance(a.label)) {
+        problems.push(Problem::ClosingBalanceRequired);
+    }
+    problems
+}
+
+/// The one message for several problems: each one's text, in order,
+/// joined with `"; "`.
+pub fn message(problems: &[Problem]) -> String {
+    problems
+        .iter()
+        .map(Problem::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
