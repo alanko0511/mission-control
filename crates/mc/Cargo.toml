@@ -23,14 +23,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
-# Blocking HTTP client. rustls with the ring provider and bundled web PKI
-# roots: no OpenSSL, no aws-lc (cmake), so it cross-builds easily.
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# The crypto provider is assembled from ring and webpki's ring algorithms
-# (src/tls.rs), the crates rustls's ring feature already builds.
-ring = { version = "0.17", default-features = false }
-rustls-webpki = { version = "0.103", default-features = false, features = ["ring"] }
+# Blocking HTTP client with ureq's default TLS: rustls with the aws-lc-rs
+# provider (post-quantum hybrid key exchange) and bundled web PKI roots. No
+# OpenSSL; aws-lc-sys builds its C code with the system C compiler. gzip
+# (the other default feature) is left out: mc sends no Accept-Encoding.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 # Integration tests run `mc` against the real server in-process.

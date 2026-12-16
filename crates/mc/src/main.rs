@@ -8,7 +8,6 @@ mod error;
 mod exit;
 mod help;
 mod records;
-mod tls;
 mod upload;
 
 use std::io::Write;
