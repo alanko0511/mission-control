@@ -225,9 +225,9 @@ rejected. Files up to `MAX_UPLOAD_BYTES`; larger requests get 413.
 A missing, blank or too-long description is a 400 naming the field, e.g.
 `{"error": "description must not be blank"}`; so is a missing or
 malformed amount. A duplicate upload needs no description or amounts
-(a too-long description or malformed amount is still refused); it does
-not overwrite the stored description, but fills it in if the stored
-document has none. Inbox drops are exempt too. The full bot contract (rules,
+(a too-long description or malformed amount is still refused); a
+description sent with it replaces the stored one, and without one the
+stored description is kept. Inbox drops are exempt too. The full bot contract (rules,
 every error message) is in
 [docs/api.md](docs/api.md#bot-contract-document-descriptions).
 
