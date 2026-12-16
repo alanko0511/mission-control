@@ -31,10 +31,12 @@ async fn whoami_prints_the_token_name_and_scope_but_never_the_token(
 #[sqlx::test(migrator = "mission_control::db::MIGRATOR")]
 async fn whoami_with_an_unknown_token_is_an_auth_error(db: PgPool) -> anyhow::Result<()> {
     let server = Server::start(db).await?;
-    let token = "mc_0000000000000000000000000000000000000000000000000000000000000000";
+    // A well-formed token nobody holds, built here so the hygiene check
+    // (mc-token) has no token-shaped literal to flag.
+    let token = format!("mc_{}", "0".repeat(64));
 
-    let out = server.mc(token).run(["whoami"]).await?;
+    let out = server.mc(&token).run(["whoami"]).await?;
 
-    out.assert_code(5).assert_hides(token);
+    out.assert_code(5).assert_hides(&token);
     Ok(())
 }

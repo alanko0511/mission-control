@@ -71,7 +71,7 @@ installed (CI requires them at the versions pinned in the `config` job of
 The repository is public: placeholders only (`example.com`, `100.x.y.z`,
 `change-me`), enforced by the repo hygiene check below. Secrets stay out
 of it (only `.env.example` is committed); the check's token patterns catch
-common shapes, not `mc_` tokens.
+common shapes and real-shape `mc_` tokens (`mc-token`).
 
 ### Repo hygiene check
 
