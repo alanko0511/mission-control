@@ -20,7 +20,7 @@ REPO=$WORK/case/repo
 git_quiet() { git -c init.defaultBranch=main -c user.name=test -c user.email=test@example.com "$@" >/dev/null 2>&1; }
 
 # A small workspace: a library with a tests module, a test file, a
-# migration, a lockfile, docs and a workflow. BASE is its commit.
+# migration, a template, a lockfile, docs and a workflow. BASE is its commit.
 setup() {
   rm -rf "$WORK/case"
   mkdir -p "$REPO"
@@ -52,6 +52,9 @@ fn api() {}'
   put crates/test-support/src/lib.rs 'pub fn helper() {}'
   put crates/mc/src/main.rs 'fn main() {}'
   put migrations/0001_init.sql 'CREATE TABLE t (id int);'
+  put templates/page.html '<h1>{{ title }}</h1>
+<p>{{ body }}</p>
+<footer>Footer</footer>'
   put Cargo.lock '# lock'
   put Cargo.toml '[workspace]'
   put docs/api.md '# API'
@@ -173,6 +176,54 @@ a_migration_with_a_test_passes() {
 fn has_name() {}'
   check_change "migration"
   expect_passes
+}
+
+a_template_change_alone_fails() {
+  edit templates/page.html '<h1>{{ title }}</h1>' '<h2>{{ title }}</h2>'
+  check_change "template"
+  expect_fails_for templates/page.html
+}
+
+a_template_change_with_a_test_passes() {
+  edit templates/page.html '<h1>{{ title }}</h1>' '<h2>{{ title }}</h2>'
+  edit tests/api.rs 'fn api() {}' 'fn api() { assert_eq!(2, 2); }'
+  check_change "template"
+  expect_passes
+  expect_contains "$(output)" "tests-touched: 1 production file(s) changed, 1 test file(s)/region(s) changed; OK"
+}
+
+# A template comment is template text like any other: no comment exemption.
+a_template_comment_change_is_production() {
+  edit templates/page.html '<footer>' '{# The footer. #}
+<!-- Shown on every page. -->
+<footer>'
+  check_change "template comment"
+  expect_fails_for templates/page.html
+}
+
+a_template_whitespace_change_passes() {
+  edit templates/page.html '<p>{{ body }}</p>' '
+  <p>{{ body }}</p>  '
+  check_change "template whitespace"
+  expect_passes
+  expect_contains "$(output)" "not counted (comments or whitespace only): templates/page.html"
+}
+
+a_template_rename_or_deletion_passes() {
+  put templates/gone.html '<p>Gone</p>'
+  put templates/list.html '<ul>
+<li>{{ first }}</li>
+<li>{{ second }}</li>
+</ul>'
+  commit "templates"
+  BASE=$(sha HEAD)
+  git_quiet -C "$REPO" mv templates/page.html templates/layout.html
+  git_quiet -C "$REPO" rm -q templates/gone.html
+  edit templates/list.html '<li>{{ second }}</li>
+' ''
+  check_change "template rename and removals"
+  expect_passes
+  expect_contains "$(output)" "0 production file(s) changed"
 }
 
 a_client_crate_change_is_production() {
@@ -636,6 +687,11 @@ for t in \
   production_change_with_a_test_file_passes \
   a_migration_alone_fails \
   a_migration_with_a_test_passes \
+  a_template_change_alone_fails \
+  a_template_change_with_a_test_passes \
+  a_template_comment_change_is_production \
+  a_template_whitespace_change_passes \
+  a_template_rename_or_deletion_passes \
   a_client_crate_change_is_production \
   a_client_crate_test_counts \
   a_build_script_change_is_production \
