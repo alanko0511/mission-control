@@ -301,6 +301,68 @@ async fn a_duplicate_is_returned_without_the_required_field_rules(
     Ok(())
 }
 
+async fn description(db: &PgPool, id: i64) -> anyhow::Result<Option<String>> {
+    let document = mission_control::documents::get(db, id)
+        .await?
+        .context("document not found")?;
+    Ok(document.description)
+}
+
+/// Re-uploading stored bytes with a new description replaces the stored
+/// one, in Postgres and in the search index.
+#[sqlx::test]
+async fn a_duplicate_with_a_new_description_replaces_the_stored_one(
+    db: PgPool,
+) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let mut first = upload("bill.pdf", b"%PDF-1.4 bill")?;
+    first.description = Ok(Description::parse("Water bill for March.")?);
+    let stored = harness.ingestor.ingest(first).await?;
+
+    let mut again = upload("bill.pdf", b"%PDF-1.4 bill")?;
+    again.description = Ok(Description::parse("Electricity bill for April.")?);
+    let duplicate = harness.ingestor.ingest(again).await?;
+
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.document_id, stored.document_id);
+    assert_eq!(
+        description(&db, stored.document_id).await?.as_deref(),
+        Some("Electricity bill for April.")
+    );
+    let indexed = harness.index.documents();
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(
+        indexed[0].description.as_deref(),
+        Some("Electricity bill for April.")
+    );
+    Ok(())
+}
+
+/// A duplicate without a description (an inbox drop) keeps the stored one.
+#[sqlx::test]
+async fn a_duplicate_without_a_description_keeps_the_stored_one(db: PgPool) -> anyhow::Result<()> {
+    let harness = Harness::basic(&db)?;
+    let mut first = upload("bill.pdf", b"%PDF-1.4 bill")?;
+    first.description = Ok(Description::parse("Water bill for March.")?);
+    let stored = harness.ingestor.ingest(first).await?;
+
+    let mut dropped = upload("scan.pdf", b"%PDF-1.4 bill")?;
+    dropped.origin = Origin::Inbox;
+    dropped.description = Err(DescriptionError::Missing);
+    let duplicate = harness.ingestor.ingest(dropped).await?;
+
+    assert!(duplicate.duplicate);
+    assert_eq!(
+        description(&db, stored.document_id).await?.as_deref(),
+        Some("Water bill for March.")
+    );
+    assert_eq!(
+        harness.index.documents()[0].description.as_deref(),
+        Some("Water bill for March.")
+    );
+    Ok(())
+}
+
 /// Files dropped in the inbox carry no description or amounts.
 #[sqlx::test]
 async fn inbox_drops_are_exempt_from_the_required_field_rules(db: PgPool) -> anyhow::Result<()> {

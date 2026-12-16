@@ -483,7 +483,10 @@ async fn uploading_the_same_bytes_twice_returns_the_existing_document(
     assert_eq!(body["duplicate"], true);
     assert_eq!(body["id"], id);
     assert_eq!(body["document"]["title"], "First", "metadata kept");
-    assert_eq!(body["document"]["description"], DESCRIPTION);
+    assert_eq!(
+        body["document"]["description"], "Another summary",
+        "a new description replaces the stored one"
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
         .fetch_one(&db)
         .await

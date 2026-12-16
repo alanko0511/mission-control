@@ -96,7 +96,7 @@ pub struct Ingested {
     pub job_id: i64,
     /// True if a document with the same bytes already existed; it is
     /// returned unchanged (the new metadata is ignored), except that a
-    /// missing description is filled in from this upload.
+    /// description supplied with this upload replaces the stored one.
     pub duplicate: bool,
 }
 
@@ -235,7 +235,7 @@ impl Ingestor {
     async fn run(&self, upload: Pending) -> Result<(i64, bool), IngestError> {
         let sha256 = upload.sha256;
         if let Some(id) = upload.existing {
-            self.fill_description(id, upload.description.as_ref())
+            self.apply_description(id, upload.description.as_ref())
                 .await?;
             return Ok((id, true));
         }
@@ -300,7 +300,7 @@ impl Ingestor {
         let Some(id) = inserted else {
             // Lost a race with a concurrent upload of the same bytes.
             let id = self.find(&sha256).await?.ok_or(sqlx::Error::RowNotFound)?;
-            self.fill_description(id, upload.description.as_ref())
+            self.apply_description(id, upload.description.as_ref())
                 .await?;
             return Ok((id, true));
         };
@@ -308,10 +308,11 @@ impl Ingestor {
         Ok((id, false))
     }
 
-    /// A duplicate upload keeps the stored document as it is, except that
-    /// a missing description (inbox drops, documents from before
-    /// descriptions existed) is filled in from the new upload.
-    async fn fill_description(
+    /// A duplicate upload keeps the stored document as it is, except for
+    /// the description: one supplied with the upload replaces the stored
+    /// one (or fills it in, for inbox drops and documents from before
+    /// descriptions existed); without one, the stored description is kept.
+    async fn apply_description(
         &self,
         id: i64,
         description: Option<&Description>,
@@ -319,14 +320,15 @@ impl Ingestor {
         let Some(description) = description else {
             return Ok(());
         };
-        let filled = sqlx::query(
-            "UPDATE documents SET description = $2 WHERE id = $1 AND description IS NULL",
+        let changed = sqlx::query(
+            "UPDATE documents SET description = $2
+             WHERE id = $1 AND description IS DISTINCT FROM $2",
         )
         .bind(id)
         .bind(description.as_str())
         .execute(&self.db)
         .await?;
-        if filled.rows_affected() > 0 {
+        if changed.rows_affected() > 0 {
             self.index(id).await;
         }
         Ok(())

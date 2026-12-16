@@ -481,15 +481,19 @@ async fn a_document_without_a_description_returns_null(db: PgPool) -> anyhow::Re
     Ok(())
 }
 
+/// A duplicate upload with a new description replaces the stored one (and
+/// re-indexes it); one without a description keeps the stored one.
 #[sqlx::test]
-async fn a_duplicate_upload_keeps_the_existing_description(db: PgPool) -> anyhow::Result<()> {
+async fn a_duplicate_upload_replaces_the_description_only_when_it_has_one(
+    db: PgPool,
+) -> anyhow::Result<()> {
     let api = Api::new(db)?;
     let token = api.token("bot", &[Scope::Write]).await?;
     let file = Some(("bill.pdf", b"%PDF-1.4 same bytes".as_slice()));
     let first = api
         .upload(
             Some(&token),
-            multipart(&[("description", "First summary.")], file),
+            multipart(&[("description", "Water bill for March.")], file),
         )
         .await?;
     assert_eq!(first.status, StatusCode::CREATED);
@@ -497,20 +501,36 @@ async fn a_duplicate_upload_keeps_the_existing_description(db: PgPool) -> anyhow
     let again = api
         .upload(
             Some(&token),
-            multipart(&[("description", "Second summary.")], file),
+            multipart(&[("description", "Electricity bill for April.")], file),
         )
         .await?;
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(again.json()?["duplicate"], true);
-    assert_eq!(again.json()?["document"]["description"], "First summary.");
+    assert_eq!(
+        again.json()?["document"]["id"],
+        first.json()?["document"]["id"]
+    );
+    assert_eq!(
+        again.json()?["document"]["description"],
+        "Electricity bill for April."
+    );
+    let search = |q: &'static str| {
+        let index = api.harness.index.clone();
+        async move { index.search(&SearchRequest::new(q)).await }
+    };
+    assert_eq!(search("electricity").await.unwrap().documents.len(), 1);
+    assert_eq!(search("water").await.unwrap().documents.len(), 0);
 
-    // A duplicate needs no description: a blank one returns the existing
-    // document unchanged. A malformed one is still refused.
-    let blank = api
-        .upload(Some(&token), multipart(&[("description", " ")], file))
-        .await?;
-    assert_eq!(blank.status, StatusCode::OK);
-    assert_eq!(blank.json()?["document"]["description"], "First summary.");
+    // A duplicate needs no description: without one (missing or blank) the
+    // stored description is kept. A malformed one is still refused.
+    for fields in [vec![], vec![("description", " ")]] {
+        let kept = api.upload(Some(&token), multipart(&fields, file)).await?;
+        assert_eq!(kept.status, StatusCode::OK);
+        assert_eq!(
+            kept.json()?["document"]["description"],
+            "Electricity bill for April."
+        );
+    }
     let too_long = api
         .upload(
             Some(&token),

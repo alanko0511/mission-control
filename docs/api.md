@@ -259,7 +259,8 @@ Unknown fields are a 400.
 
 - **201** for a new document, **200** if the same bytes are already
   stored: the existing document is returned unchanged (`"duplicate":
-  true`), except that a missing description is filled in. A duplicate
+  true`), except that a description sent with the upload replaces the
+  stored one (without one, the stored description is kept). A duplicate
   is returned even without a description or required amounts: those
   rules apply to new documents only. The format checks (a malformed
   amount or currency, a too-long description, a bad field) still apply.
@@ -512,12 +513,11 @@ Error messages (400 `{"error": "<text>"}` on the older endpoints; on
 
 Duplicates: re-uploading bytes that are already stored needs no
 description (a too-long one is still refused). The existing document is
-returned unchanged (`duplicate: true`) and its description is **not**
-overwritten; the one exception is a
-document that has no description yet (an inbox drop, or one stored before
-descriptions existed), which takes the uploaded one. Use
-`PUT /api/v1/documents/{id}/description` to change an existing
-description.
+returned unchanged (`duplicate: true`), except for its description: a
+description sent with the re-upload replaces the stored one (or fills it
+in, for an inbox drop or a document stored before descriptions existed);
+a re-upload without one (missing or blank) keeps the stored description.
+`PUT /api/v1/documents/{id}/description` also changes it.
 
 Documents without a description (inbox drops, older documents) show
 `null` in the API and nothing in the web UI; nothing invents a placeholder.

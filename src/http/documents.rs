@@ -20,8 +20,8 @@ use crate::operations::{self, BotUpload, Uploaded};
 pub struct UploadResponse {
     pub document: Document,
     /// True if these bytes were already stored; the existing document is
-    /// returned and the submitted metadata is ignored (a missing stored
-    /// description is filled in from this upload).
+    /// returned and the submitted metadata is ignored (a description sent
+    /// with this upload replaces the stored one).
     pub duplicate: bool,
     pub job_id: i64,
 }
