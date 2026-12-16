@@ -20,8 +20,9 @@ change that edits production code without touching a test. Locally,
 `origin/main` plus uncommitted work.
 
 - Production code: Rust under `src/` and `crates/*/src/` (not
-  `crates/test-support`), `build.rs`, and `migrations/` (a new migration
-  needs a test too, e.g. a schema test).
+  `crates/test-support`), `build.rs`, `migrations/` (a new migration
+  needs a test too, e.g. a schema test), and `templates/` (any
+  non-whitespace change, template comments included).
 - A test change: anything under `tests/`, `crates/*/tests/`,
   `crates/test-support/`, `scripts/test-*.sh`, `scripts/e2e*.sh`, or lines
   inside a `#[cfg(test)]` item or a `#[test]` / `#[tokio::test]` /

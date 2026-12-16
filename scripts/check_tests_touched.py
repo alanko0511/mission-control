@@ -8,7 +8,8 @@ HYGIENE_BASE_SHA and HYGIENE_HEAD_SHA, the range CI already passes to the
 hygiene check (pull request base and head; a push's before and after).
 
 Production code: Rust under src/ and crates/*/src/ (not the test-support
-crate), build.rs, migrations/. Test evidence: any change under tests/,
+crate), build.rs, migrations/, templates/ (askama; any non-whitespace
+change counts, template comments too). Test evidence: any change under tests/,
 crates/*/tests/, crates/test-support/, scripts/test-*.sh, scripts/e2e*.sh,
 or an added or removed line inside test code of a production file (an item
 under #[cfg(test)] or a test attribute such as #[test], #[tokio::test],
@@ -72,6 +73,7 @@ def is_production_path(path):
         or (re.match(r"crates/[^/]+/src/", path) is not None and path.endswith(".rs"))
         or path == "build.rs"
         or path.startswith("migrations/")
+        or path.startswith("templates/")
     )
 
 
