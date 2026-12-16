@@ -4,7 +4,7 @@
 
 A self-hosted "home data warehouse": one Rust program that ingests documents
 (PDF and office files), extracts their text locally to Markdown, keeps the
-originals on a configurable directory (for example a mounted NAS share),
+originals in a configurable directory (for example a mounted NAS share),
 stores documents and structured records (transactions, balances, bills,
 usage, orders, ...) in Postgres, indexes them into Meilisearch, and exposes
 them to bots and scripts through a REST API (`/api/v1`) with its `mc`
