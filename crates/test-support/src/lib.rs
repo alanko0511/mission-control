@@ -5,7 +5,8 @@
 //! - this module: fake extractors, an ingestor [`Harness`], multipart bodies;
 //! - [`api`]: a client for the router in-process, with `/api/v1` replies;
 //! - [`mc`]: a real server on a local port and a runner for the `mc` binary;
-//! - [`pdf`]: tiny PDFs built in memory.
+//! - [`pdf`]: tiny PDFs built in memory;
+//! - [`tls`]: a one-shot HTTPS server with a throwaway CA.
 //!
 //! Helpers return [`anyhow::Result`] instead of panicking; test functions
 //! propagate with `?` (or unwrap, which clippy allows in tests).
@@ -13,6 +14,7 @@
 pub mod api;
 pub mod mc;
 pub mod pdf;
+pub mod tls;
 
 use std::sync::Arc;
 

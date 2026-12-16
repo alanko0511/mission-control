@@ -70,7 +70,8 @@ cargo install --locked --path crates/mc
 ```
 
 This installs `mc` into `~/.cargo/bin`. It needs no OpenSSL or other
-system libraries (TLS is rustls with bundled web PKI roots).
+system libraries (TLS is rustls with the aws-lc-rs provider and bundled web
+PKI roots); building it needs a C compiler (`cc`), which aws-lc-sys uses.
 
 ## Configure
 
