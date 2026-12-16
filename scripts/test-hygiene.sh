@@ -195,6 +195,16 @@ flags_token_shapes() {
   expect_clean "ghp""_short" "my_ghp_" "tskey"
 }
 
+# The project's own API tokens: "mc_" and 64 lowercase hex digits (32
+# random bytes, src/tokens.rs). The fake one is built here, never a literal.
+flags_mc_api_tokens() {
+  local hex64
+  hex64=$(printf '0123456789abcdef%.0s' {1..4})
+  expect_hit mc-token "mc""_$hex64" "token=mc""_$hex64."
+  expect_clean "mc_..." "mc_<token>" "mc""_${hex64:0:8}" "mc""_${hex64}0" \
+    "my""_mc_$hex64" "mc""_${hex64^^}"
+}
+
 # Neither the fixture text, the regexes nor the fixture's file name may
 # appear in the output of a run that found private patterns.
 expect_no_private_text() {
@@ -627,6 +637,7 @@ for t in \
   allows_example_and_noreply_email_addresses \
   flags_ssh_urls \
   flags_token_shapes \
+  flags_mc_api_tokens \
   private_pattern_in_a_file_fails_without_echoing_it \
   denylist_from_env_works_and_wins_over_the_file \
   a_missing_denylist_is_a_notice_locally \
