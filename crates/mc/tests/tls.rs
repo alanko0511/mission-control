@@ -36,12 +36,16 @@ async fn the_key_exchange_is_post_quantum_hybrid() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let server = TlsServer::start(WHOAMI)?;
 
-    Mc::new(home.path())
+    let out = Mc::new(home.path())
         .env("MC_ENDPOINT", &server.url)
         .env("MC_TOKEN", TOKEN)
         .run(["whoami"])
         .await?;
 
+    // mc got as far as the certificate (the key exchange comes before it),
+    // so it did connect: a failure to connect shows here, not as a timeout.
+    assert!(out.stderr.contains("UnknownIssuer"), "{}", out.stderr);
+    out.assert_code(4);
     let seen = server.seen()?;
     assert_eq!(
         seen.key_exchange.as_deref(),
