@@ -1,17 +1,15 @@
 //! HTTP calls to `/api/v1` and the mapping of their failures to exit codes.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::http::Response;
-use ureq::tls::TlsConfig;
+use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::exit::Exit;
-use crate::tls;
 
 /// Methods that carry a JSON body.
 #[derive(Debug, Clone, Copy)]
@@ -30,17 +28,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(config: Config) -> Self {
-        let tls = TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(tls::provider()))
-            .build();
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .user_agent(concat!("mc/", env!("CARGO_PKG_VERSION")))
-            .tls_config(tls)
-            .build()
-            .new_agent();
-        Self { agent, config }
+        Self {
+            agent: agent(RootCerts::WebPki),
+            config,
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -109,6 +100,18 @@ impl Client {
     }
 }
 
+/// The HTTP agent, trusting `roots` (the bundled web PKI roots for `mc`).
+fn agent(roots: RootCerts) -> Agent {
+    let tls = TlsConfig::builder().root_certs(roots).build();
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(concat!("mc/", env!("CARGO_PKG_VERSION")))
+        .tls_config(tls)
+        .build()
+        .new_agent()
+}
+
 /// A transport failure (no HTTP status).
 fn network(e: ureq::Error) -> Error {
     Error::new(Exit::Network, format!("cannot reach the server: {e}"))
@@ -155,4 +158,31 @@ fn json(mut response: Response<Body>) -> Result<Value> {
         .map_err(|e| Error::new(Exit::Network, format!("cannot read the response: {e}")))?;
     serde_json::from_str(&body)
         .map_err(|e| Error::other(format!("the server sent invalid JSON: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use test_support::tls::TlsServer;
+    use ureq::tls::Certificate;
+
+    use super::*;
+
+    /// `mc` only trusts the bundled web PKI roots (tests/tls.rs checks a
+    /// test CA is refused); given the test CA as a root, the same agent
+    /// completes a verified HTTPS request.
+    #[test]
+    fn makes_a_verified_https_request_to_a_server_its_roots_trust() {
+        let server = TlsServer::start(r#"{"ok": true}"#).unwrap();
+        let roots = RootCerts::new_with_certs(&[Certificate::from_der(&server.ca).to_owned()]);
+
+        let mut response = agent(roots).get(&server.url).call().unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.body_mut().read_to_string().unwrap(),
+            r#"{"ok": true}"#
+        );
+        let seen = server.seen().unwrap();
+        assert!(seen.error.is_none(), "{seen:?}");
+    }
 }
