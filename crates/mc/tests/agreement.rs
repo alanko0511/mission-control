@@ -179,9 +179,12 @@ fn mc_verdict(file: &Path, document: &Document) -> anyhow::Result<Verdict> {
     match out.status.code() {
         Some(0) => Ok(None),
         Some(2) => {
+            // The first line is the server's code and message; mc's own
+            // hints follow it.
             let reported = stderr
-                .strip_prefix("mc: ")
-                .and_then(|rest| rest.strip_suffix('\n'))
+                .lines()
+                .next()
+                .and_then(|first| first.strip_prefix("mc: "))
                 .and_then(|rest| rest.split_once(": "))
                 .map(|(code, message)| (code.to_owned(), message.to_owned()));
             reported

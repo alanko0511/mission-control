@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use mc_rules::NewAmount;
+use mc_rules::{AmountProblem, NewAmount, Problem};
 
 use crate::cli::{UploadArgs, join_tags};
 use crate::error::{Error, Result};
@@ -67,7 +67,18 @@ fn check_document(args: &UploadArgs) -> Result<(String, Vec<Amount>)> {
         &checked,
     );
     if let Some(first) = problems.first() {
-        return Err(Error::rule(first.code(), mc_rules::message(&problems)));
+        let mut message = mc_rules::message(&problems);
+        let amounts: Vec<(&str, NewAmount)> = args
+            .amount
+            .iter()
+            .map(String::as_str)
+            .zip(checked.iter().copied())
+            .collect();
+        for hint in hints(&problems, &amounts) {
+            message.push_str("\n  hint: ");
+            message.push_str(&hint);
+        }
+        return Err(Error::rule(first.code(), message));
     }
     let description = args.description.as_deref().unwrap_or_default().trim();
     let amounts = given
@@ -82,6 +93,92 @@ fn check_document(args: &UploadArgs) -> Result<(String, Vec<Amount>)> {
         })
         .collect();
     Ok((description.to_owned(), amounts))
+}
+
+/// How to fix `problems` with mc's flags (the server's messages describe
+/// the bot API's JSON fields): one line per hint, in the problems' order
+/// (the description, each `--amount`, then `--doc-type`), each said once.
+/// An amount's hints come from the shared rules run on that amount alone,
+/// so they can quote the `--amount` as typed.
+fn hints(problems: &[Problem], amounts: &[(&str, NewAmount)]) -> Vec<String> {
+    let description = problems.iter().filter(|p| {
+        matches!(
+            p,
+            Problem::DescriptionMissing
+                | Problem::DescriptionBlank
+                | Problem::DescriptionTooLong(_)
+        )
+    });
+    let per_amount = amounts.iter().flat_map(|(raw, amount)| {
+        mc_rules::check_new_document_with(None, None, std::slice::from_ref(amount))
+            .into_iter()
+            .map(|problem| hint(&problem, raw))
+    });
+    let doc_type = problems.iter().filter(|p| {
+        matches!(
+            p,
+            Problem::AmountRequired { .. } | Problem::ClosingBalanceRequired
+        )
+    });
+    let mut hints: Vec<String> = Vec::new();
+    let all = description
+        .map(|p| hint(p, ""))
+        .chain(per_amount)
+        .chain(doc_type.map(|p| hint(p, "")));
+    for hint in all {
+        if !hints.contains(&hint) {
+            hints.push(hint);
+        }
+    }
+    hints
+}
+
+/// The hint for one problem; `raw` is the `--amount` it is about, if any.
+fn hint(problem: &Problem, raw: &str) -> String {
+    const SAY: &str = "one or two plain sentences saying what the document is";
+    match problem {
+        Problem::DescriptionMissing => format!("--description is required: {SAY}"),
+        Problem::DescriptionBlank => format!("--description must not be blank: {SAY}"),
+        Problem::DescriptionTooLong(chars) => format!(
+            "--description is {chars} characters long; shorten it to at most {}",
+            mc_rules::MAX_DESCRIPTION_CHARS
+        ),
+        Problem::InvalidAmount { problem, .. } => {
+            let rule = match problem {
+                AmountProblem::NotDecimal => "must be a decimal number like -12.50".to_owned(),
+                AmountProblem::TooPrecise => format!(
+                    "takes at most {} decimal places",
+                    mc_rules::MAX_DECIMAL_PLACES
+                ),
+                AmountProblem::TooLarge => format!(
+                    "takes at most {} digits before the decimal point",
+                    mc_rules::MAX_INTEGER_DIGITS
+                ),
+            };
+            format!("--amount {raw:?}: AMT {rule}")
+        }
+        Problem::CurrencyMissing => format!(
+            "--amount {raw:?} has no currency: write AMT:CUR (e.g. 61.20:CAD) or pass --currency"
+        ),
+        Problem::CurrencyNotIso(currency) => format!(
+            "--amount {raw:?}: currency {:?} is not a 3-letter code like CAD",
+            currency.trim()
+        ),
+        Problem::AmountRequired { doc_type } => {
+            let article = if doc_type.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!(
+                "{article} {doc_type} needs at least one --amount, e.g. --amount 42.50:CAD:total"
+            )
+        }
+        Problem::ClosingBalanceRequired => "a statement needs its closing balance: \
+             an --amount labelled balance, e.g. --amount 2726.46:CAD:balance \
+             (\"closing balance\" and \"closing\" work too)"
+            .to_owned(),
+    }
 }
 
 /// A validated upload, ready to send or to show.

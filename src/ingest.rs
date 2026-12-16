@@ -80,8 +80,8 @@ pub enum Origin {
 pub struct Upload {
     pub filename: String,
     pub bytes: Vec<u8>,
-    /// The description, or why there is none (missing or blank). Required
-    /// for a new document from a [`Origin::Client`].
+    /// The description, or why there is none (missing, blank or too
+    /// long). Required for a new document from a [`Origin::Client`].
     pub description: Result<Description, DescriptionError>,
     pub metadata: Metadata,
     pub origin: Origin,

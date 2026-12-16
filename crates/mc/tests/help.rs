@@ -190,6 +190,8 @@ async fn upload_help() -> anyhow::Result<()> {
             "mc reports every broken rule",
             "server's order and words",
             "mc: description_required: description must not be blank; amount",
+            "  hint: --description must not be blank",
+            "hint lines in mc's own terms",
             "exit 7",
             "2 usage error",
             "7 invalid request",

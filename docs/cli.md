@@ -167,11 +167,17 @@ server's rules for new documents and records themselves, before reading
 the token or making any request. A broken rule is exit 2, with the
 server's code first in the message. `mc upload` reports every broken
 rule, with the server's code and message word for word (the first
-problem's code; the messages in the server's order, joined with `; `):
+problem's code; the messages in the server's order, joined with `; `).
+That first line is what the server would answer, word for word; since the
+server's messages describe the JSON API, `mc upload` follows it with
+`  hint:` lines in its own terms (its flags), in the same order:
 
 ```
 mc: amounts_required: doc_type "bill" needs at least one amount, e.g. amounts [{"label": "total", "amount": "42.50", "currency": "CAD"}]
+  hint: a bill needs at least one --amount, e.g. --amount 42.50:CAD:total
 mc: description_required: description must not be blank; amount "12,50" is not a decimal number like "-12.50"
+  hint: --description must not be blank: one or two plain sentences saying what the document is
+  hint: --amount "12,50:CAD": AMT must be a decimal number like -12.50
 mc: amounts_required: records[0]: kind "balance" needs an "amount" and a "currency", ...
 ```
 
@@ -184,7 +190,7 @@ mc: amounts_required: records[0]: kind "balance" needs an "amount" and a "curren
 
 The rules are not a copy: mc and the server both call the `mc-rules`
 crate (`crates/mc-rules`), so a new document breaking several rules gets
-the same code and message from both (`crates/mc/tests/parity.rs` checks
+the same code and message from both (mc's first line; `crates/mc/tests/parity.rs` checks
 this against the real server). `mc records add` still stops at the first
 problem, in its own words. The server stays authoritative:
 it checks every request again, and what it refuses on its own (an empty

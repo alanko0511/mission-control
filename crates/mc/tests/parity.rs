@@ -3,8 +3,8 @@
 //! raw form or JSON a bot would send. mc runs against a dead port, so a
 //! refusal (exit 2) can only be local; the server gets the same request
 //! over HTTP. Both must accept it, or both must name the same code; for an
-//! upload, mc must also print the server's message word for word (every
-//! problem, in order).
+//! upload, mc's first line must also be the server's message word for word
+//! (every problem, in order).
 
 use anyhow::Context;
 use mission_control::description::Description;
@@ -285,13 +285,15 @@ async fn uploads_get_the_same_verdict_from_mc_and_the_server(db: PgPool) -> anyh
                     .as_str()
                     .context("no error.message")?
                     .to_owned();
-                // mc reports the server's code and message, word for word.
+                // mc's first line is the server's code and message, word
+                // for word (mc's own hints may follow it).
                 out.assert_code(2);
                 assert_eq!(
-                    out.stderr,
-                    format!("mc: {code}: {message}\n"),
-                    "case {n} {:?}",
-                    case.mc
+                    out.stderr.lines().next(),
+                    Some(format!("mc: {code}: {message}").as_str()),
+                    "case {n} {:?}: {}",
+                    case.mc,
+                    out.stderr
                 );
             }
             None => {
